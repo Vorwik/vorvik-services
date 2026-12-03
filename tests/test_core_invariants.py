@@ -1,0 +1,142 @@
+"""
+VORWIK PMS Mandatory Regression Suite:
+- Security: Argon2id hashing, JWT lifecycle, RBAC, Multi-tenant isolation (Hotel A vs Hotel B)
+- Reservation Integrity: Half-open [check_in, check_out) boundaries, state machine transitions
+- Financial Integrity: Fixed-precision Decimal tax & stay totals
+"""
+
+from datetime import date
+from decimal import Decimal
+import pytest
+from fastapi import HTTPException
+
+from vorvik_shared.domain import (
+    calculate_stay_price,
+    stays_overlap,
+    to_money,
+    validate_reservation_transition,
+)
+from vorvik_shared.security import (
+    TenantContext,
+    create_access_token,
+    decode_access_token,
+    generate_refresh_token,
+    hash_password,
+    hash_refresh_token,
+    verify_password,
+)
+
+
+def test_argon2id_password_hashing_never_plaintext():
+    pw = "Vorvik2026!Secure"
+    hashed = hash_password(pw)
+    assert hashed != pw
+    assert hashed.startswith("$argon2id$")
+    assert verify_password(pw, hashed) is True
+    assert verify_password("WrongPassword!", hashed) is False
+
+
+def test_jwt_and_rotating_refresh_tokens():
+    token = create_access_token(
+        user_id="user-1",
+        email="elena.r@alderhouse.ch",
+        full_name="Elena Rostova",
+        organization_id="org-hotel-a",
+        role="Manager",
+        property_ids=["prop-alder"],
+    )
+    ctx = decode_access_token(token)
+    assert ctx.user_id == "user-1"
+    assert ctx.organization_id == "org-hotel-a"
+    assert ctx.role == "Manager"
+
+    raw_a, hash_a = generate_refresh_token()
+    raw_b, hash_b = generate_refresh_token()
+    assert raw_a != raw_b
+    assert hash_a == hash_refresh_token(raw_a)
+    assert hash_a != hash_b
+
+
+def test_cross_tenant_isolation_blocks_hotel_b():
+    hotel_a_user = TenantContext(
+        user_id="user-a",
+        email="staff@hotela.ch",
+        full_name="Hotel A Manager",
+        organization_id="org-hotel-a",
+        role="Manager",
+        property_ids=["prop-a1"],
+    )
+    # Same tenant & assigned property -> allowed
+    hotel_a_user.assert_tenant_scope("org-hotel-a", "prop-a1")
+
+    # Different organization -> 403 Forbidden
+    with pytest.raises(HTTPException) as exc_org:
+        hotel_a_user.assert_tenant_scope("org-hotel-b", "prop-b1")
+    assert exc_org.value.status_code == 403
+
+    # Same organization, unassigned property -> 403 Forbidden
+    with pytest.raises(HTTPException) as exc_prop:
+        hotel_a_user.assert_tenant_scope("org-hotel-a", "prop-a2")
+    assert exc_prop.value.status_code == 403
+
+
+def test_rbac_blocks_receptionist_from_refunds_and_role_changes():
+    receptionist = TenantContext(
+        user_id="u-rec",
+        email="sofia.l@alderhouse.ch",
+        full_name="Sofia Lind",
+        organization_id="org-a",
+        role="Receptionist",
+        property_ids=["prop-1"],
+    )
+    accountant = TenantContext(
+        user_id="u-acc",
+        email="d.chen@vorvik.ch",
+        full_name="Daniel Chen",
+        organization_id="org-a",
+        role="Accountant",
+        property_ids=["*"],
+    )
+    assert receptionist.has_permission("reservations:write") is True
+    assert receptionist.has_permission("billing:refund") is False
+    assert receptionist.has_permission("staff:manage") is False
+    assert accountant.has_permission("billing:refund") is True
+
+
+def test_half_open_stay_date_boundary_june_10():
+    # Guest A checks out June 10; Guest B checks in June 10 -> NO overlap
+    assert stays_overlap(date(2026, 6, 8), date(2026, 6, 10), date(2026, 6, 10), date(2026, 6, 12)) is False
+    # Overlapping night of June 9 -> OVERLAP
+    assert stays_overlap(date(2026, 6, 8), date(2026, 6, 10), date(2026, 6, 9), date(2026, 6, 11)) is True
+
+    # Check-out before or equal to check-in -> rejected
+    with pytest.raises(ValueError):
+        stays_overlap(date(2026, 6, 10), date(2026, 6, 10), date(2026, 6, 11), date(2026, 6, 12))
+
+
+def test_reservation_state_machine_transitions():
+    validate_reservation_transition("Confirmed", "Checked In")
+    validate_reservation_transition("Checked In", "Checked Out")
+    validate_reservation_transition("Confirmed", "Cancelled")
+
+    with pytest.raises(ValueError):
+        validate_reservation_transition("Cancelled", "Checked In")
+
+    with pytest.raises(ValueError):
+        validate_reservation_transition("Checked Out", "Cancelled")
+
+
+def test_decimal_price_calculation_no_float_drift():
+    breakdown = calculate_stay_price(
+        check_in=date(2026, 12, 1),
+        check_out=date(2026, 12, 4),
+        nightly_rate=Decimal("258.60"),
+        vat_percent=Decimal("3.8"),
+        city_tax_per_night=Decimal("3.50"),
+    )
+    assert breakdown.nights == 3
+    assert breakdown.room_subtotal == Decimal("775.80")
+    assert breakdown.vat_amount == Decimal("29.48")
+    assert breakdown.city_tax_amount == Decimal("10.50")
+    assert breakdown.total_amount == Decimal("815.78")
+    assert to_money("0.1") + to_money("0.2") == Decimal("0.30")

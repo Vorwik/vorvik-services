@@ -1,0 +1,59 @@
+name: VORWIK Services CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+
+jobs:
+  backend-qa:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e packages/vorvik-shared pytest ruff
+      - run: pytest tests/ -v
+
+  build-and-publish-images:
+    needs: [backend-qa]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service:
+          - identity-service
+          - property-service
+          - reservation-service
+          - guest-service
+          - billing-service
+          - operations-service
+          - analytics-service
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/service.Dockerfile
+          build-args: SERVICE_DIR=${{ matrix.service }}
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/vorvik-services/${{ matrix.service }}:latest
+            ghcr.io/${{ github.repository_owner }}/vorvik-services/${{ matrix.service }}:${{ github.sha }}
+      - uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ghcr.io/${{ github.repository_owner }}/vorvik-services/${{ matrix.service }}:latest
+          severity: CRITICAL,HIGH
+          exit-code: "0"

@@ -1,0 +1,27 @@
+from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env.local", extra="ignore")
+
+    service_name: str = "vorvik-service"
+    database_url: str = "postgresql+asyncpg://vorvik:vorvik_dev_password@localhost:5432/vorvik_pms"
+    redis_url: str = "redis://localhost:6379/0"
+    kafka_bootstrap_servers: str = "localhost:19092"
+    s3_endpoint_url: str = "http://localhost:9000"
+    s3_access_key: str = "vorvik_minio"
+    s3_secret_key: str = "vorvik_minio_secret"
+    s3_bucket: str = "vorvik-private"
+
+    # First-party JWT + Rotating Refresh Cookie Auth (Argon2id)
+    jwt_secret_key: str = "change-me-in-production-min-32-chars-vorvik-pms-secret"
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 15
+    refresh_token_expire_days: int = 7
+    cookie_secure: bool = False
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

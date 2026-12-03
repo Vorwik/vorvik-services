@@ -1,0 +1,245 @@
+from __future__ import annotations
+
+import hashlib
+import secrets
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Callable
+from uuid import UUID
+
+import jwt
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+from fastapi import Depends, Header, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from vorvik_shared.config import get_settings
+
+_password_hasher = PasswordHasher(
+    time_cost=3,
+    memory_cost=65536,
+    parallelism=4,
+    hash_len=32,
+    salt_len=16,
+)
+
+_bearer = HTTPBearer(auto_error=False)
+
+# Role -> Permission matrix derived from SRS Section 3
+ROLE_PERMISSIONS: dict[str, set[str]] = {
+    "Owner": {"*"},
+    "Administrator": {
+        "org:manage",
+        "property:manage",
+        "staff:manage",
+        "rooms:manage",
+        "reservations:read",
+        "reservations:write",
+        "guests:read",
+        "guests:write",
+        "billing:read",
+        "billing:write",
+        "billing:refund",
+        "operations:manage",
+        "analytics:read",
+        "audit:read",
+    },
+    "Manager": {
+        "property:manage",
+        "staff:read",
+        "rooms:manage",
+        "reservations:read",
+        "reservations:write",
+        "guests:read",
+        "guests:write",
+        "billing:read",
+        "billing:write",
+        "billing:refund",
+        "operations:manage",
+        "analytics:read",
+    },
+    "Receptionist": {
+        "rooms:read",
+        "reservations:read",
+        "reservations:write",
+        "guests:read",
+        "guests:write",
+        "billing:read",
+        "billing:write",
+        "operations:front_desk",
+    },
+    "Housekeeping": {
+        "rooms:read",
+        "operations:housekeeping",
+    },
+    "Accountant": {
+        "reservations:read",
+        "billing:read",
+        "billing:write",
+        "billing:refund",
+        "analytics:read",
+        "audit:read",
+    },
+}
+
+
+def hash_password(plain_password: str) -> str:
+    """Hash password with Argon2id (SEC-02)."""
+    return _password_hasher.hash(plain_password)
+
+
+def verify_password(plain_password: str, password_hash: str) -> bool:
+    """Verify plaintext password against stored Argon2id hash."""
+    try:
+        return _password_hasher.verify(password_hash, plain_password)
+    except VerifyMismatchError:
+        return False
+
+
+def generate_refresh_token() -> tuple[str, str]:
+    """Return (raw_cookie_token, sha256_hash_for_db)."""
+    raw = secrets.token_urlsafe(48)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return raw, digest
+
+
+def hash_refresh_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def create_access_token(
+    *,
+    user_id: str,
+    email: str,
+    full_name: str,
+    organization_id: str,
+    role: str,
+    property_ids: list[str],
+) -> str:
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": user_id,
+        "email": email,
+        "name": full_name,
+        "org_id": organization_id,
+        "role": role,
+        "property_ids": property_ids,
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=settings.access_token_expire_minutes)).timestamp()),
+        "type": "access",
+    }
+    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+
+
+@dataclass(frozen=True)
+class TenantContext:
+    user_id: str
+    email: str
+    full_name: str
+    organization_id: str
+    role: str
+    property_ids: list[str]
+    active_property_id: str | None = None
+
+    def has_permission(self, permission: str) -> bool:
+        perms = ROLE_PERMISSIONS.get(self.role, set())
+        return "*" in perms or permission in perms
+
+    def assert_tenant_scope(self, target_org_id: str, target_property_id: str | None = None) -> None:
+        """Enforce tenant and property isolation independently of frontend (IAM-04, IAM-06)."""
+        if str(target_org_id) != str(self.organization_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cross-tenant access denied",
+            )
+        if target_property_id and "*" not in self.property_ids:
+            if str(target_property_id) not in {str(p) for p in self.property_ids}:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Property access denied",
+                )
+
+
+def decode_access_token(token: str) -> TenantContext:
+    settings = get_settings()
+    try:
+        data = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
+    except jwt.ExpiredSignatureError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Access token expired",
+        ) from exc
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid access token",
+        ) from exc
+
+    if data.get("type") != "access":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token type",
+        )
+
+    return TenantContext(
+        user_id=str(data["sub"]),
+        email=str(data["email"]),
+        full_name=str(data.get("name", "")),
+        organization_id=str(data["org_id"]),
+        role=str(data["role"]),
+        property_ids=list(data.get("property_ids", [])),
+    )
+
+
+async def require_auth(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    x_organization_id: str | None = Header(default=None, alias="X-Organization-ID"),
+    x_property_id: str | None = Header(default=None, alias="X-Property-ID"),
+) -> TenantContext:
+    """FastAPI dependency validating JWT and rejecting cross-tenant header spoofing."""
+    if not credentials or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing bearer access token",
+        )
+
+    ctx = decode_access_token(credentials.credentials)
+
+    if x_organization_id and x_organization_id != ctx.organization_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="X-Organization-ID does not match authenticated tenant",
+        )
+
+    if x_property_id:
+        ctx.assert_tenant_scope(ctx.organization_id, x_property_id)
+
+    return TenantContext(
+        user_id=ctx.user_id,
+        email=ctx.email,
+        full_name=ctx.full_name,
+        organization_id=ctx.organization_id,
+        role=ctx.role,
+        property_ids=ctx.property_ids,
+        active_property_id=x_property_id,
+    )
+
+
+def require_permission(permission: str) -> Callable:
+    async def _checker(ctx: TenantContext = Depends(require_auth)) -> TenantContext:
+        if not ctx.has_permission(permission):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Missing required permission: {permission}",
+            )
+        return ctx
+
+    return _checker
+
+
+def validate_uuid(raw: str) -> UUID:
+    try:
+        return UUID(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid UUID: {raw}") from exc
