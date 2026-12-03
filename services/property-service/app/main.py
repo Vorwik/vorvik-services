@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.cache import cache_delete, cache_get_json, cache_set_json
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
+from vorvik_shared.observability import setup_observability
 from vorvik_shared.domain import write_outbox_event
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
@@ -133,6 +134,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="VORWIK Property & Room Inventory Service", version="1.0.0", lifespan=lifespan)
+setup_observability(app, "property-service")
 
 
 class UpdateSettingsRequest(BaseModel):

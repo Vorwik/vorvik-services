@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import write_outbox_event
 from vorvik_shared.events import claim_event_once, run_event_consumer
+from vorvik_shared.observability import setup_observability
 from vorvik_shared.security import TenantContext, require_auth
 
 logger = logging.getLogger("vorvik.operations")
@@ -226,6 +227,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="VORWIK Operations Service (Front Desk & Housekeeping)", version="1.0.0", lifespan=lifespan)
+setup_observability(app, "operations-service")
 
 
 class AssignRoomRequest(BaseModel):

@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vorvik_shared.cache import cache_delete_prefix, cache_get_json, cache_set_json
 from vorvik_shared.database import get_db_session
 from vorvik_shared.events import run_event_consumer
+from vorvik_shared.observability import setup_observability
 from vorvik_shared.security import TenantContext, require_permission
 
 logger = logging.getLogger("vorvik.analytics")
@@ -102,6 +103,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="VORWIK Analytics & Reporting Service", version="1.0.0", lifespan=lifespan)
+setup_observability(app, "analytics-service")
 
 
 @app.get("/health")

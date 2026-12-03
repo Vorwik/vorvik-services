@@ -13,6 +13,7 @@ x-service-env: &service-env
   ACCESS_TOKEN_EXPIRE_MINUTES: "15"
   REFRESH_TOKEN_EXPIRE_DAYS: "7"
   COOKIE_SECURE: "false"
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
 
 services:
   # --- Primary Data, Cache, Event Bus & Storage ---

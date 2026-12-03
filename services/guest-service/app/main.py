@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import write_outbox_event
+from vorvik_shared.observability import setup_observability
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
 DEFAULT_ORG_ID = "11111111-1111-1111-1111-111111111111"
@@ -99,6 +100,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="VORWIK Guest CRM Service", version="1.0.0", lifespan=lifespan)
+setup_observability(app, "guest-service")
 
 
 class CreateGuestRequest(BaseModel):

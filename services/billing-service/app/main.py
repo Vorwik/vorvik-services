@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import to_money, write_outbox_event
 from vorvik_shared.events import claim_event_once, run_event_consumer, trigger_outbox_relay
+from vorvik_shared.observability import setup_observability
 from vorvik_shared.pdf import render_folio_invoice_pdf
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 from vorvik_shared.storage import download_bytes, generate_presigned_url, upload_bytes
@@ -279,6 +280,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="VORWIK Billing & Payments Service", version="1.0.0", lifespan=lifespan)
+setup_observability(app, "billing-service")
 
 
 class RecordPaymentRequest(BaseModel):

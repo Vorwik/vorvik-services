@@ -214,3 +214,38 @@ def test_folio_invoice_pdf_generation_valid_pdf_bytes():
     assert isinstance(pdf_bytes, bytes)
     assert pdf_bytes.startswith(b"%PDF-")
     assert len(pdf_bytes) > 1000
+
+
+def test_metric_path_normalization_prevents_cardinality_explosion():
+    from vorvik_shared.observability import normalize_metric_path
+
+    assert normalize_metric_path("/api/v1/reservations/VRV-8855/cancel") == "/api/v1/reservations/{id}/cancel"
+    assert normalize_metric_path("/api/v1/folios/FOL-4012/invoice/download") == "/api/v1/folios/{id}/invoice/download"
+    assert normalize_metric_path("/api/v1/rooms/401/housekeeping") == "/api/v1/rooms/{id}/housekeeping"
+    assert (
+        normalize_metric_path("/api/v1/staff/11111111-1111-1111-1111-111111111111/role")
+        == "/api/v1/staff/{id}/role"
+    )
+
+
+def test_observability_metrics_and_correlation_id_header():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from vorvik_shared.observability import setup_observability
+
+    mini = FastAPI()
+    setup_observability(mini, "test-service")
+
+    @mini.get("/api/v1/ping")
+    async def ping():
+        return {"ok": True}
+
+    client = TestClient(mini)
+    resp = client.get("/api/v1/ping", headers={"X-Correlation-ID": "corr-abc-123"})
+    assert resp.status_code == 200
+    assert resp.headers.get("X-Correlation-ID") == "corr-abc-123"
+
+    metrics = client.get("/metrics")
+    assert metrics.status_code == 200
+    assert "vorvik_http_requests_total" in metrics.text
+    assert 'service="test-service"' in metrics.text

@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.cache import check_rate_limit
 from vorvik_shared.config import get_settings
+from vorvik_shared.observability import setup_observability
 from vorvik_shared.database import AsyncSessionLocal, get_db_session
 from vorvik_shared.domain import write_outbox_event
 from vorvik_shared.security import (
@@ -125,6 +126,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="VORWIK Identity & Access Service", version="1.0.0", lifespan=lifespan)
+setup_observability(app, "identity-service")
 
 
 class LoginRequest(BaseModel):
