@@ -1,0 +1,28 @@
+# Render Blueprint for $0/month Free Tier (https://api.vorwik.com)
+# Pair with Neon.tech Free PostgreSQL 16 + Upstash Free Redis
+services:
+  - type: web
+    name: vorvik-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile.render
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: PAYMENT_WEBHOOK_SECRET
+        generateValue: true
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_DOMAIN
+        value: ".vorwik.com"
+      - key: COOKIE_SAMESITE
+        value: "lax"
+      - key: ENABLE_KAFKA_CONSUMERS
+        value: "false"
+      - key: VORVIK_DEMO_PASSWORD
+        value: "Vorvik2026!"

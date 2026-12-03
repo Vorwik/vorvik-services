@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any
@@ -117,6 +118,9 @@ async def run_event_consumer(
     topic: str = VORVIK_EVENTS_TOPIC,
 ) -> None:
     """Resilient Kafka/Redpanda consumer loop suitable for FastAPI lifespan background tasks."""
+    if os.getenv("ENABLE_KAFKA_CONSUMERS", "true").lower() in {"0", "false", "no"}:
+        logger.info("Kafka consumer [%s] disabled via ENABLE_KAFKA_CONSUMERS=false", group_id)
+        return
     settings = get_settings()
     backoff = 2.0
 

@@ -600,48 +600,59 @@ async def _generate_and_store_invoice(
     )
 
     s3_key = f"invoices/{ctx.organization_id}/{folio['code']}.pdf"
-    stored = await asyncio.to_thread(
-        upload_bytes,
-        s3_key,
-        pdf_bytes,
-        content_type="application/pdf",
-    )
-    presigned = await asyncio.to_thread(generate_presigned_url, s3_key, expires_in=300)
+    digest = hashlib.sha256(pdf_bytes).hexdigest()
+    storage_backend = "s3"
+    bucket_name = "inline-pdf"
+    presigned = None
 
-    await session.execute(
-        text(
-            """
-            INSERT INTO bil.folio_documents (
-                organization_id, folio_id, folio_code, s3_bucket, s3_key,
-                content_type, size_bytes, sha256
-            )
-            VALUES (:org, :fid, :code, :bucket, :key, 'application/pdf', :size, :sha)
-            ON CONFLICT (organization_id, folio_code) DO UPDATE
-            SET s3_bucket = EXCLUDED.s3_bucket,
-                s3_key = EXCLUDED.s3_key,
-                size_bytes = EXCLUDED.size_bytes,
-                sha256 = EXCLUDED.sha256,
-                created_at = NOW()
-            """
-        ),
-        {
-            "org": ctx.organization_id,
-            "fid": str(folio["id"]),
-            "code": folio["code"],
-            "bucket": stored.bucket,
-            "key": stored.key,
-            "size": stored.size_bytes,
-            "sha": stored.sha256,
-        },
-    )
-    await session.commit()
+    try:
+        stored = await asyncio.to_thread(
+            upload_bytes,
+            s3_key,
+            pdf_bytes,
+            content_type="application/pdf",
+        )
+        presigned = await asyncio.to_thread(generate_presigned_url, s3_key, expires_in=300)
+        bucket_name = stored.bucket
+        digest = stored.sha256
+        await session.execute(
+            text(
+                """
+                INSERT INTO bil.folio_documents (
+                    organization_id, folio_id, folio_code, s3_bucket, s3_key,
+                    content_type, size_bytes, sha256
+                )
+                VALUES (:org, :fid, :code, :bucket, :key, 'application/pdf', :size, :sha)
+                ON CONFLICT (organization_id, folio_code) DO UPDATE
+                SET s3_bucket = EXCLUDED.s3_bucket,
+                    s3_key = EXCLUDED.s3_key,
+                    size_bytes = EXCLUDED.size_bytes,
+                    sha256 = EXCLUDED.sha256,
+                    created_at = NOW()
+                """
+            ),
+            {
+                "org": ctx.organization_id,
+                "fid": str(folio["id"]),
+                "code": folio["code"],
+                "bucket": stored.bucket,
+                "key": stored.key,
+                "size": stored.size_bytes,
+                "sha": stored.sha256,
+            },
+        )
+        await session.commit()
+    except Exception as exc:
+        logger.warning("S3 archive unavailable (%s); serving inline PDF bytes", exc)
+        storage_backend = "inline"
 
     meta = {
         "folio_code": folio["code"],
-        "s3_bucket": stored.bucket,
-        "s3_key": stored.key,
-        "size_bytes": stored.size_bytes,
-        "sha256": stored.sha256,
+        "s3_bucket": bucket_name,
+        "s3_key": s3_key,
+        "size_bytes": len(pdf_bytes),
+        "sha256": digest,
+        "storage_backend": storage_backend,
         "presigned_url": presigned,
         "download_url": f"/api/v1/folios/{folio['code']}/invoice/download",
     }
@@ -679,6 +690,7 @@ async def download_folio_invoice(
         )
     ).mappings().first()
 
+    storage_backend = "s3"
     if doc:
         try:
             pdf_bytes = await asyncio.to_thread(
@@ -688,16 +700,18 @@ async def download_folio_invoice(
         except Exception:
             pdf_bytes, meta = await _generate_and_store_invoice(session, ctx, code)
             sha256 = meta["sha256"]
+            storage_backend = meta["storage_backend"]
     else:
         pdf_bytes, meta = await _generate_and_store_invoice(session, ctx, code)
         sha256 = meta["sha256"]
+        storage_backend = meta["storage_backend"]
 
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={
             "Content-Disposition": f'attachment; filename="{code}-invoice.pdf"',
-            "X-Storage-Backend": "s3",
+            "X-Storage-Backend": storage_backend,
             "X-Content-SHA256": sha256,
         },
     )

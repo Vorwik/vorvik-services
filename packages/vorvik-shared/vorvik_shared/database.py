@@ -1,18 +1,46 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from vorvik_shared.config import get_settings
 
+
+def normalize_asyncpg_url(raw_url: str) -> tuple[str, dict]:
+    """Accept standard Neon/Supabase/Render postgres:// URLs and convert cleanly for asyncpg."""
+    url = raw_url.strip()
+    if url.startswith("postgres://"):
+        url = "postgresql+asyncpg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql://") :]
+
+    parts = urlsplit(url)
+    params = dict(parse_qsl(parts.query, keep_blank_values=True))
+    connect_args: dict = {}
+
+    sslmode = params.pop("sslmode", "").lower()
+    params.pop("channel_binding", None)
+    if sslmode in {"require", "verify-ca", "verify-full", "prefer"}:
+        connect_args["ssl"] = "require"
+
+    clean_url = urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment)
+    )
+    return clean_url, connect_args
+
+
 _settings = get_settings()
+_db_url, _connect_args = normalize_asyncpg_url(_settings.database_url)
 
 engine = create_async_engine(
-    _settings.database_url,
+    _db_url,
+    connect_args=_connect_args,
     pool_pre_ping=True,
-    pool_size=10,
-    max_overflow=20,
+    pool_size=5,
+    max_overflow=10,
 )
 
 AsyncSessionLocal = async_sessionmaker(
