@@ -10,15 +10,17 @@ from contextlib import asynccontextmanager
 from decimal import Decimal
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import to_money, write_outbox_event
-from vorvik_shared.events import run_event_consumer, trigger_outbox_relay
+from vorvik_shared.events import claim_event_once, run_event_consumer, trigger_outbox_relay
+from vorvik_shared.pdf import render_folio_invoice_pdf
 from vorvik_shared.security import TenantContext, require_auth, require_permission
+from vorvik_shared.storage import download_bytes, generate_presigned_url, upload_bytes
 
 logger = logging.getLogger("vorvik.billing")
 
@@ -66,6 +68,21 @@ async def init_billing_schema() -> None:
                 provider          VARCHAR(64) NOT NULL,
                 payload           JSONB NOT NULL,
                 received_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS bil.folio_documents (
+                id              UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                organization_id UUID NOT NULL,
+                folio_id        UUID NOT NULL REFERENCES bil.folios(id) ON DELETE CASCADE,
+                folio_code      VARCHAR(32) NOT NULL,
+                s3_bucket       VARCHAR(128) NOT NULL,
+                s3_key          VARCHAR(512) NOT NULL,
+                content_type    VARCHAR(128) NOT NULL DEFAULT 'application/pdf',
+                size_bytes      INT NOT NULL,
+                sha256          VARCHAR(64) NOT NULL,
+                created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (organization_id, folio_code)
             )
             """,
         ]:
@@ -157,6 +174,10 @@ async def _handle_billing_event(event: dict) -> None:
     folio_code = f"FOL-{res_code.replace('VRV-', '')}"
 
     async with AsyncSessionLocal() as session:
+        event_id = str(event.get("event_id") or "")
+        if event_id and not await claim_event_once(session, event_id, "vorvik-billing-consumer"):
+            return
+
         existing = (
             await session.execute(
                 text(
@@ -524,3 +545,157 @@ async def payment_provider_webhook(
     if not inserted.first():
         return {"status": "duplicate_ignored", "event_id": event_id}
     return {"status": "accepted", "event_id": event_id}
+
+
+async def _generate_and_store_invoice(
+    session: AsyncSession,
+    ctx: TenantContext,
+    code: str,
+) -> tuple[bytes, dict]:
+    await set_tenant_rls_context(session, ctx.organization_id)
+    folio = (
+        await session.execute(
+            text(
+                """
+                SELECT id, code, reservation_id, guest_name, room_label, stay_dates,
+                       total_amount, balance_amount, status
+                FROM bil.folios
+                WHERE organization_id = :org AND code = :code
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not folio:
+        raise HTTPException(status_code=404, detail="Folio not found")
+
+    items = (
+        await session.execute(
+            text(
+                """
+                SELECT label, amount, is_credit FROM bil.folio_items
+                WHERE folio_id = :fid ORDER BY created_at ASC
+                """
+            ),
+            {"fid": str(folio["id"])},
+        )
+    ).mappings().all()
+
+    charges = [
+        {"label": i["label"], "amount": float(i["amount"]), "isCredit": bool(i["is_credit"])}
+        for i in items
+    ]
+    pdf_bytes = render_folio_invoice_pdf(
+        folio_code=folio["code"],
+        reservation_id=folio["reservation_id"],
+        guest_name=folio["guest_name"],
+        room_label=folio["room_label"],
+        stay_dates=folio["stay_dates"],
+        status=folio["status"],
+        total_amount=float(folio["total_amount"]),
+        balance_amount=float(folio["balance_amount"]),
+        charges=charges,
+    )
+
+    s3_key = f"invoices/{ctx.organization_id}/{folio['code']}.pdf"
+    stored = await asyncio.to_thread(
+        upload_bytes,
+        s3_key,
+        pdf_bytes,
+        content_type="application/pdf",
+    )
+    presigned = await asyncio.to_thread(generate_presigned_url, s3_key, expires_in=300)
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO bil.folio_documents (
+                organization_id, folio_id, folio_code, s3_bucket, s3_key,
+                content_type, size_bytes, sha256
+            )
+            VALUES (:org, :fid, :code, :bucket, :key, 'application/pdf', :size, :sha)
+            ON CONFLICT (organization_id, folio_code) DO UPDATE
+            SET s3_bucket = EXCLUDED.s3_bucket,
+                s3_key = EXCLUDED.s3_key,
+                size_bytes = EXCLUDED.size_bytes,
+                sha256 = EXCLUDED.sha256,
+                created_at = NOW()
+            """
+        ),
+        {
+            "org": ctx.organization_id,
+            "fid": str(folio["id"]),
+            "code": folio["code"],
+            "bucket": stored.bucket,
+            "key": stored.key,
+            "size": stored.size_bytes,
+            "sha": stored.sha256,
+        },
+    )
+    await session.commit()
+
+    meta = {
+        "folio_code": folio["code"],
+        "s3_bucket": stored.bucket,
+        "s3_key": stored.key,
+        "size_bytes": stored.size_bytes,
+        "sha256": stored.sha256,
+        "presigned_url": presigned,
+        "download_url": f"/api/v1/folios/{folio['code']}/invoice/download",
+    }
+    return pdf_bytes, meta
+
+
+@app.post("/api/v1/folios/{code}/invoice")
+async def generate_folio_invoice(
+    code: str,
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Render branded PDF invoice, archive to private S3, and return metadata + presigned URL."""
+    _pdf_bytes, meta = await _generate_and_store_invoice(session, ctx, code)
+    return meta
+
+
+@app.get("/api/v1/folios/{code}/invoice/download")
+async def download_folio_invoice(
+    code: str,
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Stream tenant-scoped PDF invoice directly from private S3 storage."""
+    await set_tenant_rls_context(session, ctx.organization_id)
+    doc = (
+        await session.execute(
+            text(
+                """
+                SELECT s3_bucket, s3_key, sha256 FROM bil.folio_documents
+                WHERE organization_id = :org AND folio_code = :code
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+
+    if doc:
+        try:
+            pdf_bytes = await asyncio.to_thread(
+                download_bytes, doc["s3_key"], bucket=doc["s3_bucket"]
+            )
+            sha256 = doc["sha256"]
+        except Exception:
+            pdf_bytes, meta = await _generate_and_store_invoice(session, ctx, code)
+            sha256 = meta["sha256"]
+    else:
+        pdf_bytes, meta = await _generate_and_store_invoice(session, ctx, code)
+        sha256 = meta["sha256"]
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{code}-invoice.pdf"',
+            "X-Storage-Backend": "s3",
+            "X-Content-SHA256": sha256,
+        },
+    )

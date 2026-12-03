@@ -192,3 +192,25 @@ def test_redis_rate_limiter_enforces_limit_and_retry_after():
     assert r1.allowed is True and r1.remaining == 1
     assert r2.allowed is True and r2.remaining == 0
     assert r3.allowed is False and r3.remaining == 0 and r3.retry_after == 60
+
+
+def test_folio_invoice_pdf_generation_valid_pdf_bytes():
+    from vorvik_shared.pdf import render_folio_invoice_pdf
+
+    pdf_bytes = render_folio_invoice_pdf(
+        folio_code="FOL-4012",
+        reservation_id="VRV-8839",
+        guest_name="Henrik Lindqvist",
+        room_label="RM 312",
+        stay_dates="Nov 29 – Dec 01, 2026",
+        status="Open",
+        total_amount=614.50,
+        balance_amount=364.50,
+        charges=[
+            {"label": "Room Rate (2 × $240.00)", "amount": 480.0, "isCredit": False},
+            {"label": "Deposit Applied (Visa ••4812)", "amount": -250.0, "isCredit": True},
+        ],
+    )
+    assert isinstance(pdf_bytes, bytes)
+    assert pdf_bytes.startswith(b"%PDF-")
+    assert len(pdf_bytes) > 1000

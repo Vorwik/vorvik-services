@@ -58,6 +58,26 @@ def trigger_outbox_relay() -> None:
         logger.debug("Outbox relay trigger skipped (Beat will sweep): %s", exc)
 
 
+async def claim_event_once(session, event_id: str, consumer_name: str) -> bool:
+    """Effectively-once Kafka consumer deduplication backed by public.processed_events."""
+    if not event_id:
+        return True
+    from sqlalchemy import text
+
+    res = await session.execute(
+        text(
+            """
+            INSERT INTO public.processed_events (event_id, consumer_name)
+            VALUES (CAST(:eid AS uuid), :consumer)
+            ON CONFLICT (event_id, consumer_name) DO NOTHING
+            RETURNING event_id
+            """
+        ),
+        {"eid": str(event_id), "consumer": consumer_name},
+    )
+    return res.first() is not None
+
+
 async def publish_events_batch(
     envelopes: list[dict[str, Any]],
     *,

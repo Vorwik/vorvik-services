@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
@@ -81,6 +82,30 @@ async def init_reservation_schema() -> None:
                 expires_at      TIMESTAMPTZ NOT NULL,
                 created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
+            """,
+            """
+            CREATE SEQUENCE IF NOT EXISTS res.reservation_code_seq START WITH 8860
+            """,
+            """
+            ALTER TABLE res.reservations
+            ADD COLUMN IF NOT EXISTS stay_range DATERANGE
+            GENERATED ALWAYS AS (daterange(check_in_date, check_out_date, '[)')) STORED
+            """,
+            """
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint WHERE conname = 'excl_res_no_double_booking'
+                ) THEN
+                    ALTER TABLE res.reservations
+                    ADD CONSTRAINT excl_res_no_double_booking
+                    EXCLUDE USING gist (
+                        property_id WITH =,
+                        room_number WITH =,
+                        stay_range WITH &&
+                    ) WHERE (booking_status NOT IN ('Cancelled', 'Checked Out'));
+                END IF;
+            END$$
             """,
         ]:
             await session.execute(text(ddl))
@@ -250,46 +275,59 @@ async def create_reservation(
         nightly_rate=Decimal("260.00"),
     )
 
-    count = (await session.execute(text("SELECT COUNT(*) FROM res.reservations"))).scalar() or 0
-    code = f"VRV-{8850 + count}"
+    seq_val = (await session.execute(text("SELECT nextval('res.reservation_code_seq')"))).scalar()
+    code = f"VRV-{seq_val}"
     res_id = str(uuid4())
     dates_short = f"{check_in.strftime('%b %d')} – {check_out.strftime('%d')}"
     dates_full = f"{check_in.strftime('%b %d')} – {check_out.strftime('%b %d')}"
 
-    await session.execute(
-        text(
-            """
-            INSERT INTO res.reservations (
-                id, organization_id, property_id, code, guest_name, email,
-                room_number, room_type, check_in_date, check_out_date,
-                dates_short, dates_full, nights, nightly_rate, tax_amount,
-                paid_amount, channel, payment_status, booking_status, overview_status
-            )
-            VALUES (
-                :id, :org, :prop, :code, :gn, :em, :rn, :rt, :ci, :co,
-                :ds, :df, :n, :nr, :tx, 0, :ch, 'Pending', 'Confirmed', 'Confirmed'
-            )
-            """
-        ),
-        {
-            "id": res_id,
-            "org": ctx.organization_id,
-            "prop": ctx.active_property_id or ALDER_PROP_ID,
-            "code": code,
-            "gn": body.guestName.strip(),
-            "em": body.email,
-            "rn": body.roomNumber,
-            "rt": body.roomType,
-            "ci": check_in,
-            "co": check_out,
-            "ds": dates_short,
-            "df": dates_full,
-            "n": price.nights,
-            "nr": price.nightly_rate,
-            "tx": price.vat_amount + price.city_tax_amount,
-            "ch": body.channel,
-        },
-    )
+    try:
+        await session.execute(
+            text(
+                """
+                INSERT INTO res.reservations (
+                    id, organization_id, property_id, code, guest_name, email,
+                    room_number, room_type, check_in_date, check_out_date,
+                    dates_short, dates_full, nights, nightly_rate, tax_amount,
+                    paid_amount, channel, payment_status, booking_status, overview_status
+                )
+                VALUES (
+                    :id, :org, :prop, :code, :gn, :em, :rn, :rt, :ci, :co,
+                    :ds, :df, :n, :nr, :tx, 0, :ch, 'Pending', 'Confirmed', 'Confirmed'
+                )
+                """
+            ),
+            {
+                "id": res_id,
+                "org": ctx.organization_id,
+                "prop": ctx.active_property_id or ALDER_PROP_ID,
+                "code": code,
+                "gn": body.guestName.strip(),
+                "em": body.email,
+                "rn": body.roomNumber,
+                "rt": body.roomType,
+                "ci": check_in,
+                "co": check_out,
+                "ds": dates_short,
+                "df": dates_full,
+                "n": price.nights,
+                "nr": price.nightly_rate,
+                "tx": price.vat_amount + price.city_tax_amount,
+                "ch": body.channel,
+            },
+        )
+    except IntegrityError as exc:
+        await session.rollback()
+        err_msg = str(exc)
+        if "excl_res_no_double_booking" in err_msg or "23P01" in err_msg:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Room {body.roomNumber} is already booked for overlapping stay dates ({dates_full})",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Reservation conflict detected",
+        ) from exc
 
     response_payload = {
         "id": code,
@@ -374,16 +412,23 @@ async def update_reservation_nights(
 
     new_nights = max(1, row["nights"] + body.delta)
     new_co = row["check_in_date"] + timedelta(days=new_nights)
-    await session.execute(
-        text(
-            """
-            UPDATE res.reservations
-            SET nights = :n, check_out_date = :co
-            WHERE id = :id
-            """
-        ),
-        {"n": new_nights, "co": new_co, "id": str(row["id"])},
-    )
+    try:
+        await session.execute(
+            text(
+                """
+                UPDATE res.reservations
+                SET nights = :n, check_out_date = :co
+                WHERE id = :id
+                """
+            ),
+            {"n": new_nights, "co": new_co, "id": str(row["id"])},
+        )
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot extend stay: room is booked for overlapping dates",
+        ) from exc
     await write_outbox_event(
         session,
         organization_id=ctx.organization_id,

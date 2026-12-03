@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import write_outbox_event
-from vorvik_shared.events import run_event_consumer
+from vorvik_shared.events import claim_event_once, run_event_consumer
 from vorvik_shared.security import TenantContext, require_auth
 
 logger = logging.getLogger("vorvik.operations")
@@ -151,6 +151,11 @@ async def _handle_operations_event(event: dict) -> None:
         balance = float(payload.get("total_amount") or 0)
 
         async with AsyncSessionLocal() as session:
+            event_id = str(event.get("event_id") or "")
+            if event_id and not await claim_event_once(
+                session, event_id, "vorvik-operations-consumer"
+            ):
+                return
             await session.execute(
                 text(
                     """
@@ -180,6 +185,11 @@ async def _handle_operations_event(event: dict) -> None:
             logger.info("Auto-enqueued arrival %s on Front Desk via Kafka", res_code)
     elif etype == "reservation.cancelled":
         async with AsyncSessionLocal() as session:
+            event_id = str(event.get("event_id") or "")
+            if event_id and not await claim_event_once(
+                session, event_id, "vorvik-operations-consumer"
+            ):
+                return
             await session.execute(
                 text(
                     "DELETE FROM ops.front_desk_items WHERE organization_id = :org AND code = :code"
