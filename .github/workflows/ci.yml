@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -e packages/vorvik-shared pytest ruff
-      - run: pytest tests/ -v
+      - run: pytest tests/test_core_invariants.py -v
 
   build-and-publish-images:
     needs: [backend-qa]

@@ -12,7 +12,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Install shared kernel package first for layer caching
 COPY packages/vorvik-shared /app/packages/vorvik-shared
-RUN pip install --no-cache-dir -e /app/packages/vorvik-shared
+RUN pip install --no-cache-dir --retries 10 --timeout 60 -e /app/packages/vorvik-shared
+
+COPY alembic.ini /app/alembic.ini
+COPY migrations /app/migrations
 
 # Install target microservice
 ARG SERVICE_DIR
