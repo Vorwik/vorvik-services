@@ -11,6 +11,7 @@ __pycache__/
 # Environment
 .env*
 !.env.example
+!.env.prod.example
 
 # OS / Misc
 .DS_Store

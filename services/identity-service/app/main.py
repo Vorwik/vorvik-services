@@ -160,9 +160,19 @@ def _set_refresh_cookie(response: Response, raw_token: str) -> None:
         value=raw_token,
         httponly=True,
         secure=settings.cookie_secure,
-        samesite="lax",
+        samesite=settings.cookie_samesite,
+        domain=settings.cookie_domain or None,
         max_age=settings.refresh_token_expire_days * 86400,
         path="/api/v1/auth",
+    )
+
+
+def _clear_refresh_cookie(response: Response) -> None:
+    settings = get_settings()
+    response.delete_cookie(
+        REFRESH_COOKIE_NAME,
+        path="/api/v1/auth",
+        domain=settings.cookie_domain or None,
     )
 
 
@@ -373,7 +383,7 @@ async def refresh_session(
             {"fid": str(rec["family_id"])},
         )
         await session.commit()
-        response.delete_cookie(REFRESH_COOKIE_NAME, path="/api/v1/auth")
+        _clear_refresh_cookie(response)
         raise HTTPException(status_code=401, detail="Refresh token reuse detected; session revoked")
 
     if rec["expires_at"] < datetime.now(timezone.utc) or not rec["is_active"]:
@@ -438,7 +448,7 @@ async def logout(
             {"th": token_hash},
         )
         await session.commit()
-    response.delete_cookie(REFRESH_COOKIE_NAME, path="/api/v1/auth")
+    _clear_refresh_cookie(response)
     return {"status": "logged_out"}
 
 

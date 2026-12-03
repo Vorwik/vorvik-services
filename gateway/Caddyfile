@@ -1,0 +1,15 @@
+# Automatic HTTPS (Let's Encrypt TLS) Edge Proxy for VORWIK Production API
+api.vorwik.com {
+    encode gzip zstd
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        -Server
+    }
+
+    reverse_proxy gateway:8000 {
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto https
+    }
+}
