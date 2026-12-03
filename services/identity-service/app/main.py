@@ -5,11 +5,12 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
-from fastapi import Cookie, Depends, FastAPI, HTTPException, Response, status
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Request, Response, status
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vorvik_shared.cache import check_rate_limit
 from vorvik_shared.config import get_settings
 from vorvik_shared.database import AsyncSessionLocal, get_db_session
 from vorvik_shared.domain import write_outbox_event
@@ -251,9 +252,27 @@ async def register(
 @app.post("/api/v1/auth/login")
 async def login(
     body: LoginRequest,
+    request: Request,
     response: Response,
     session: AsyncSession = Depends(get_db_session),
 ):
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    client_ip = forwarded or (request.client.host if request.client else "unknown")
+    rl_key = f"ratelimit:login:{client_ip}:{body.email.lower()}"
+    rl = await check_rate_limit(rl_key, limit=10, window_seconds=60)
+    response.headers["X-RateLimit-Limit"] = str(rl.limit)
+    response.headers["X-RateLimit-Remaining"] = str(rl.remaining)
+    if not rl.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many login attempts. Please retry later.",
+            headers={
+                "Retry-After": str(rl.retry_after),
+                "X-RateLimit-Limit": str(rl.limit),
+                "X-RateLimit-Remaining": "0",
+            },
+        )
+
     row = (
         await session.execute(
             text(

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -15,7 +17,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import to_money, write_outbox_event
+from vorvik_shared.events import run_event_consumer, trigger_outbox_relay
 from vorvik_shared.security import TenantContext, require_auth, require_permission
+
+logger = logging.getLogger("vorvik.billing")
 
 DEFAULT_ORG_ID = "11111111-1111-1111-1111-111111111111"
 ALDER_PROP_ID = "22222222-2222-2222-2222-222222222221"
@@ -129,13 +134,127 @@ async def init_billing_schema() -> None:
         await session.commit()
 
 
+async def _handle_billing_event(event: dict) -> None:
+    """Kafka consumer: auto-open an itemized guest folio on reservation.created (idempotent)."""
+    if event.get("event_type") != "reservation.created":
+        return
+
+    payload = event.get("payload") or {}
+    res_code = str(payload.get("code") or "")
+    if not res_code:
+        return
+
+    org_id = str(event.get("organization_id") or DEFAULT_ORG_ID)
+    prop_id = str(event.get("property_id") or ALDER_PROP_ID)
+    guest_name = str(payload.get("guest_name") or "Hotel Guest")
+    room_label = str(payload.get("room_number") or "RM 304")
+    stay_dates = str(payload.get("dates_full") or "Upcoming Stay")
+    nights = int(payload.get("nights") or 1)
+    nightly_rate = to_money(payload.get("nightly_rate") or "260.00")
+    tax_amount = to_money(payload.get("tax_amount") or "0.00")
+    room_subtotal = to_money(nightly_rate * nights)
+    total_amount = to_money(payload.get("total_amount") or (room_subtotal + tax_amount))
+    folio_code = f"FOL-{res_code.replace('VRV-', '')}"
+
+    async with AsyncSessionLocal() as session:
+        existing = (
+            await session.execute(
+                text(
+                    "SELECT id FROM bil.folios WHERE organization_id = :org AND reservation_id = :res"
+                ),
+                {"org": org_id, "res": res_code},
+            )
+        ).first()
+        if existing:
+            return
+
+        fid = str(uuid4())
+        inserted = (
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO bil.folios (
+                        id, organization_id, property_id, code, reservation_id,
+                        guest_name, room_label, stay_dates, total_amount, balance_amount, status
+                    )
+                    VALUES (:id, :org, :prop, :code, :res, :gn, :rl, :sd, :tot, :bal, 'Open')
+                    ON CONFLICT (code) DO NOTHING
+                    RETURNING id
+                    """
+                ),
+                {
+                    "id": fid,
+                    "org": org_id,
+                    "prop": prop_id,
+                    "code": folio_code,
+                    "res": res_code,
+                    "gn": guest_name,
+                    "rl": room_label,
+                    "sd": stay_dates,
+                    "tot": total_amount,
+                    "bal": total_amount,
+                },
+            )
+        ).first()
+        if not inserted:
+            return
+
+        await session.execute(
+            text(
+                """
+                INSERT INTO bil.folio_items (organization_id, folio_id, label, amount, is_credit)
+                VALUES (:org, :fid, :label, :amt, FALSE)
+                """
+            ),
+            {
+                "org": org_id,
+                "fid": fid,
+                "label": f"Room Rate ({nights} × ${nightly_rate:.2f})",
+                "amt": room_subtotal,
+            },
+        )
+        if tax_amount > Decimal("0.00"):
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO bil.folio_items (organization_id, folio_id, label, amount, is_credit)
+                    VALUES (:org, :fid, :label, :amt, FALSE)
+                    """
+                ),
+                {
+                    "org": org_id,
+                    "fid": fid,
+                    "label": "VAT & City Hospitality Tax",
+                    "amt": tax_amount,
+                },
+            )
+        await session.commit()
+        logger.info("Auto-created folio %s for reservation %s via Kafka", folio_code, res_code)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     try:
         await init_billing_schema()
     except Exception:
         pass
-    yield
+    stop_event = asyncio.Event()
+    consumer_task = asyncio.create_task(
+        run_event_consumer(
+            group_id="vorvik-billing-consumer",
+            handler=_handle_billing_event,
+            stop_event=stop_event,
+        )
+    )
+    try:
+        yield
+    finally:
+        stop_event.set()
+        consumer_task.cancel()
+        try:
+            await consumer_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(title="VORWIK Billing & Payments Service", version="1.0.0", lifespan=lifespan)
@@ -306,6 +425,7 @@ async def record_payment(
         payload={"folio_code": code, "amount": str(applied), "balance": str(next_balance)},
     )
     await session.commit()
+    trigger_outbox_relay()
     return resp
 
 
@@ -366,6 +486,7 @@ async def issue_refund(
         payload={"folio_code": code, "refund_amount": str(refund_amt), "reason": body.reason},
     )
     await session.commit()
+    trigger_outbox_relay()
     return {"id": code, "refunded": float(refund_amt), "status": "Refund Recorded"}
 
 

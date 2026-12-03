@@ -3,11 +3,12 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vorvik_shared.cache import cache_delete, cache_get_json, cache_set_json
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import write_outbox_event
 from vorvik_shared.security import TenantContext, require_auth, require_permission
@@ -155,9 +156,16 @@ async def health():
 
 @app.get("/api/v1/properties")
 async def list_properties(
+    response: Response,
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
+    cache_key = f"properties:{ctx.organization_id}"
+    cached = await cache_get_json(cache_key)
+    if cached is not None:
+        response.headers["X-Cache"] = "HIT"
+        return cached
+
     await set_tenant_rls_context(session, ctx.organization_id)
     rows = (
         await session.execute(
@@ -173,7 +181,7 @@ async def list_properties(
             {"org_id": ctx.organization_id},
         )
     ).mappings().all()
-    return [
+    payload = [
         {
             "id": r["slug"],
             "name": r["name"],
@@ -189,6 +197,9 @@ async def list_properties(
         }
         for r in rows
     ]
+    await cache_set_json(cache_key, payload, ttl_seconds=60)
+    response.headers["X-Cache"] = "MISS"
+    return payload
 
 
 @app.put("/api/v1/properties/{slug}/settings")
@@ -226,14 +237,22 @@ async def update_property_settings(
     if not res:
         raise HTTPException(status_code=404, detail="Property not found")
     await session.commit()
+    await cache_delete(f"properties:{ctx.organization_id}")
     return {"status": "updated", "slug": slug}
 
 
 @app.get("/api/v1/rooms")
 async def list_rooms(
+    response: Response,
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
+    cache_key = f"rooms:{ctx.organization_id}"
+    cached = await cache_get_json(cache_key)
+    if cached is not None:
+        response.headers["X-Cache"] = "HIT"
+        return cached
+
     await set_tenant_rls_context(session, ctx.organization_id)
     rows = (
         await session.execute(
@@ -249,7 +268,7 @@ async def list_rooms(
             {"org_id": ctx.organization_id},
         )
     ).mappings().all()
-    return [
+    payload = [
         {
             "id": r["room_key"],
             "number": r["room_number"],
@@ -263,6 +282,9 @@ async def list_rooms(
         }
         for r in rows
     ]
+    await cache_set_json(cache_key, payload, ttl_seconds=60)
+    response.headers["X-Cache"] = "MISS"
+    return payload
 
 
 @app.patch("/api/v1/rooms/{room_key}/housekeeping")
@@ -317,6 +339,7 @@ async def update_room_housekeeping(
         payload={"room_key": room_key, "housekeeping": body.housekeeping},
     )
     await session.commit()
+    await cache_delete(f"rooms:{ctx.organization_id}")
     return {"id": room_key, "housekeeping": body.housekeeping}
 
 
@@ -359,4 +382,5 @@ async def toggle_room_ooo(
         payload={"room_key": room_key, "occupancy": next_occ, "housekeeping": next_hk},
     )
     await session.commit()
+    await cache_delete(f"rooms:{ctx.organization_id}")
     return {"id": room_key, "occupancy": next_occ, "housekeeping": next_hk}

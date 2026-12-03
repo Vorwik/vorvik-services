@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 from contextlib import asynccontextmanager
 from uuid import UUID, uuid4
 
@@ -10,7 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import write_outbox_event
+from vorvik_shared.events import run_event_consumer
 from vorvik_shared.security import TenantContext, require_auth
+
+logger = logging.getLogger("vorvik.operations")
 
 DEFAULT_ORG_ID = "11111111-1111-1111-1111-111111111111"
 ALDER_PROP_ID = "22222222-2222-2222-2222-222222222221"
@@ -126,13 +131,88 @@ async def init_operations_schema() -> None:
         await session.commit()
 
 
+async def _handle_operations_event(event: dict) -> None:
+    """Kafka consumer: auto-enqueue arrivals on reservation.created & clean up on cancellation."""
+    etype = event.get("event_type")
+    payload = event.get("payload") or {}
+    res_code = str(payload.get("code") or "")
+    if not res_code:
+        return
+
+    org_id = str(event.get("organization_id") or DEFAULT_ORG_ID)
+    prop_id = str(event.get("property_id") or ALDER_PROP_ID)
+
+    if etype == "reservation.created":
+        guest_name = str(payload.get("guest_name") or "Hotel Guest")
+        room = payload.get("room_number") or "RM 304"
+        room_type = str(payload.get("room_type") or "Deluxe King")
+        nights = int(payload.get("nights") or 1)
+        channel = str(payload.get("channel") or "Direct")
+        balance = float(payload.get("total_amount") or 0)
+
+        async with AsyncSessionLocal() as session:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO ops.front_desk_items (
+                        organization_id, property_id, code, guest_name, meta,
+                        room, room_type, readiness, eta_or_time, balance, queue
+                    )
+                    VALUES (
+                        :org, :prop, :code, :gn, :meta,
+                        :rm, :rt, 'Inspected', '15:00', :bal, 'arrivals'
+                    )
+                    ON CONFLICT (code) DO NOTHING
+                    """
+                ),
+                {
+                    "org": org_id,
+                    "prop": prop_id,
+                    "code": res_code,
+                    "gn": guest_name,
+                    "meta": f"{channel} · {nights} Nights",
+                    "rm": room,
+                    "rt": room_type,
+                    "bal": balance,
+                },
+            )
+            await session.commit()
+            logger.info("Auto-enqueued arrival %s on Front Desk via Kafka", res_code)
+    elif etype == "reservation.cancelled":
+        async with AsyncSessionLocal() as session:
+            await session.execute(
+                text(
+                    "DELETE FROM ops.front_desk_items WHERE organization_id = :org AND code = :code"
+                ),
+                {"org": org_id, "code": res_code},
+            )
+            await session.commit()
+            logger.info("Removed cancelled reservation %s from Front Desk via Kafka", res_code)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     try:
         await init_operations_schema()
     except Exception:
         pass
-    yield
+    stop_event = asyncio.Event()
+    consumer_task = asyncio.create_task(
+        run_event_consumer(
+            group_id="vorvik-operations-consumer",
+            handler=_handle_operations_event,
+            stop_event=stop_event,
+        )
+    )
+    try:
+        yield
+    finally:
+        stop_event.set()
+        consumer_task.cancel()
+        try:
+            await consumer_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(title="VORWIK Operations Service (Front Desk & Housekeeping)", version="1.0.0", lifespan=lifespan)

@@ -17,6 +17,7 @@ from vorvik_shared.domain import (
     validate_reservation_transition,
     write_outbox_event,
 )
+from vorvik_shared.events import trigger_outbox_relay
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
 DEFAULT_ORG_ID = "11111111-1111-1111-1111-111111111111"
@@ -329,9 +330,22 @@ async def create_reservation(
         aggregate_type="reservation",
         aggregate_id=UUID(res_id),
         event_type="reservation.created",
-        payload={"code": code, "room_type": body.roomType, "nights": price.nights},
+        payload={
+            "code": code,
+            "guest_name": body.guestName.strip(),
+            "room_number": body.roomNumber,
+            "room_type": body.roomType,
+            "dates_short": dates_short,
+            "dates_full": dates_full,
+            "nights": price.nights,
+            "nightly_rate": str(price.nightly_rate),
+            "tax_amount": str(price.vat_amount + price.city_tax_amount),
+            "total_amount": str(price.total_amount),
+            "channel": body.channel,
+        },
     )
     await session.commit()
+    trigger_outbox_relay()
     return response_payload
 
 
@@ -380,6 +394,7 @@ async def update_reservation_nights(
         payload={"code": code, "nights": new_nights},
     )
     await session.commit()
+    trigger_outbox_relay()
     return {"id": code, "nights": new_nights}
 
 
@@ -435,4 +450,5 @@ async def cancel_reservation(
         payload={"code": code, "reason": body.reason},
     )
     await session.commit()
+    trigger_outbox_relay()
     return {"id": code, "bookingStatus": "Cancelled"}

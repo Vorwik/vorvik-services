@@ -140,3 +140,55 @@ def test_decimal_price_calculation_no_float_drift():
     assert breakdown.city_tax_amount == Decimal("10.50")
     assert breakdown.total_amount == Decimal("815.78")
     assert to_money("0.1") + to_money("0.2") == Decimal("0.30")
+
+
+def test_event_envelope_and_partition_key_deterministic():
+    from vorvik_shared.events import build_event_envelope, partition_key_for_event
+
+    env = build_event_envelope(
+        event_id="evt-123",
+        event_type="reservation.created",
+        organization_id="org-hotel-a",
+        property_id="prop-alder",
+        aggregate_type="reservation",
+        aggregate_id="res-999",
+        payload={"code": "VRV-8855", "nights": 2},
+    )
+    assert env["event_id"] == "evt-123"
+    assert env["event_type"] == "reservation.created"
+    assert env["payload"]["code"] == "VRV-8855"
+    assert partition_key_for_event(env) == b"org-hotel-a:res-999"
+
+
+def test_redis_rate_limiter_enforces_limit_and_retry_after():
+    import asyncio
+    from vorvik_shared.cache import check_rate_limit
+
+    class FakeRedis:
+        def __init__(self):
+            self.counts: dict[str, int] = {}
+            self.ttls: dict[str, int] = {}
+
+        async def incr(self, key: str) -> int:
+            self.counts[key] = self.counts.get(key, 0) + 1
+            return self.counts[key]
+
+        async def expire(self, key: str, seconds: int) -> bool:
+            self.ttls[key] = seconds
+            return True
+
+        async def ttl(self, key: str) -> int:
+            return self.ttls.get(key, 60)
+
+    fake = FakeRedis()
+
+    async def _exercise():
+        r1 = await check_rate_limit("ratelimit:login:1.2.3.4:a@b.ch", limit=2, window_seconds=60, client=fake)
+        r2 = await check_rate_limit("ratelimit:login:1.2.3.4:a@b.ch", limit=2, window_seconds=60, client=fake)
+        r3 = await check_rate_limit("ratelimit:login:1.2.3.4:a@b.ch", limit=2, window_seconds=60, client=fake)
+        return r1, r2, r3
+
+    r1, r2, r3 = asyncio.run(_exercise())
+    assert r1.allowed is True and r1.remaining == 1
+    assert r2.allowed is True and r2.remaining == 0
+    assert r3.allowed is False and r3.remaining == 0 and r3.retry_after == 60

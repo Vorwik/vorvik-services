@@ -1,9 +1,20 @@
 from __future__ import annotations
 
-from fastapi import Depends, FastAPI, Query
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+
+from fastapi import Depends, FastAPI, Query, Response
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from vorvik_shared.cache import cache_delete_prefix, cache_get_json, cache_set_json
+from vorvik_shared.database import get_db_session
+from vorvik_shared.events import run_event_consumer
 from vorvik_shared.security import TenantContext, require_permission
 
-app = FastAPI(title="VORWIK Analytics & Reporting Service", version="1.0.0")
+logger = logging.getLogger("vorvik.analytics")
 
 ANALYTICS_SNAPSHOTS = {
     "30d": {
@@ -44,6 +55,54 @@ ANALYTICS_SNAPSHOTS = {
     },
 }
 
+INVALIDATING_EVENTS = {
+    "reservation.created",
+    "reservation.modified",
+    "reservation.cancelled",
+    "payment.recorded",
+    "payment.refunded",
+}
+
+
+async def _handle_analytics_event(event: dict) -> None:
+    """Kafka consumer: invalidate cached KPI rollups whenever bookings or payments change."""
+    if event.get("event_type") not in INVALIDATING_EVENTS:
+        return
+    org_id = event.get("organization_id")
+    if not org_id:
+        return
+    removed = await cache_delete_prefix(f"analytics:{org_id}:")
+    logger.info(
+        "Invalidated %d cached analytics keys for org %s on event %s",
+        removed,
+        org_id,
+        event.get("event_type"),
+    )
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    stop_event = asyncio.Event()
+    consumer_task = asyncio.create_task(
+        run_event_consumer(
+            group_id="vorvik-analytics-consumer",
+            handler=_handle_analytics_event,
+            stop_event=stop_event,
+        )
+    )
+    try:
+        yield
+    finally:
+        stop_event.set()
+        consumer_task.cancel()
+        try:
+            await consumer_task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(title="VORWIK Analytics & Reporting Service", version="1.0.0", lifespan=lifespan)
+
 
 @app.get("/health")
 async def health():
@@ -52,11 +111,51 @@ async def health():
 
 @app.get("/api/v1/analytics/summary")
 async def analytics_summary(
+    response: Response,
     range: str = Query(default="30d", pattern="^(30d|90d|ytd)$"),
     ctx: TenantContext = Depends(require_permission("analytics:read")),
+    session: AsyncSession = Depends(get_db_session),
 ):
-    return {
+    cache_key = f"analytics:{ctx.organization_id}:{range}"
+    cached = await cache_get_json(cache_key)
+    if cached is not None:
+        response.headers["X-Cache"] = "HIT"
+        return cached
+
+    live_reservations = 0
+    live_open_folios = 0
+    try:
+        live_reservations = int(
+            (
+                await session.execute(
+                    text("SELECT COUNT(*) FROM res.reservations WHERE organization_id = :org"),
+                    {"org": ctx.organization_id},
+                )
+            ).scalar()
+            or 0
+        )
+        live_open_folios = int(
+            (
+                await session.execute(
+                    text(
+                        "SELECT COUNT(*) FROM bil.folios WHERE organization_id = :org AND status != 'Settled'"
+                    ),
+                    {"org": ctx.organization_id},
+                )
+            ).scalar()
+            or 0
+        )
+    except Exception:
+        pass
+
+    payload = {
         "organization_id": ctx.organization_id,
         "range": range,
         **ANALYTICS_SNAPSHOTS[range],
+        "liveReservationsCount": live_reservations,
+        "liveOpenFoliosCount": live_open_folios,
+        "computedAt": datetime.now(timezone.utc).isoformat(),
     }
+    await cache_set_json(cache_key, payload, ttl_seconds=60)
+    response.headers["X-Cache"] = "MISS"
+    return payload

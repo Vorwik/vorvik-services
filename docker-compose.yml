@@ -196,11 +196,11 @@ services:
       redis:
         condition: service_healthy
 
-  # --- Async Background Workers (Celery) ---
+  # --- Async Background Workers (Celery Worker + Beat Scheduler) ---
   celery-worker:
     image: vorvik-pms-api:local
     working_dir: /app/services/reservation-service
-    command: ["celery", "-A", "app.worker.celery_app", "worker", "--loglevel=info"]
+    command: ["celery", "-A", "app.worker.celery_app", "worker", "-B", "--concurrency=1", "--loglevel=info"]
     environment:
       <<: *service-env
       SERVICE_NAME: celery-worker
@@ -209,6 +209,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      redpanda:
+        condition: service_started
 
 volumes:
   postgres_data:
