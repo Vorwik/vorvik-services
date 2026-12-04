@@ -25,6 +25,9 @@ def normalize_asyncpg_url(raw_url: str) -> tuple[str, dict]:
     params.pop("channel_binding", None)
     if sslmode in {"require", "verify-ca", "verify-full", "prefer"}:
         connect_args["ssl"] = "require"
+    if "-pooler." in parts.netloc:
+        # Neon PgBouncer transaction pooler requires disabling asyncpg prepared-statement cache
+        connect_args["statement_cache_size"] = 0
 
     clean_url = urlunsplit(
         (parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment)
