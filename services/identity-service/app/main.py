@@ -19,7 +19,7 @@ from vorvik_shared.cache import check_rate_limit
 from vorvik_shared.config import get_settings
 from vorvik_shared.database import AsyncSessionLocal, get_db_session
 from vorvik_shared.domain import write_outbox_event
-from vorvik_shared.email import send_staff_invitation_email
+from vorvik_shared.email import send_sales_inquiry_notification_email, send_staff_invitation_email
 from vorvik_shared.entitlements import (
     DEFAULT_PLATFORM_ORG_ID,
     FEATURE_LABELS,
@@ -1293,6 +1293,7 @@ class SalesInquiryRequest(BaseModel):
     email: EmailStr
     phone: str = Field(default="", max_length=64)
     hotelName: str = Field(default="", max_length=200)
+    country: str = Field(default="", max_length=80)
     roomsCount: int = Field(default=15, ge=1, le=50000)
     requestedPackage: str = Field(default="pro", max_length=32)
     message: str = Field(default="", max_length=2000)
@@ -1391,11 +1392,11 @@ async def submit_sales_inquiry(
         text(
             """
             INSERT INTO iam.sales_inquiries (
-                id, full_name, email, phone, hotel_name, rooms_count,
+                id, full_name, email, phone, hotel_name, country, rooms_count,
                 requested_package, message, organization_id, source_page, status
             )
             VALUES (
-                :id, :fn, :em, :ph, :hn, :rc,
+                :id, :fn, :em, :ph, :hn, :cty, :rc,
                 :pkg, :msg, :org, :src, 'New'
             )
             """
@@ -1406,6 +1407,7 @@ async def submit_sales_inquiry(
             "em": str(body.email).strip().lower(),
             "ph": body.phone.strip(),
             "hn": body.hotelName.strip(),
+            "cty": body.country.strip(),
             "rc": body.roomsCount,
             "pkg": body.requestedPackage.strip().lower(),
             "msg": body.message.strip(),
@@ -1416,19 +1418,36 @@ async def submit_sales_inquiry(
     await session.execute(
         text(
             """
-            INSERT INTO iam.web_analytics_events (event_type, path, device_type, metadata)
-            VALUES ('inquiry', :path, 'desktop', CAST(:meta AS jsonb))
+            INSERT INTO iam.web_analytics_events (event_type, path, device_type, country, metadata)
+            VALUES ('inquiry', :path, 'desktop', :cty, CAST(:meta AS jsonb))
             """
         ),
         {
             "path": body.sourcePage.strip()[:240] or "/pricing",
-            "meta": __import__("json").dumps({"package": body.requestedPackage, "rooms": body.roomsCount}),
+            "cty": body.country.strip()[:64],
+            "meta": __import__("json").dumps(
+                {"package": body.requestedPackage, "rooms": body.roomsCount, "country": body.country.strip()}
+            ),
         },
     )
     await session.commit()
+
+    email_alert = await send_sales_inquiry_notification_email(
+        full_name=body.fullName.strip(),
+        lead_email=str(body.email).strip().lower(),
+        phone=body.phone.strip(),
+        hotel_name=body.hotelName.strip(),
+        country=body.country.strip(),
+        rooms_count=body.roomsCount,
+        requested_package=body.requestedPackage.strip().lower(),
+        message=body.message.strip(),
+        source_page=body.sourcePage.strip()[:120],
+    )
     return {
         "id": inq_id,
         "status": "New",
+        "country": body.country.strip(),
+        "emailNotification": email_alert,
         "message": "Thank you! Our VORWIK hospitality specialists will contact you shortly to tailor your plan.",
     }
 
@@ -1953,7 +1972,7 @@ async def superadmin_list_inquiries(
         await session.execute(
             text(
                 """
-                SELECT id, full_name, email, phone, hotel_name, rooms_count,
+                SELECT id, full_name, email, phone, hotel_name, country, rooms_count,
                        requested_package, message, organization_id, source_page,
                        status, internal_notes, created_at
                 FROM iam.sales_inquiries
@@ -1970,6 +1989,7 @@ async def superadmin_list_inquiries(
             "email": r["email"],
             "phone": r["phone"] or "",
             "hotelName": r["hotel_name"] or "",
+            "country": r["country"] or "",
             "roomsCount": int(r["rooms_count"] or 0),
             "requestedPackage": r["requested_package"],
             "message": r["message"] or "",

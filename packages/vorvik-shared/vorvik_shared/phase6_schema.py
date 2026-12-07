@@ -45,6 +45,7 @@ PHASE6_DDL: tuple[str, ...] = (
         email             VARCHAR(255) NOT NULL,
         phone             VARCHAR(64) NOT NULL DEFAULT '',
         hotel_name        VARCHAR(200) NOT NULL DEFAULT '',
+        country           VARCHAR(80) NOT NULL DEFAULT '',
         rooms_count       INT NOT NULL DEFAULT 10,
         requested_package VARCHAR(32) NOT NULL DEFAULT 'pro',
         message           TEXT NOT NULL DEFAULT '',
@@ -56,6 +57,7 @@ PHASE6_DDL: tuple[str, ...] = (
         updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
     """,
+    "ALTER TABLE iam.sales_inquiries ADD COLUMN IF NOT EXISTS country VARCHAR(80) NOT NULL DEFAULT ''",
     "CREATE INDEX IF NOT EXISTS idx_sales_inquiries_created ON iam.sales_inquiries (created_at DESC)",
     """
     CREATE TABLE IF NOT EXISTS iam.web_analytics_events (

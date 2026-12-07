@@ -239,3 +239,52 @@ async def send_staff_invitation_email(
             "If you did not expect this invitation, you can safely ignore this email.",
         ),
     )
+
+
+async def send_sales_inquiry_notification_email(
+    *,
+    full_name: str,
+    lead_email: str,
+    phone: str,
+    hotel_name: str,
+    country: str,
+    rooms_count: int,
+    requested_package: str,
+    message: str,
+    source_page: str,
+) -> dict[str, Any]:
+    """Notify VORWIK sales team immediately when a hotel submits the Talk to Us / Upgrade form."""
+    settings = get_settings()
+    target = (settings.sales_notify_email or "sachinigunasekara2004@gmail.com").strip()
+    e = html.escape
+    superadmin_url = f"{settings.public_app_url.rstrip('/')}/superadmin"
+    body = f"""
+      <p style="margin:0 0 14px;">A new hotel lead just requested to talk with VORWIK Sales!</p>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;background:#f7faf8;border:1px solid #dce7e1;border-radius:8px;margin-bottom:16px;">
+        <tr><td style="padding:8px 14px;color:#5a6b62;">Contact Name</td><td style="padding:8px 14px;text-align:right;font-weight:600;">{e(full_name)}</td></tr>
+        <tr><td style="padding:8px 14px;color:#5a6b62;">Email</td><td style="padding:8px 14px;text-align:right;font-family:monospace;">{e(lead_email)}</td></tr>
+        <tr><td style="padding:8px 14px;color:#5a6b62;">Phone / WhatsApp</td><td style="padding:8px 14px;text-align:right;">{e(phone or "Not provided")}</td></tr>
+        <tr><td style="padding:8px 14px;color:#5a6b62;">Hotel / Group</td><td style="padding:8px 14px;text-align:right;font-weight:600;">{e(hotel_name or "Not specified")}</td></tr>
+        <tr><td style="padding:8px 14px;color:#5a6b62;">Country</td><td style="padding:8px 14px;text-align:right;font-weight:700;color:#066839;">{e(country or "Not specified")}</td></tr>
+        <tr><td style="padding:8px 14px;color:#5a6b62;">Room Count</td><td style="padding:8px 14px;text-align:right;font-family:monospace;">{rooms_count} rooms</td></tr>
+        <tr><td style="padding:8px 14px;color:#5a6b62;">Requested Package</td><td style="padding:8px 14px;text-align:right;text-transform:uppercase;font-weight:700;color:#066839;">{e(requested_package)}</td></tr>
+        <tr><td style="padding:8px 14px;color:#5a6b62;">Source Page</td><td style="padding:8px 14px;text-align:right;font-family:monospace;">{e(source_page)}</td></tr>
+      </table>
+      {f"<div style='padding:12px 14px;background:#eef6f1;border-radius:6px;font-size:13px;margin-bottom:18px;'><strong>Message:</strong><br/>{e(message)}</div>" if message.strip() else ""}
+      <div style="text-align:center;margin-top:18px;">
+        <a href="{e(superadmin_url)}" style="display:inline-block;background:#066839;color:#ffffff;text-decoration:none;font-weight:600;padding:11px 22px;border-radius:6px;font-size:14px;">
+          Open Superadmin Leads Inbox →
+        </a>
+      </div>
+    """
+    return await send_email(
+        to=target,
+        reply_to=lead_email,
+        subject=f"New VORWIK Lead ({country or 'Global'} · {rooms_count} rooms): {hotel_name or full_name}",
+        html_body=_shell(
+            f"New Sales Inquiry · {requested_package.upper()}",
+            f"{hotel_name or full_name} ({country or 'Global'})",
+            body,
+            "Reply directly to this email to respond to the hotel contact.",
+        ),
+    )

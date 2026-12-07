@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     # Transactional Email (Resend — free 3,000 emails/mo)
     resend_api_key: str = ""
     resend_from_email: str = "VORWIK Reservations <reservations@vorwik.com>"
+    sales_notify_email: str = "sachinigunasekara2004@gmail.com"
     public_app_url: str = "https://vorwik.com"
 
 
