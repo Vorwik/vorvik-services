@@ -33,6 +33,11 @@
     { "source": "/api/v1/staff", "destination": "/api/identity.py" },
     { "source": "/api/v1/audit-logs/:path*", "destination": "/api/identity.py" },
     { "source": "/api/v1/audit-logs", "destination": "/api/identity.py" },
+    { "source": "/api/v1/superadmin/:path*", "destination": "/api/identity.py" },
+    { "source": "/api/v1/billing-plan/:path*", "destination": "/api/identity.py" },
+    { "source": "/api/v1/public/packages", "destination": "/api/identity.py" },
+    { "source": "/api/v1/public/inquiries", "destination": "/api/identity.py" },
+    { "source": "/api/v1/public/telemetry", "destination": "/api/identity.py" },
 
     { "source": "/api/v1/properties/:path*", "destination": "/api/property.py" },
     { "source": "/api/v1/properties", "destination": "/api/property.py" },

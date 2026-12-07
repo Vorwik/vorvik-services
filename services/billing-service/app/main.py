@@ -20,6 +20,7 @@ from vorvik_shared.audit import record_audit_log
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import to_money, write_outbox_event
 from vorvik_shared.email import send_folio_invoice_email
+from vorvik_shared.entitlements import require_feature
 from vorvik_shared.events import claim_event_once, run_event_consumer, trigger_outbox_relay
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.pdf import render_folio_invoice_pdf
@@ -487,6 +488,8 @@ async def post_folio_charge(
 ):
     """Post an itemized incidental charge (F&B, Minibar, Spa, Laundry, Discount, etc.) to Window 1 or Window 2."""
     await set_tenant_rls_context(session, ctx.organization_id)
+    if body.windowNo == 2:
+        await require_feature(session, ctx.organization_id, "split_folios")
     folio = (
         await session.execute(
             text(
@@ -643,6 +646,7 @@ async def transfer_charge_window(
 ):
     """Split Folio: move a charge between Window 1 (Guest) and Window 2 (Corporate / Company)."""
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "split_folios")
     folio = (
         await session.execute(
             text(

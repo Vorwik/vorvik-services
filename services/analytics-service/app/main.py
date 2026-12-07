@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.cache import cache_delete_prefix, cache_get_json, cache_set_json
 from vorvik_shared.database import get_db_session, set_tenant_rls_context
+from vorvik_shared.entitlements import require_feature
 from vorvik_shared.events import run_event_consumer
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.security import TenantContext, require_permission
@@ -237,6 +238,7 @@ async def export_arrivals_csv(
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "advanced_analytics")
     prop = await _resolve_property(session, ctx, property_id)
     rows = (
         await session.execute(
@@ -268,6 +270,7 @@ async def export_in_house_csv(
 ):
     """Fire-safety & police compliance in-house guest register (Room, Name, Passport/ID, Nationality)."""
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "advanced_analytics")
     prop = await _resolve_property(session, ctx, property_id)
     rows = (
         await session.execute(
@@ -299,6 +302,7 @@ async def export_revenue_ledger_csv(
 ):
     """Accountant itemized revenue & payments ledger (non-voided append-only folio lines)."""
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "advanced_analytics")
     prop = await _resolve_property(session, ctx, property_id)
     rows = (
         await session.execute(
@@ -331,6 +335,7 @@ async def export_tax_summary_csv(
 ):
     """Payment method & tax collection summary for monthly VAT/GST filing."""
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "advanced_analytics")
     prop = await _resolve_property(session, ctx, property_id)
     rows = (
         await session.execute(

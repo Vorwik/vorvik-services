@@ -22,6 +22,7 @@ from vorvik_shared.cache import cache_delete_prefix, cache_get_json, cache_set_j
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import validate_reservation_transition, write_outbox_event
 from vorvik_shared.email import send_booking_confirmation_email
+from vorvik_shared.entitlements import require_feature
 from vorvik_shared.events import trigger_outbox_relay
 from vorvik_shared.ical import ICalBlockEvent, build_room_ical_feed, parse_ical_events, validate_ical_import_url
 from vorvik_shared.observability import setup_observability
@@ -1496,6 +1497,7 @@ async def public_hotel_availability(
 
     prop_id = str(prop["id"])
     org_id = str(prop["organization_id"])
+    await require_feature(session, org_id, "direct_booking")
     await set_tenant_rls_context(session, org_id)
 
     blocked_rows = (
@@ -1676,6 +1678,7 @@ async def public_direct_book(
 
     prop_id = str(prop["id"])
     org_id = str(prop["organization_id"])
+    await require_feature(session, org_id, "direct_booking")
     await set_tenant_rls_context(session, org_id)
 
     endpoint_tag = f"POST:/api/v1/public/hotels/{prop['slug']}/book"
@@ -2279,6 +2282,7 @@ async def create_channel_connection(
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "ota_ical_sync")
     prop = await _resolve_property(session, ctx, body.propertyId)
     prop_id = str(prop["id"])
 
@@ -2601,6 +2605,7 @@ async def sync_channel_connection(
 ):
     """Trigger immediate two-way iCal import sync for a single OTA channel connection."""
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "ota_ical_sync")
     conn = (
         await session.execute(
             text(

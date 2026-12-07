@@ -18,6 +18,7 @@ from vorvik_shared.audit import record_audit_log
 from vorvik_shared.cache import cache_delete_prefix
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import to_money, write_outbox_event
+from vorvik_shared.entitlements import require_feature
 from vorvik_shared.events import claim_event_once, run_event_consumer
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase2_schema import ensure_phase2_schema
@@ -1055,6 +1056,7 @@ async def create_maintenance_ticket(
 ):
     """Create Maintenance Work Order and optionally place an ACID Out-of-Order (OOO) date block on the Tape Chart."""
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "maintenance_ooo")
     prop_id = await _resolve_property_id(session, ctx)
 
     rm = (
@@ -1487,6 +1489,7 @@ async def run_night_audit(
 ):
     """Idempotent ACID Night Audit: locks business_date, posts nightly room+tax, marks No-Shows, advances date +1, saves Flash Report."""
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "night_audit")
     prop_id = await _resolve_property_id(session, ctx, property_id)
 
     prop = (
@@ -1833,6 +1836,7 @@ async def open_cash_shift(
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "night_audit")
     prop_id = await _resolve_property_id(session, ctx, property_id)
 
     existing_open = (

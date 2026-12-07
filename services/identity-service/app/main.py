@@ -20,7 +20,17 @@ from vorvik_shared.config import get_settings
 from vorvik_shared.database import AsyncSessionLocal, get_db_session
 from vorvik_shared.domain import write_outbox_event
 from vorvik_shared.email import send_staff_invitation_email
+from vorvik_shared.entitlements import (
+    DEFAULT_PLATFORM_ORG_ID,
+    FEATURE_LABELS,
+    get_org_entitlements,
+    invalidate_all_entitlements,
+    invalidate_org_entitlements,
+    require_feature,
+    require_quota,
+)
 from vorvik_shared.observability import setup_observability
+from vorvik_shared.phase6_schema import ensure_phase6_schema
 from vorvik_shared.security import (
     ROLE_PERMISSIONS,
     TenantContext,
@@ -30,6 +40,7 @@ from vorvik_shared.security import (
     hash_refresh_token,
     require_auth,
     require_permission,
+    require_superadmin,
     verify_password,
 )
 
@@ -178,6 +189,30 @@ async def init_iam_schema() -> None:
                         "last_active": last_active,
                     },
                 )
+        await ensure_phase6_schema(session)
+        # Bootstrap VORWIK Platform Superadmin idempotently
+        sa_email = os.getenv("SUPERADMIN_EMAIL", "superadmin@vorwik.com").strip().lower()
+        sa_exists = (
+            await session.execute(text("SELECT id FROM iam.users WHERE email = :em"), {"em": sa_email})
+        ).first()
+        if not sa_exists:
+            sa_pw = hash_password(os.getenv("SUPERADMIN_PASSWORD", "VorvikAdmin2026!"))
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO iam.users (
+                        organization_id, code, full_name, email, password_hash,
+                        role, properties_label, property_ids, last_active, status, is_active
+                    )
+                    VALUES (
+                        :org, 'SA-01', 'VORWIK Platform Superadmin', :em, :pw,
+                        'Superadmin', 'All Platform Tenants', '["*"]'::jsonb, 'Active', 'Active', TRUE
+                    )
+                    ON CONFLICT (email) DO NOTHING
+                    """
+                ),
+                {"org": DEFAULT_PLATFORM_ORG_ID, "em": sa_email, "pw": sa_pw},
+            )
         await session.commit()
 
 
@@ -454,6 +489,32 @@ async def signup_hotel(
         entity_ref=slug,
         metadata={"hotel_name": body.hotel_name.strip(), "currency": currency_code, "city": body.city.strip()},
         ip_address=client_ip,
+    )
+
+    # Auto-provision 14-day Pro Trial subscription (Phase 6)
+    await session.execute(
+        text(
+            """
+            INSERT INTO iam.org_subscriptions (
+                organization_id, package_code, status, trial_ends_at, billing_notes, updated_by
+            )
+            VALUES (
+                :org, 'pro', 'Trial', NOW() + INTERVAL '14 days',
+                '14-day Pro trial started at hotel signup', 'system'
+            )
+            ON CONFLICT (organization_id) DO NOTHING
+            """
+        ),
+        {"org": org_id},
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO iam.web_analytics_events (event_type, path, device_type, metadata)
+            VALUES ('signup', '/signup', 'desktop', CAST(:meta AS jsonb))
+            """
+        ),
+        {"meta": __import__("json").dumps({"hotel": body.hotel_name.strip(), "currency": currency_code})},
     )
 
     await session.commit()
@@ -870,7 +931,11 @@ async def logout(
 
 
 @app.get("/api/v1/auth/me")
-async def me(ctx: TenantContext = Depends(require_auth)):
+async def me(
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    entitlements = await get_org_entitlements(session, ctx.organization_id)
     return {
         "user_id": ctx.user_id,
         "email": ctx.email,
@@ -880,6 +945,8 @@ async def me(ctx: TenantContext = Depends(require_auth)):
         "property_ids": ctx.property_ids,
         "permissions": _permissions_for_role(ctx.role),
         "is_demo_sandbox": str(ctx.organization_id) == DEFAULT_ORG_ID,
+        "is_superadmin": ctx.role == "Superadmin",
+        "entitlements": entitlements,
     }
 
 
@@ -938,7 +1005,15 @@ async def invite_staff(
         text("SELECT COUNT(*) FROM iam.users WHERE organization_id = :org_id"),
         {"org_id": ctx.organization_id},
     )
-    code = f"ST-{(count_res.scalar() or 0) + 1:02d}"
+    total_staff = int(count_res.scalar() or 0)
+    active_staff_res = await session.execute(
+        text("SELECT COUNT(*) FROM iam.users WHERE organization_id = :org_id AND is_active = TRUE"),
+        {"org_id": ctx.organization_id},
+    )
+    active_staff = int(active_staff_res.scalar() or 0)
+    await require_quota(session, ctx.organization_id, quota_key="maxStaff", current_count=active_staff, increment=1)
+
+    code = f"ST-{total_staff + 1:02d}"
     user_id = str(uuid4())
     temp_hash = hash_password(secrets.token_urlsafe(32))
     prop_ids = body.property_ids if body.property_ids else ["*"]
@@ -1167,6 +1242,8 @@ async def list_audit_logs(
     ctx: TenantContext = Depends(require_permission("audit:read")),
     session: AsyncSession = Depends(get_db_session),
 ):
+    if ctx.role != "Superadmin":
+        await require_feature(session, ctx.organization_id, "audit_log")
     where = "WHERE organization_id = :org_id"
     params: dict = {"org_id": ctx.organization_id, "limit": limit}
     if action:
@@ -1205,3 +1282,730 @@ async def list_audit_logs(
         }
         for r in rows
     ]
+
+
+# ---------------------------------------------------------------------------
+# Phase 6: Public Packages, Sales Inquiries (Contact-Before-Billing),
+# Website Analytics Telemetry & Platform Superadmin Console APIs
+# ---------------------------------------------------------------------------
+class SalesInquiryRequest(BaseModel):
+    fullName: str = Field(min_length=2, max_length=160)
+    email: EmailStr
+    phone: str = Field(default="", max_length=64)
+    hotelName: str = Field(default="", max_length=200)
+    roomsCount: int = Field(default=15, ge=1, le=50000)
+    requestedPackage: str = Field(default="pro", max_length=32)
+    message: str = Field(default="", max_length=2000)
+    organizationId: str | None = None
+    sourcePage: str = Field(default="/pricing", max_length=120)
+
+
+class TelemetryEventRequest(BaseModel):
+    eventType: str = Field(default="pageview", max_length=32)
+    path: str = Field(min_length=1, max_length=240)
+    referrer: str = Field(default="", max_length=255)
+    sessionId: str = Field(default="", max_length=80)
+    deviceType: str = Field(default="desktop", max_length=24)
+    metadata: dict = Field(default_factory=dict)
+
+
+class UpdatePackageRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    tagline: str = Field(default="", max_length=240)
+    monthlyPriceUsd: Decimal = Field(ge=Decimal("0"), le=Decimal("99999"))
+    maxProperties: int = Field(ge=1, le=10000)
+    maxRooms: int = Field(ge=1, le=100000)
+    maxStaff: int = Field(ge=1, le=10000)
+    features: dict[str, bool] = Field(default_factory=dict)
+    isPublic: bool = True
+
+
+class UpdateTenantSubscriptionRequest(BaseModel):
+    packageCode: str = Field(min_length=2, max_length=32)
+    status: str = Field(default="Active")  # Trial | Active | Past Due | Suspended
+    customMonthlyPrice: Decimal | None = Field(default=None, ge=Decimal("0"))
+    customMaxProperties: int | None = Field(default=None, ge=1)
+    customMaxRooms: int | None = Field(default=None, ge=1)
+    customMaxStaff: int | None = Field(default=None, ge=1)
+    trialDaysExtend: int | None = Field(default=None, ge=0, le=365)
+    billingNotes: str = Field(default="", max_length=1000)
+
+
+class UpdateInquiryRequest(BaseModel):
+    status: str = Field(default="Contacted")  # New | Contacted | Won | Archived
+    internalNotes: str = Field(default="", max_length=2000)
+
+
+@app.get("/api/v1/public/packages")
+async def list_public_packages(session: AsyncSession = Depends(get_db_session)):
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT code, name, tagline, monthly_price_usd, max_properties, max_rooms,
+                       max_staff, features, sort_order
+                FROM iam.billing_packages
+                WHERE is_public = TRUE
+                ORDER BY sort_order ASC, monthly_price_usd ASC
+                """
+            )
+        )
+    ).mappings().all()
+    return {
+        "featureCatalog": FEATURE_LABELS,
+        "packages": [
+            {
+                "code": r["code"],
+                "name": r["name"],
+                "tagline": r["tagline"],
+                "monthlyPriceUsd": float(r["monthly_price_usd"]),
+                "maxProperties": int(r["max_properties"]),
+                "maxRooms": int(r["max_rooms"]),
+                "maxStaff": int(r["max_staff"]),
+                "features": dict(r["features"] or {}),
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.post("/api/v1/public/inquiries", status_code=201)
+async def submit_sales_inquiry(
+    body: SalesInquiryRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+):
+    rl = await check_rate_limit(f"pub:inq:{_client_ip(request)}", limit=10, window_seconds=60)
+    if not rl.allowed:
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait a minute before submitting again.")
+
+    inq_id = str(uuid4())
+    org_uuid = None
+    if body.organizationId:
+        try:
+            org_uuid = str(UUID(body.organizationId))
+        except ValueError:
+            org_uuid = None
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO iam.sales_inquiries (
+                id, full_name, email, phone, hotel_name, rooms_count,
+                requested_package, message, organization_id, source_page, status
+            )
+            VALUES (
+                :id, :fn, :em, :ph, :hn, :rc,
+                :pkg, :msg, :org, :src, 'New'
+            )
+            """
+        ),
+        {
+            "id": inq_id,
+            "fn": body.fullName.strip(),
+            "em": str(body.email).strip().lower(),
+            "ph": body.phone.strip(),
+            "hn": body.hotelName.strip(),
+            "rc": body.roomsCount,
+            "pkg": body.requestedPackage.strip().lower(),
+            "msg": body.message.strip(),
+            "org": org_uuid,
+            "src": body.sourcePage.strip()[:120],
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO iam.web_analytics_events (event_type, path, device_type, metadata)
+            VALUES ('inquiry', :path, 'desktop', CAST(:meta AS jsonb))
+            """
+        ),
+        {
+            "path": body.sourcePage.strip()[:240] or "/pricing",
+            "meta": __import__("json").dumps({"package": body.requestedPackage, "rooms": body.roomsCount}),
+        },
+    )
+    await session.commit()
+    return {
+        "id": inq_id,
+        "status": "New",
+        "message": "Thank you! Our VORWIK hospitality specialists will contact you shortly to tailor your plan.",
+    }
+
+
+@app.post("/api/v1/public/telemetry", status_code=202)
+async def track_web_telemetry(
+    body: TelemetryEventRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+):
+    rl = await check_rate_limit(f"pub:tel:{_client_ip(request)}", limit=120, window_seconds=60)
+    if not rl.allowed:
+        return {"accepted": False}
+
+    ev_type = body.eventType.strip().lower()
+    if ev_type not in ("pageview", "cta_click", "signup", "inquiry", "demo_click"):
+        ev_type = "pageview"
+    dev = body.deviceType.strip().lower()
+    if dev not in ("desktop", "mobile", "tablet"):
+        dev = "desktop"
+    country = (request.headers.get("x-vercel-ip-country") or "").strip()[:64]
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO iam.web_analytics_events (
+                event_type, path, referrer, session_id, device_type, country, metadata
+            )
+            VALUES (:et, :path, :ref, :sid, :dev, :cty, CAST(:meta AS jsonb))
+            """
+        ),
+        {
+            "et": ev_type,
+            "path": body.path.strip()[:240],
+            "ref": body.referrer.strip()[:255],
+            "sid": body.sessionId.strip()[:80],
+            "dev": dev,
+            "cty": country,
+            "meta": __import__("json").dumps(body.metadata or {}),
+        },
+    )
+    await session.commit()
+    return {"accepted": True}
+
+
+@app.get("/api/v1/billing-plan/me")
+async def get_my_billing_plan(
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    ent = await get_org_entitlements(session, ctx.organization_id)
+    props_used = int(
+        (
+            await session.execute(
+                text("SELECT COUNT(*) FROM prop.properties WHERE organization_id = :org"),
+                {"org": ctx.organization_id},
+            )
+        ).scalar()
+        or 0
+    )
+    rooms_used = int(
+        (
+            await session.execute(
+                text("SELECT COUNT(*) FROM prop.rooms WHERE organization_id = :org AND is_active = TRUE"),
+                {"org": ctx.organization_id},
+            )
+        ).scalar()
+        or 0
+    )
+    staff_used = int(
+        (
+            await session.execute(
+                text("SELECT COUNT(*) FROM iam.users WHERE organization_id = :org AND is_active = TRUE"),
+                {"org": ctx.organization_id},
+            )
+        ).scalar()
+        or 0
+    )
+    return {
+        "entitlements": ent,
+        "featureCatalog": FEATURE_LABELS,
+        "usage": {
+            "propertiesUsed": props_used,
+            "roomsUsed": rooms_used,
+            "staffUsed": staff_used,
+        },
+    }
+
+
+@app.get("/api/v1/superadmin/overview")
+async def superadmin_overview(
+    days: int = Query(default=30, ge=1, le=365),
+    _ctx: TenantContext = Depends(require_superadmin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Platform-wide SaaS metrics + first-party website traffic & conversion analytics."""
+    total_orgs = int(
+        (
+            await session.execute(
+                text("SELECT COUNT(DISTINCT organization_id) FROM prop.properties WHERE organization_id <> :porg"),
+                {"porg": DEFAULT_PLATFORM_ORG_ID},
+            )
+        ).scalar()
+        or 0
+    )
+    total_props = int((await session.execute(text("SELECT COUNT(*) FROM prop.properties"))).scalar() or 0)
+    total_rooms = int((await session.execute(text("SELECT COUNT(*) FROM prop.rooms WHERE is_active = TRUE"))).scalar() or 0)
+    res_agg = (
+        await session.execute(
+            text(
+                """
+                SELECT COUNT(*) AS cnt,
+                       COALESCE(SUM(COALESCE(NULLIF(total_amount, 0), nightly_rate * nights + tax_amount)) FILTER (WHERE booking_status <> 'Cancelled'), 0) AS gbv
+                FROM res.reservations
+                """
+            )
+        )
+    ).mappings().first()
+
+    sub_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT s.status, COALESCE(s.custom_monthly_price, p.monthly_price_usd, 0) AS price
+                FROM iam.org_subscriptions s
+                LEFT JOIN iam.billing_packages p ON p.code = s.package_code
+                WHERE s.organization_id <> :demo
+                """
+            ),
+            {"demo": DEFAULT_ORG_ID},
+        )
+    ).mappings().all()
+
+    active_paid = sum(1 for r in sub_rows if r["status"] == "Active")
+    trial_orgs = sum(1 for r in sub_rows if r["status"] == "Trial")
+    suspended_orgs = sum(1 for r in sub_rows if r["status"] == "Suspended")
+    est_mrr = sum(float(r["price"] or 0) for r in sub_rows if r["status"] == "Active")
+
+    open_inquiries = int(
+        (
+            await session.execute(
+                text("SELECT COUNT(*) FROM iam.sales_inquiries WHERE status IN ('New', 'Contacted')")
+            )
+        ).scalar()
+        or 0
+    )
+
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    web_agg = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE event_type = 'pageview') AS pageviews,
+                    COUNT(DISTINCT NULLIF(session_id, '')) FILTER (WHERE event_type = 'pageview') AS sessions,
+                    COUNT(*) FILTER (WHERE event_type = 'signup') AS signups,
+                    COUNT(*) FILTER (WHERE event_type = 'inquiry') AS inquiries,
+                    COUNT(*) FILTER (WHERE event_type = 'demo_click') AS demo_clicks
+                FROM iam.web_analytics_events
+                WHERE created_at >= :since
+                """
+            ),
+            {"since": since},
+        )
+    ).mappings().first()
+
+    top_pages = (
+        await session.execute(
+            text(
+                """
+                SELECT path, COUNT(*) AS views
+                FROM iam.web_analytics_events
+                WHERE event_type = 'pageview' AND created_at >= :since
+                GROUP BY path
+                ORDER BY views DESC
+                LIMIT 10
+                """
+            ),
+            {"since": since},
+        )
+    ).mappings().all()
+
+    top_refs = (
+        await session.execute(
+            text(
+                """
+                SELECT COALESCE(NULLIF(referrer, ''), 'Direct / Organic') AS source, COUNT(*) AS views
+                FROM iam.web_analytics_events
+                WHERE event_type = 'pageview' AND created_at >= :since
+                GROUP BY source
+                ORDER BY views DESC
+                LIMIT 8
+                """
+            ),
+            {"since": since},
+        )
+    ).mappings().all()
+
+    devices = (
+        await session.execute(
+            text(
+                """
+                SELECT device_type, COUNT(*) AS views
+                FROM iam.web_analytics_events
+                WHERE event_type = 'pageview' AND created_at >= :since
+                GROUP BY device_type
+                ORDER BY views DESC
+                """
+            ),
+            {"since": since},
+        )
+    ).mappings().all()
+
+    daily_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT DATE(created_at AT TIME ZONE 'UTC') AS day,
+                       COUNT(*) FILTER (WHERE event_type = 'pageview') AS pageviews,
+                       COUNT(*) FILTER (WHERE event_type = 'signup') AS signups,
+                       COUNT(*) FILTER (WHERE event_type = 'inquiry') AS inquiries
+                FROM iam.web_analytics_events
+                WHERE created_at >= :since
+                GROUP BY day
+                ORDER BY day ASC
+                LIMIT 31
+                """
+            ),
+            {"since": since},
+        )
+    ).mappings().all()
+
+    pv = int(web_agg["pageviews"] or 0) if web_agg else 0
+    sg = int(web_agg["signups"] or 0) if web_agg else 0
+    iq = int(web_agg["inquiries"] or 0) if web_agg else 0
+
+    return {
+        "platform": {
+            "totalOrganizations": total_orgs,
+            "totalProperties": total_props,
+            "totalRooms": total_rooms,
+            "totalReservations": int(res_agg["cnt"] or 0) if res_agg else 0,
+            "grossBookingVolume": float(res_agg["gbv"] or 0) if res_agg else 0.0,
+            "activePaidOrgs": active_paid,
+            "trialOrgs": trial_orgs,
+            "suspendedOrgs": suspended_orgs,
+            "estimatedMrrUsd": round(est_mrr, 2),
+            "openInquiries": open_inquiries,
+        },
+        "website": {
+            "windowDays": days,
+            "pageviews": pv,
+            "uniqueSessions": int(web_agg["sessions"] or 0) if web_agg else 0,
+            "signups": sg,
+            "inquiries": iq,
+            "demoClicks": int(web_agg["demo_clicks"] or 0) if web_agg else 0,
+            "leadConversionPct": round(((sg + iq) / pv) * 100, 2) if pv > 0 else 0.0,
+            "topPages": [{"path": r["path"], "views": int(r["views"])} for r in top_pages],
+            "topReferrers": [{"source": r["source"], "views": int(r["views"])} for r in top_refs],
+            "devices": [{"device": r["device_type"], "views": int(r["views"])} for r in devices],
+            "dailyTrend": [
+                {
+                    "date": r["day"].isoformat(),
+                    "pageviews": int(r["pageviews"]),
+                    "signups": int(r["signups"]),
+                    "inquiries": int(r["inquiries"]),
+                }
+                for r in daily_rows
+            ],
+        },
+    }
+
+
+@app.get("/api/v1/superadmin/packages")
+async def superadmin_list_packages(
+    _ctx: TenantContext = Depends(require_superadmin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, code, name, tagline, monthly_price_usd, max_properties, max_rooms,
+                       max_staff, features, is_public, sort_order, updated_at
+                FROM iam.billing_packages
+                ORDER BY sort_order ASC, code ASC
+                """
+            )
+        )
+    ).mappings().all()
+    return {
+        "featureCatalog": FEATURE_LABELS,
+        "packages": [
+            {
+                "id": str(r["id"]),
+                "code": r["code"],
+                "name": r["name"],
+                "tagline": r["tagline"],
+                "monthlyPriceUsd": float(r["monthly_price_usd"]),
+                "maxProperties": int(r["max_properties"]),
+                "maxRooms": int(r["max_rooms"]),
+                "maxStaff": int(r["max_staff"]),
+                "features": {k: bool((r["features"] or {}).get(k, False)) for k in FEATURE_LABELS},
+                "isPublic": bool(r["is_public"]),
+                "sortOrder": int(r["sort_order"]),
+                "updatedAt": r["updated_at"].isoformat() if r["updated_at"] else None,
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.put("/api/v1/superadmin/packages/{code}")
+async def superadmin_update_package(
+    code: str,
+    body: UpdatePackageRequest,
+    ctx: TenantContext = Depends(require_superadmin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    clean_features = {k: bool(body.features.get(k, False)) for k in FEATURE_LABELS}
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE iam.billing_packages
+                SET name = :name,
+                    tagline = :tag,
+                    monthly_price_usd = :price,
+                    max_properties = :mp,
+                    max_rooms = :mr,
+                    max_staff = :ms,
+                    features = CAST(:feats AS jsonb),
+                    is_public = :pub,
+                    updated_at = NOW()
+                WHERE code = :code
+                RETURNING code
+                """
+            ),
+            {
+                "name": body.name.strip(),
+                "tag": body.tagline.strip(),
+                "price": body.monthlyPriceUsd,
+                "mp": body.maxProperties,
+                "mr": body.maxRooms,
+                "ms": body.maxStaff,
+                "feats": __import__("json").dumps(clean_features),
+                "pub": body.isPublic,
+                "code": code.strip().lower(),
+            },
+        )
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Billing package '{code}' not found")
+    await session.commit()
+    await invalidate_all_entitlements()
+    return {"updated": True, "code": code.strip().lower(), "features": clean_features}
+
+
+@app.get("/api/v1/superadmin/tenants")
+async def superadmin_list_tenants(
+    _ctx: TenantContext = Depends(require_superadmin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """List all tenant hotel organizations, live usage, and billing subscription state."""
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    p.organization_id,
+                    MIN(p.name) AS primary_hotel,
+                    MIN(p.slug) AS primary_slug,
+                    MIN(p.city) AS city,
+                    MIN(p.country) AS country,
+                    MIN(p.currency_code) AS currency_code,
+                    COUNT(DISTINCT p.id) AS properties_count,
+                    MIN(p.created_at) AS joined_at,
+                    (SELECT u.email FROM iam.users u WHERE u.organization_id = p.organization_id ORDER BY CASE u.role WHEN 'Owner' THEN 0 ELSE 1 END, u.created_at ASC LIMIT 1) AS owner_email,
+                    (SELECT COUNT(*) FROM prop.rooms rm WHERE rm.organization_id = p.organization_id AND rm.is_active = TRUE) AS rooms_used,
+                    (SELECT COUNT(*) FROM iam.users u2 WHERE u2.organization_id = p.organization_id AND u2.is_active = TRUE) AS staff_used,
+                    (SELECT COUNT(*) FROM res.reservations r WHERE r.organization_id = p.organization_id) AS bookings_count,
+                    s.package_code,
+                    s.status AS sub_status,
+                    s.custom_monthly_price,
+                    s.custom_max_properties,
+                    s.custom_max_rooms,
+                    s.custom_max_staff,
+                    s.trial_ends_at,
+                    s.current_period_end,
+                    s.billing_notes,
+                    bp.name AS package_name,
+                    bp.monthly_price_usd AS pkg_price,
+                    bp.max_rooms AS pkg_max_rooms
+                FROM prop.properties p
+                LEFT JOIN iam.org_subscriptions s ON s.organization_id = p.organization_id
+                LEFT JOIN iam.billing_packages bp ON bp.code = COALESCE(s.package_code, 'pro')
+                WHERE p.organization_id <> :porg
+                GROUP BY p.organization_id, s.package_code, s.status, s.custom_monthly_price,
+                         s.custom_max_properties, s.custom_max_rooms, s.custom_max_staff,
+                         s.trial_ends_at, s.current_period_end, s.billing_notes,
+                         bp.name, bp.monthly_price_usd, bp.max_rooms
+                ORDER BY MIN(p.created_at) DESC
+                """
+            ),
+            {"porg": DEFAULT_PLATFORM_ORG_ID},
+        )
+    ).mappings().all()
+
+    return [
+        {
+            "organizationId": str(r["organization_id"]),
+            "hotelName": r["primary_hotel"],
+            "slug": r["primary_slug"],
+            "location": ", ".join(x for x in [r["city"], r["country"]] if x),
+            "currencyCode": r["currency_code"] or "USD",
+            "ownerEmail": r["owner_email"] or "",
+            "isDemoSandbox": str(r["organization_id"]) == DEFAULT_ORG_ID,
+            "propertiesCount": int(r["properties_count"] or 0),
+            "roomsUsed": int(r["rooms_used"] or 0),
+            "staffUsed": int(r["staff_used"] or 0),
+            "bookingsCount": int(r["bookings_count"] or 0),
+            "packageCode": r["package_code"] or "pro",
+            "packageName": r["package_name"] or "Pro",
+            "status": r["sub_status"] or "Active",
+            "monthlyPriceUsd": float(
+                r["custom_monthly_price"] if r["custom_monthly_price"] is not None else (r["pkg_price"] or 0)
+            ),
+            "customMonthlyPrice": float(r["custom_monthly_price"]) if r["custom_monthly_price"] is not None else None,
+            "customMaxProperties": r["custom_max_properties"],
+            "customMaxRooms": r["custom_max_rooms"],
+            "customMaxStaff": r["custom_max_staff"],
+            "effectiveMaxRooms": int(r["custom_max_rooms"] or r["pkg_max_rooms"] or 50),
+            "trialEndsAt": r["trial_ends_at"].isoformat() if r["trial_ends_at"] else None,
+            "currentPeriodEnd": r["current_period_end"].isoformat() if r["current_period_end"] else None,
+            "billingNotes": r["billing_notes"] or "",
+            "joinedAt": r["joined_at"].isoformat() if r["joined_at"] else None,
+        }
+        for r in rows
+    ]
+
+
+@app.put("/api/v1/superadmin/tenants/{org_id}/subscription")
+async def superadmin_update_tenant_subscription(
+    org_id: str,
+    body: UpdateTenantSubscriptionRequest,
+    ctx: TenantContext = Depends(require_superadmin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    if body.status not in ("Trial", "Active", "Past Due", "Suspended"):
+        raise HTTPException(status_code=422, detail="status must be Trial, Active, Past Due, or Suspended")
+    pkg_exists = (
+        await session.execute(
+            text("SELECT code FROM iam.billing_packages WHERE code = :c"),
+            {"c": body.packageCode.strip().lower()},
+        )
+    ).first()
+    if not pkg_exists:
+        raise HTTPException(status_code=404, detail=f"Package '{body.packageCode}' not found")
+
+    trial_end = (
+        datetime.now(timezone.utc) + timedelta(days=body.trialDaysExtend)
+        if body.trialDaysExtend is not None
+        else None
+    )
+    period_end = (
+        datetime.now(timezone.utc) + timedelta(days=30)
+        if body.status == "Active"
+        else None
+    )
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO iam.org_subscriptions (
+                organization_id, package_code, status, custom_monthly_price,
+                custom_max_properties, custom_max_rooms, custom_max_staff,
+                trial_ends_at, current_period_end, billing_notes, updated_by, updated_at
+            )
+            VALUES (
+                :org, :pkg, :st, :cprice, :cp, :cr, :cs, :te, :pe, :notes, :by, NOW()
+            )
+            ON CONFLICT (organization_id) DO UPDATE SET
+                package_code = EXCLUDED.package_code,
+                status = EXCLUDED.status,
+                custom_monthly_price = EXCLUDED.custom_monthly_price,
+                custom_max_properties = EXCLUDED.custom_max_properties,
+                custom_max_rooms = EXCLUDED.custom_max_rooms,
+                custom_max_staff = EXCLUDED.custom_max_staff,
+                trial_ends_at = COALESCE(EXCLUDED.trial_ends_at, iam.org_subscriptions.trial_ends_at),
+                current_period_end = COALESCE(EXCLUDED.current_period_end, iam.org_subscriptions.current_period_end),
+                billing_notes = EXCLUDED.billing_notes,
+                updated_by = EXCLUDED.updated_by,
+                updated_at = NOW()
+            """
+        ),
+        {
+            "org": org_id,
+            "pkg": body.packageCode.strip().lower(),
+            "st": body.status,
+            "cprice": body.customMonthlyPrice,
+            "cp": body.customMaxProperties,
+            "cr": body.customMaxRooms,
+            "cs": body.customMaxStaff,
+            "te": trial_end,
+            "pe": period_end,
+            "notes": body.billingNotes.strip(),
+            "by": ctx.email,
+        },
+    )
+    await session.commit()
+    await invalidate_org_entitlements(org_id)
+    ent = await get_org_entitlements(session, org_id)
+    return {"updated": True, "entitlements": ent}
+
+
+@app.get("/api/v1/superadmin/inquiries")
+async def superadmin_list_inquiries(
+    _ctx: TenantContext = Depends(require_superadmin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, full_name, email, phone, hotel_name, rooms_count,
+                       requested_package, message, organization_id, source_page,
+                       status, internal_notes, created_at
+                FROM iam.sales_inquiries
+                ORDER BY created_at DESC
+                LIMIT 200
+                """
+            )
+        )
+    ).mappings().all()
+    return [
+        {
+            "id": str(r["id"]),
+            "fullName": r["full_name"],
+            "email": r["email"],
+            "phone": r["phone"] or "",
+            "hotelName": r["hotel_name"] or "",
+            "roomsCount": int(r["rooms_count"] or 0),
+            "requestedPackage": r["requested_package"],
+            "message": r["message"] or "",
+            "organizationId": str(r["organization_id"]) if r["organization_id"] else None,
+            "sourcePage": r["source_page"] or "",
+            "status": r["status"],
+            "internalNotes": r["internal_notes"] or "",
+            "createdAt": r["created_at"].isoformat() if r["created_at"] else None,
+        }
+        for r in rows
+    ]
+
+
+@app.patch("/api/v1/superadmin/inquiries/{inquiry_id}")
+async def superadmin_update_inquiry(
+    inquiry_id: str,
+    body: UpdateInquiryRequest,
+    _ctx: TenantContext = Depends(require_superadmin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    if body.status not in ("New", "Contacted", "Won", "Archived"):
+        raise HTTPException(status_code=422, detail="Invalid inquiry status")
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE iam.sales_inquiries
+                SET status = :st, internal_notes = :notes, updated_at = NOW()
+                WHERE CAST(id AS text) = :id
+                RETURNING id, status
+                """
+            ),
+            {"st": body.status, "notes": body.internalNotes.strip(), "id": inquiry_id},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Inquiry not found")
+    await session.commit()
+    return {"id": str(row["id"]), "status": row["status"]}

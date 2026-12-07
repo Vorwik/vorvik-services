@@ -17,6 +17,7 @@ from vorvik_shared.audit import record_audit_log
 from vorvik_shared.cache import cache_delete, cache_delete_prefix, cache_get_json, cache_set_json
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import write_outbox_event
+from vorvik_shared.entitlements import require_feature, require_quota
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.pricing import PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
@@ -558,6 +559,17 @@ async def create_property(
         raise HTTPException(status_code=422, detail="taxMode must be 'exclusive' or 'inclusive'")
 
     await set_tenant_rls_context(session, ctx.organization_id)
+    props_used = int(
+        (
+            await session.execute(
+                text("SELECT COUNT(*) FROM prop.properties WHERE organization_id = :org"),
+                {"org": ctx.organization_id},
+            )
+        ).scalar()
+        or 0
+    )
+    await require_quota(session, ctx.organization_id, quota_key="maxProperties", current_count=props_used, increment=1)
+
     base_slug = _slugify(body.name)
     slug = base_slug
     dup = await session.execute(text("SELECT 1 FROM prop.properties WHERE slug = :s"), {"s": slug})
@@ -1080,6 +1092,16 @@ async def create_room(
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
+    rooms_used = int(
+        (
+            await session.execute(
+                text("SELECT COUNT(*) FROM prop.rooms WHERE organization_id = :org AND is_active = TRUE"),
+                {"org": ctx.organization_id},
+            )
+        ).scalar()
+        or 0
+    )
+    await require_quota(session, ctx.organization_id, quota_key="maxRooms", current_count=rooms_used, increment=1)
     prop_id = await _resolve_property_id(session, ctx, body.propertyId)
 
     rt = (
@@ -1174,6 +1196,16 @@ async def bulk_create_rooms(
 ):
     """Commercial Bulk Room Generator (e.g., Floor 2: RM 201..RM 215)."""
     await set_tenant_rls_context(session, ctx.organization_id)
+    rooms_used = int(
+        (
+            await session.execute(
+                text("SELECT COUNT(*) FROM prop.rooms WHERE organization_id = :org AND is_active = TRUE"),
+                {"org": ctx.organization_id},
+            )
+        ).scalar()
+        or 0
+    )
+    await require_quota(session, ctx.organization_id, quota_key="maxRooms", current_count=rooms_used, increment=body.count)
     prop_id = await _resolve_property_id(session, ctx, body.propertyId)
 
     rt = (
@@ -1464,6 +1496,7 @@ async def create_rate_plan(
         raise HTTPException(status_code=422, detail="modifierType must be 'fixed', 'percent', or 'delta'")
 
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "rate_plans_promos")
     prop_id = await _resolve_property_id(session, ctx, body.propertyId)
 
     if body.roomTypeId:
@@ -1608,6 +1641,7 @@ async def create_promo_code(
         raise HTTPException(status_code=422, detail="Percent discount cannot exceed 100%")
 
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "rate_plans_promos")
     prop_id = await _resolve_property_id(session, ctx, body.propertyId)
     code = re.sub(r"[^A-Z0-9_-]+", "", body.code.strip().upper())[:40]
     if len(code) < 2:

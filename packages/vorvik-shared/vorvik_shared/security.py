@@ -27,6 +27,7 @@ _bearer = HTTPBearer(auto_error=False)
 
 # Role -> Permission matrix derived from SRS Section 3
 ROLE_PERMISSIONS: dict[str, set[str]] = {
+    "Superadmin": {"*", "platform:superadmin"},
     "Owner": {"*"},
     "Administrator": {
         "org:manage",
@@ -154,6 +155,8 @@ class TenantContext:
 
     def has_permission(self, permission: str) -> bool:
         perms = ROLE_PERMISSIONS.get(self.role, set())
+        if permission == "platform:superadmin":
+            return self.role == "Superadmin"
         return "*" in perms or permission in perms
 
     def assert_tenant_scope(self, target_org_id: str, target_property_id: str | None = None) -> None:
@@ -246,6 +249,15 @@ def require_permission(permission: str) -> Callable:
         return ctx
 
     return _checker
+
+
+def require_superadmin(ctx: TenantContext = Depends(require_auth)) -> TenantContext:
+    if ctx.role != "Superadmin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Platform Superadmin access required",
+        )
+    return ctx
 
 
 def validate_uuid(raw: str) -> UUID:
