@@ -1,6 +1,38 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "rewrites": [
-    { "source": "/(.*)", "destination": "/api/index.py" }
+    { "source": "/api/v1/auth/:path*", "destination": "/api/identity.py" },
+    { "source": "/api/v1/staff/:path*", "destination": "/api/identity.py" },
+    { "source": "/api/v1/staff", "destination": "/api/identity.py" },
+
+    { "source": "/api/v1/properties/:path*", "destination": "/api/property.py" },
+    { "source": "/api/v1/properties", "destination": "/api/property.py" },
+    { "source": "/api/v1/rooms/:path*", "destination": "/api/property.py" },
+    { "source": "/api/v1/rooms", "destination": "/api/property.py" },
+
+    { "source": "/api/v1/reservations/:path*", "destination": "/api/reservation.py" },
+    { "source": "/api/v1/reservations", "destination": "/api/reservation.py" },
+    { "source": "/api/v1/availability/:path*", "destination": "/api/reservation.py" },
+    { "source": "/api/v1/availability", "destination": "/api/reservation.py" },
+
+    { "source": "/api/v1/guests/:path*", "destination": "/api/guest.py" },
+    { "source": "/api/v1/guests", "destination": "/api/guest.py" },
+
+    { "source": "/api/v1/folios/:path*", "destination": "/api/billing.py" },
+    { "source": "/api/v1/folios", "destination": "/api/billing.py" },
+    { "source": "/api/v1/payments/:path*", "destination": "/api/billing.py" },
+    { "source": "/api/v1/webhooks/payments", "destination": "/api/billing.py" },
+
+    { "source": "/api/v1/front-desk/:path*", "destination": "/api/operations.py" },
+    { "source": "/api/v1/front-desk", "destination": "/api/operations.py" },
+    { "source": "/api/v1/housekeeping/:path*", "destination": "/api/operations.py" },
+    { "source": "/api/v1/housekeeping", "destination": "/api/operations.py" },
+    { "source": "/api/v1/maintenance/:path*", "destination": "/api/operations.py" },
+
+    { "source": "/api/v1/analytics/:path*", "destination": "/api/analytics.py" },
+    { "source": "/api/v1/exports/:path*", "destination": "/api/analytics.py" },
+
+    { "source": "/health", "destination": "/api/health.py" },
+    { "source": "/", "destination": "/api/health.py" }
   ]
 }
