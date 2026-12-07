@@ -27,6 +27,36 @@ PHASE3_STATEMENTS: list[str] = [
         ADD COLUMN IF NOT EXISTS night_audit_run_id UUID
     """,
     """
+    DO $$
+    BEGIN
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'bil'
+              AND table_name = 'folio_items'
+              AND column_name = 'posted_by'
+              AND data_type = 'uuid'
+        ) THEN
+            ALTER TABLE bil.folio_items
+                ALTER COLUMN posted_by TYPE VARCHAR(160) USING COALESCE(posted_by::text, ''),
+                ALTER COLUMN posted_by SET DEFAULT '';
+        END IF;
+    END$$;
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS bil.payments (
+        id               UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        organization_id  UUID NOT NULL,
+        folio_id         UUID NOT NULL REFERENCES bil.folios(id),
+        amount           NUMERIC(12, 2) NOT NULL,
+        currency         CHAR(3) NOT NULL DEFAULT 'USD',
+        method           VARCHAR(64) NOT NULL,
+        status           VARCHAR(32) NOT NULL DEFAULT 'Captured',
+        idempotency_key  VARCHAR(255),
+        provider_ref     VARCHAR(128),
+        created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
     ALTER TABLE bil.payments
         ADD COLUMN IF NOT EXISTS window_no INT NOT NULL DEFAULT 1,
         ADD COLUMN IF NOT EXISTS reference_no VARCHAR(120) NOT NULL DEFAULT '',
