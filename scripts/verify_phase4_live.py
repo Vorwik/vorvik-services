@@ -84,9 +84,9 @@ async def main() -> None:
                 "roomNumber": "RM 202",
                 "title": "AC Compressor Swap",
                 "priority": "High",
-                "blockOutOfOrder": True,
-                "blockStartDate": ci.isoformat(),
-                "blockEndDate": co.isoformat(),
+                "blocksRoom": True,
+                "oooStartDate": ci.isoformat(),
+                "oooEndDate": co.isoformat(),
             },
         )
         assert mt.status_code == 201, mt.text

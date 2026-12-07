@@ -1786,17 +1786,17 @@ async def public_direct_book(
                     text(
                         """
                         INSERT INTO res.reservations (
-                            id, organization_id, property_id, code, guest_name, guests_label,
+                            id, organization_id, property_id, room_type_id, code, guest_name, guests_label,
                             email, phone, room_number, room_type, check_in_date, check_out_date,
-                            dates_short, dates_full, nights, nightly_rate, tax_amount,
+                            dates_short, dates_full, nights, nightly_rate, subtotal_amount, tax_amount,
                             service_charge_amount, discount_amount, total_amount, promo_code,
-                            paid_amount, currency, rate_breakdown, special_requests, channel,
+                            paid_amount, currency, nightly_breakdown, special_requests, channel,
                             payment_status, booking_status, overview_status
                         )
                         VALUES (
-                            :id, :org, :prop, :code, :gn, :gl,
+                            :id, :org, :prop, :rt_id, :code, :gn, :gl,
                             :em, :ph, :rn, :rt, :ci, :co,
-                            :ds, :df, :n, :nr, :tax,
+                            :ds, :df, :n, :nr, :sub, :tax,
                             :svc, :disc, :tot, :promo,
                             0, :cur, CAST(:brk AS jsonb), :req, 'Direct Web',
                             'Pending', 'Confirmed', 'Confirmed'
@@ -1807,6 +1807,7 @@ async def public_direct_book(
                         "id": res_uuid,
                         "org": org_id,
                         "prop": prop_id,
+                        "rt_id": str(rt["id"]),
                         "code": code,
                         "gn": body.guestName.strip(),
                         "gl": guests_label,
@@ -1820,6 +1821,7 @@ async def public_direct_book(
                         "df": dates_full,
                         "n": quote.nights,
                         "nr": avg_nightly,
+                        "sub": quote.room_subtotal,
                         "tax": quote.tax_amount,
                         "svc": quote.service_charge_amount,
                         "disc": quote.discount_amount,
