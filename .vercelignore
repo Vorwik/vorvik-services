@@ -1,0 +1,17 @@
+# Keep each isolated Vercel microservice bundle ultra-lean
+.git
+.github
+deploy
+docker
+docs
+gateway
+migrations
+postgres
+tests
+services/worker-service
+docker-compose.yml
+docker-compose.prod.yml
+alembic.ini
+README.md
+**/__pycache__
+**/*.pyc

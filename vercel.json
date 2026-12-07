@@ -1,5 +1,32 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "functions": {
+    "api/identity.py": {
+      "includeFiles": "{packages/vorvik-shared/**,services/identity-service/**}"
+    },
+    "api/property.py": {
+      "includeFiles": "{packages/vorvik-shared/**,services/property-service/**}"
+    },
+    "api/reservation.py": {
+      "includeFiles": "{packages/vorvik-shared/**,services/reservation-service/**}"
+    },
+    "api/guest.py": {
+      "includeFiles": "{packages/vorvik-shared/**,services/guest-service/**}"
+    },
+    "api/billing.py": {
+      "includeFiles": "{packages/vorvik-shared/**,services/billing-service/**}"
+    },
+    "api/operations.py": {
+      "includeFiles": "{packages/vorvik-shared/**,services/operations-service/**}"
+    },
+    "api/analytics.py": {
+      "includeFiles": "{packages/vorvik-shared/**,services/analytics-service/**}"
+    },
+    "api/health.py": {
+      "includeFiles": "packages/vorvik-shared/**"
+    }
+  },
   "rewrites": [
     { "source": "/api/v1/auth/:path*", "destination": "/api/identity.py" },
     { "source": "/api/v1/staff/:path*", "destination": "/api/identity.py" },
