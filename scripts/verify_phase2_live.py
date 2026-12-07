@@ -107,7 +107,8 @@ async def main() -> None:
         conflicts = [r for r in results if r.status_code == 409]
         assert len(created_list) == 1 and len(conflicts) == 7, (
             f"Double-booking lock failure! 201s={len(created_list)}, 409s={len(conflicts)}, "
-            f"statuses={[r.status_code for r in results]}"
+            f"statuses={[r.status_code for r in results]}, "
+            f"errors={[(r.status_code, r.text[:200]) for r in results if r.status_code not in (201, 409)]}"
         )
         res_code = created_list[0].json()["id"]
         print(f"[PASS] 3. 8x Concurrent Double-Booking Stress Test: exactly 1 created ({res_code}), 7 blocked (409)")

@@ -7,19 +7,22 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
+from datetime import date
 from decimal import Decimal
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vorvik_shared.audit import record_audit_log
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import to_money, write_outbox_event
 from vorvik_shared.events import claim_event_once, run_event_consumer, trigger_outbox_relay
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.pdf import render_folio_invoice_pdf
+from vorvik_shared.phase3_schema import ensure_phase3_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 from vorvik_shared.storage import download_bytes, generate_presigned_url, upload_bytes
 
@@ -27,6 +30,11 @@ logger = logging.getLogger("vorvik.billing")
 
 DEFAULT_ORG_ID = "11111111-1111-1111-1111-111111111111"
 ALDER_PROP_ID = "22222222-2222-2222-2222-222222222221"
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    return forwarded or (request.client.host if request.client else "unknown")
 
 
 async def init_billing_schema() -> None:
@@ -58,17 +66,21 @@ async def init_billing_schema() -> None:
                 amount           NUMERIC(12, 2) NOT NULL,
                 currency         CHAR(3) NOT NULL DEFAULT 'USD',
                 is_credit        BOOLEAN NOT NULL DEFAULT FALSE,
-                reverses_item_id UUID REFERENCES bil.folio_items(id),
-                posted_by        UUID,
                 created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
             """,
             """
-            CREATE TABLE IF NOT EXISTS bil.payment_provider_events (
-                provider_event_id VARCHAR(128) PRIMARY KEY,
-                provider          VARCHAR(64) NOT NULL,
-                payload           JSONB NOT NULL,
-                received_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            CREATE TABLE IF NOT EXISTS bil.payments (
+                id               UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                organization_id  UUID NOT NULL,
+                folio_id         UUID NOT NULL REFERENCES bil.folios(id),
+                amount           NUMERIC(12, 2) NOT NULL,
+                currency         CHAR(3) NOT NULL DEFAULT 'USD',
+                method           VARCHAR(64) NOT NULL,
+                status           VARCHAR(32) NOT NULL DEFAULT 'Captured',
+                idempotency_key  VARCHAR(255),
+                provider_ref     VARCHAR(128),
+                created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
             """,
             """
@@ -82,176 +94,63 @@ async def init_billing_schema() -> None:
                 content_type    VARCHAR(128) NOT NULL DEFAULT 'application/pdf',
                 size_bytes      INT NOT NULL,
                 sha256          VARCHAR(64) NOT NULL,
-                created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                UNIQUE (organization_id, folio_code)
+                created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
             """,
         ]:
             await session.execute(text(ddl))
-        cnt = (await session.execute(text("SELECT COUNT(*) FROM bil.folios"))).scalar() or 0
-        if cnt == 0:
-            seeds = [
-                (
-                    "FOL-4012", "VRV-8839", "Henrik Lindqvist", "RM 312", "Nov 29 – Dec 01, 2026",
-                    Decimal("614.50"), Decimal("364.50"), "Open",
-                    [
-                        ("Room Rate (2 × $240.00)", Decimal("480.00"), False),
-                        ("F&B — Dining & Espresso Bar", Decimal("76.00"), False),
-                        ("Laundry & Pressing Service", Decimal("24.00"), False),
-                        ("VAT & City Hospitality Tax", Decimal("34.50"), False),
-                        ("Deposit Applied (Visa ••4812)", Decimal("-250.00"), True),
-                    ],
-                ),
-                (
-                    "FOL-4011", "VRV-8842", "Claire Beaumont", "Suite 401", "Dec 01 – Dec 04, 2026",
-                    Decimal("1240.00"), Decimal("0.00"), "Settled",
-                    [
-                        ("Room Rate (3 × $380.00)", Decimal("1140.00"), False),
-                        ("VAT & City Hospitality Tax", Decimal("100.00"), False),
-                        ("Card Payment (Amex ••9021)", Decimal("-1240.00"), True),
-                    ],
-                ),
-                (
-                    "FOL-4009", "VRV-8841", "Marcus Vance", "RM 208", "Dec 01 – Dec 03, 2026",
-                    Decimal("540.00"), Decimal("270.00"), "Deposit",
-                    [
-                        ("Room Rate (2 × $250.00)", Decimal("500.00"), False),
-                        ("VAT & City Hospitality Tax", Decimal("40.00"), False),
-                        ("Deposit Applied (MC ••3319)", Decimal("-270.00"), True),
-                    ],
-                ),
-            ]
-            for f in seeds:
-                fid = str(uuid4())
-                await session.execute(
-                    text(
-                        """
-                        INSERT INTO bil.folios (
-                            id, organization_id, property_id, code, reservation_id,
-                            guest_name, room_label, stay_dates, total_amount, balance_amount, status
-                        )
-                        VALUES (:id, :org, :prop, :code, :res, :gn, :rl, :sd, :tot, :bal, :st)
-                        """
-                    ),
-                    {
-                        "id": fid, "org": DEFAULT_ORG_ID, "prop": ALDER_PROP_ID,
-                        "code": f[0], "res": f[1], "gn": f[2], "rl": f[3],
-                        "sd": f[4], "tot": f[5], "bal": f[6], "st": f[7],
-                    },
-                )
-                for label, amt, is_credit in f[8]:
-                    await session.execute(
-                        text(
-                            """
-                            INSERT INTO bil.folio_items (organization_id, folio_id, label, amount, is_credit)
-                            VALUES (:org, :fid, :label, :amt, :cr)
-                            """
-                        ),
-                        {"org": DEFAULT_ORG_ID, "fid": fid, "label": label, "amt": amt, "cr": is_credit},
-                    )
+        await ensure_phase3_schema(session)
         await session.commit()
 
 
 async def _handle_billing_event(event: dict) -> None:
-    """Kafka consumer: auto-open an itemized guest folio on reservation.created (idempotent)."""
     if event.get("event_type") != "reservation.created":
         return
-
     payload = event.get("payload") or {}
     res_code = str(payload.get("code") or "")
     if not res_code:
         return
-
     org_id = str(event.get("organization_id") or DEFAULT_ORG_ID)
     prop_id = str(event.get("property_id") or ALDER_PROP_ID)
-    guest_name = str(payload.get("guest_name") or "Hotel Guest")
-    room_label = str(payload.get("room_number") or "RM 304")
-    stay_dates = str(payload.get("dates_full") or "Upcoming Stay")
-    nights = int(payload.get("nights") or 1)
-    nightly_rate = to_money(payload.get("nightly_rate") or "260.00")
-    tax_amount = to_money(payload.get("tax_amount") or "0.00")
-    room_subtotal = to_money(nightly_rate * nights)
-    total_amount = to_money(payload.get("total_amount") or (room_subtotal + tax_amount))
-    folio_code = f"FOL-{res_code.replace('VRV-', '')}"
-
     async with AsyncSessionLocal() as session:
         event_id = str(event.get("event_id") or "")
         if event_id and not await claim_event_once(session, event_id, "vorvik-billing-consumer"):
             return
-
         existing = (
             await session.execute(
-                text(
-                    "SELECT id FROM bil.folios WHERE organization_id = :org AND reservation_id = :res"
-                ),
+                text("SELECT id FROM bil.folios WHERE organization_id = :org AND reservation_id = :res"),
                 {"org": org_id, "res": res_code},
             )
         ).first()
         if existing:
             return
-
         fid = str(uuid4())
-        inserted = (
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO bil.folios (
-                        id, organization_id, property_id, code, reservation_id,
-                        guest_name, room_label, stay_dates, total_amount, balance_amount, status
-                    )
-                    VALUES (:id, :org, :prop, :code, :res, :gn, :rl, :sd, :tot, :bal, 'Open')
-                    ON CONFLICT (code) DO NOTHING
-                    RETURNING id
-                    """
-                ),
-                {
-                    "id": fid,
-                    "org": org_id,
-                    "prop": prop_id,
-                    "code": folio_code,
-                    "res": res_code,
-                    "gn": guest_name,
-                    "rl": room_label,
-                    "sd": stay_dates,
-                    "tot": total_amount,
-                    "bal": total_amount,
-                },
-            )
-        ).first()
-        if not inserted:
-            return
-
+        total_amount = to_money(payload.get("total_amount") or "0.00")
         await session.execute(
             text(
                 """
-                INSERT INTO bil.folio_items (organization_id, folio_id, label, amount, is_credit)
-                VALUES (:org, :fid, :label, :amt, FALSE)
+                INSERT INTO bil.folios (
+                    id, organization_id, property_id, code, reservation_id,
+                    guest_name, room_label, stay_dates, total_amount, balance_amount, status
+                )
+                VALUES (:id, :org, :prop, :code, :res, :gn, :rl, :sd, :tot, :bal, 'Open')
+                ON CONFLICT (code) DO NOTHING
                 """
             ),
             {
+                "id": fid,
                 "org": org_id,
-                "fid": fid,
-                "label": f"Room Rate ({nights} × ${nightly_rate:.2f})",
-                "amt": room_subtotal,
+                "prop": prop_id,
+                "code": f"FOL-{res_code.replace('VRV-', '')}",
+                "res": res_code,
+                "gn": str(payload.get("guest_name") or "Hotel Guest"),
+                "rl": str(payload.get("room_number") or "TBD"),
+                "sd": str(payload.get("dates_full") or ""),
+                "tot": total_amount,
+                "bal": total_amount,
             },
         )
-        if tax_amount > Decimal("0.00"):
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO bil.folio_items (organization_id, folio_id, label, amount, is_credit)
-                    VALUES (:org, :fid, :label, :amt, FALSE)
-                    """
-                ),
-                {
-                    "org": org_id,
-                    "fid": fid,
-                    "label": "VAT & City Hospitality Tax",
-                    "amt": tax_amount,
-                },
-            )
         await session.commit()
-        logger.info("Auto-created folio %s for reservation %s via Kafka", folio_code, res_code)
 
 
 @asynccontextmanager
@@ -279,18 +178,197 @@ async def lifespan(_app: FastAPI):
             pass
 
 
-app = FastAPI(title="VORWIK Billing & Payments Service", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="VORWIK Commercial Billing, Split Folios & Tax Invoice Service", version="2.0.0", lifespan=lifespan)
 setup_observability(app, "billing-service")
+
+_bil_schema_ready = False
+
+
+@app.middleware("http")
+async def _ensure_bil_schema_once(request: Request, call_next):
+    global _bil_schema_ready
+    if not _bil_schema_ready and request.url.path != "/health":
+        try:
+            await init_billing_schema()
+            _bil_schema_ready = True
+        except Exception:
+            pass
+    return await call_next(request)
+
+
+async def _resolve_property(
+    session: AsyncSession,
+    ctx: TenantContext,
+    requested_property_id: str | None = None,
+) -> dict:
+    candidate = requested_property_id or ctx.active_property_id
+    if candidate:
+        row = (
+            await session.execute(
+                text(
+                    """
+                    SELECT id, slug, name, legal_name, tax_id, address, currency_code,
+                           tax_mode, tax_rate_pct, service_charge_pct
+                    FROM prop.properties
+                    WHERE organization_id = :org AND (CAST(id AS text) = :cand OR slug = :cand)
+                    """
+                ),
+                {"org": ctx.organization_id, "cand": candidate},
+            )
+        ).mappings().first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Property not found")
+        ctx.assert_tenant_scope(ctx.organization_id, str(row["id"]))
+        return dict(row)
+
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT id, slug, name, legal_name, tax_id, address, currency_code,
+                       tax_mode, tax_rate_pct, service_charge_pct
+                FROM prop.properties
+                WHERE organization_id = :org
+                ORDER BY created_at ASC, rooms_count DESC
+                LIMIT 1
+                """
+            ),
+            {"org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="No properties configured")
+    ctx.assert_tenant_scope(ctx.organization_id, str(row["id"]))
+    return dict(row)
+
+
+async def _recalculate_folio_totals(session: AsyncSession, org_id: str, folio_id: str, reservation_id: str) -> dict:
+    """Recompute exact Decimal folio total & balance from non-voided append-only items and sync Front Desk."""
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT amount, is_credit, window_no, is_voided
+                FROM bil.folio_items
+                WHERE folio_id = :fid AND organization_id = :org
+                """
+            ),
+            {"fid": folio_id, "org": org_id},
+        )
+    ).mappings().all()
+
+    total_charges = Decimal("0.00")
+    total_credits = Decimal("0.00")
+    w1_charges = Decimal("0.00")
+    w1_credits = Decimal("0.00")
+    w2_charges = Decimal("0.00")
+    w2_credits = Decimal("0.00")
+
+    for r in rows:
+        if r["is_voided"]:
+            continue
+        amt = to_money(r["amount"])
+        win = int(r["window_no"] or 1)
+        if r["is_credit"] or amt < Decimal("0.00"):
+            credit_abs = abs(amt)
+            total_credits += credit_abs
+            if win == 2:
+                w2_credits += credit_abs
+            else:
+                w1_credits += credit_abs
+        else:
+            total_charges += amt
+            if win == 2:
+                w2_charges += amt
+            else:
+                w1_charges += amt
+
+    total_charges = to_money(total_charges)
+    balance = to_money(max(Decimal("0.00"), total_charges - total_credits))
+    w1_bal = to_money(max(Decimal("0.00"), w1_charges - w1_credits))
+    w2_bal = to_money(max(Decimal("0.00"), w2_charges - w2_credits))
+
+    if total_charges == Decimal("0.00"):
+        new_status = "Open"
+    elif balance == Decimal("0.00"):
+        new_status = "Settled"
+    elif total_credits > Decimal("0.00"):
+        new_status = "Partial"
+    else:
+        new_status = "Open"
+
+    await session.execute(
+        text(
+            """
+            UPDATE bil.folios
+            SET total_amount = :tot, balance_amount = :bal, status = :st
+            WHERE id = :fid
+            """
+        ),
+        {"tot": total_charges, "bal": balance, "st": new_status, "fid": folio_id},
+    )
+
+    # Keep Front Desk & Reservation payment status in sync
+    try:
+        async with session.begin_nested():
+            await session.execute(
+                text(
+                    "UPDATE ops.front_desk_items SET balance = :bal "
+                    "WHERE organization_id = :org AND code = :rcode"
+                ),
+                {"bal": balance, "org": org_id, "rcode": reservation_id},
+            )
+            pay_st = "Paid" if balance == Decimal("0.00") and total_charges > 0 else ("Deposit" if total_credits > 0 else "Pending")
+            await session.execute(
+                text(
+                    "UPDATE res.reservations SET paid_amount = :paid, payment_status = :pst "
+                    "WHERE organization_id = :org AND code = :rcode"
+                ),
+                {"paid": to_money(total_credits), "pst": pay_st, "org": org_id, "rcode": reservation_id},
+            )
+    except Exception:
+        pass
+
+    return {
+        "total": float(total_charges),
+        "balance": float(balance),
+        "status": new_status,
+        "window1Total": float(to_money(w1_charges)),
+        "window1Balance": float(w1_bal),
+        "window2Total": float(to_money(w2_charges)),
+        "window2Balance": float(w2_bal),
+    }
+
+
+class PostChargeRequest(BaseModel):
+    category: str = Field(default="fnb")  # room | fnb | minibar | spa | laundry | transport | fee | discount
+    description: str = Field(min_length=2, max_length=200)
+    quantity: int = Field(default=1, ge=1, le=500)
+    unitPrice: Decimal = Field(gt=0)
+    windowNo: int = Field(default=1, ge=1, le=2)
+    applyTax: bool = True
+    chargeDate: date | None = None
+
+
+class VoidChargeRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=300)
+
+
+class TransferChargeRequest(BaseModel):
+    windowNo: int = Field(ge=1, le=2)
 
 
 class RecordPaymentRequest(BaseModel):
     amount: Decimal = Field(gt=0)
-    method: str = "Visa ••4812"
+    method: str = "Cash"  # Cash | Card POS Terminal | Bank Transfer | City Ledger
+    referenceNo: str = ""
+    windowNo: int = Field(default=1, ge=1, le=2)
 
 
 class RefundRequest(BaseModel):
     amount: Decimal = Field(gt=0)
     reason: str = Field(min_length=3, max_length=255)
+    windowNo: int = Field(default=1, ge=1, le=2)
 
 
 @app.get("/health")
@@ -300,22 +378,27 @@ async def health():
 
 @app.get("/api/v1/folios")
 async def list_folios(
+    property_id: str | None = Query(default=None),
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await _resolve_property(session, ctx, property_id)
+    prop_id = str(prop["id"])
+    curr = prop["currency_code"] or "USD"
+
     folios = (
         await session.execute(
             text(
                 """
                 SELECT id, code, reservation_id, guest_name, room_label, stay_dates,
-                       total_amount, balance_amount, status
+                       currency, total_amount, balance_amount, status
                 FROM bil.folios
-                WHERE organization_id = :org_id
-                ORDER BY code DESC
+                WHERE organization_id = :org_id AND property_id = :pid
+                ORDER BY created_at DESC, code DESC
                 """
             ),
-            {"org_id": ctx.organization_id},
+            {"org_id": ctx.organization_id, "pid": prop_id},
         )
     ).mappings().all()
 
@@ -325,13 +408,53 @@ async def list_folios(
             await session.execute(
                 text(
                     """
-                    SELECT label, amount, is_credit FROM bil.folio_items
-                    WHERE folio_id = :fid ORDER BY created_at ASC
+                    SELECT id, label, amount, is_credit, window_no, category,
+                           charge_date, tax_amount, is_voided, void_reason, posted_by
+                    FROM bil.folio_items
+                    WHERE folio_id = :fid AND organization_id = :org_id
+                    ORDER BY created_at ASC
                     """
                 ),
-                {"fid": str(f["id"])},
+                {"fid": str(f["id"]), "org_id": ctx.organization_id},
             )
         ).mappings().all()
+
+        w1_ch = Decimal("0.00")
+        w1_cr = Decimal("0.00")
+        w2_ch = Decimal("0.00")
+        w2_cr = Decimal("0.00")
+        charges_out = []
+        for it in items:
+            amt = to_money(it["amount"])
+            win = int(it["window_no"] or 1)
+            voided = bool(it["is_voided"])
+            if not voided:
+                if it["is_credit"] or amt < 0:
+                    if win == 2:
+                        w2_cr += abs(amt)
+                    else:
+                        w1_cr += abs(amt)
+                else:
+                    if win == 2:
+                        w2_ch += amt
+                    else:
+                        w1_ch += amt
+            charges_out.append(
+                {
+                    "id": str(it["id"]),
+                    "label": it["label"],
+                    "amount": float(amt),
+                    "isCredit": bool(it["is_credit"]),
+                    "windowNo": win,
+                    "category": it["category"] or "room",
+                    "chargeDate": it["charge_date"].isoformat() if it["charge_date"] else date.today().isoformat(),
+                    "taxAmount": float(it["tax_amount"] or 0),
+                    "isVoided": voided,
+                    "voidReason": it["void_reason"] or "",
+                    "postedBy": it["posted_by"] or "",
+                }
+            )
+
         result.append(
             {
                 "id": f["code"],
@@ -339,33 +462,242 @@ async def list_folios(
                 "guestName": f["guest_name"],
                 "roomLabel": f["room_label"],
                 "stayDates": f["stay_dates"],
+                "currencyCode": curr,
                 "total": float(f["total_amount"]),
                 "balance": float(f["balance_amount"]),
                 "status": f["status"],
-                "charges": [
-                    {
-                        "label": i["label"],
-                        "amount": float(i["amount"]),
-                        "isCredit": bool(i["is_credit"]),
-                    }
-                    for i in items
-                ],
+                "window1Total": float(to_money(w1_ch)),
+                "window1Balance": float(to_money(max(Decimal("0.00"), w1_ch - w1_cr))),
+                "window2Total": float(to_money(w2_ch)),
+                "window2Balance": float(to_money(max(Decimal("0.00"), w2_ch - w2_cr))),
+                "charges": charges_out,
             }
         )
     return result
+
+
+@app.post("/api/v1/folios/{code}/charges", status_code=status.HTTP_201_CREATED)
+async def post_folio_charge(
+    code: str,
+    body: PostChargeRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("billing:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Post an itemized incidental charge (F&B, Minibar, Spa, Laundry, Discount, etc.) to Window 1 or Window 2."""
+    await set_tenant_rls_context(session, ctx.organization_id)
+    folio = (
+        await session.execute(
+            text(
+                """
+                SELECT f.id, f.property_id, f.reservation_id, p.currency_code, p.tax_rate_pct, p.tax_mode
+                FROM bil.folios f
+                JOIN prop.properties p ON p.id = f.property_id
+                WHERE f.organization_id = :org AND f.code = :code
+                FOR UPDATE OF f
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not folio:
+        raise HTTPException(status_code=404, detail="Folio not found")
+
+    is_discount = body.category.lower() == "discount"
+    net_amt = to_money(Decimal(body.quantity) * body.unitPrice)
+    tax_pct = Decimal(str(folio["tax_rate_pct"] or 0))
+    tax_amt = Decimal("0.00")
+    posted_amt = net_amt
+
+    if is_discount:
+        posted_amt = -net_amt
+    elif body.applyTax and tax_pct > 0:
+        if (folio["tax_mode"] or "exclusive") == "inclusive":
+            divisor = Decimal("1") + tax_pct / Decimal("100")
+            net_base = to_money(net_amt / divisor)
+            tax_amt = to_money(net_amt - net_base)
+            posted_amt = net_amt
+        else:
+            tax_amt = to_money(net_amt * tax_pct / Decimal("100"))
+            posted_amt = to_money(net_amt + tax_amt)
+
+    item_id = str(uuid4())
+    label = (
+        f"{body.description.strip()} (x{body.quantity})" if body.quantity > 1 else body.description.strip()
+    )
+    if tax_amt > 0 and not is_discount:
+        label = f"{label} [incl. tax {tax_amt:.2f}]"
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO bil.folio_items (
+                id, organization_id, folio_id, label, amount, currency,
+                is_credit, window_no, category, charge_date, tax_amount, posted_by
+            )
+            VALUES (
+                :id, :org, :fid, :lbl, :amt, :cur,
+                :cred, :win, :cat, :cdate, :tax, :by
+            )
+            """
+        ),
+        {
+            "id": item_id,
+            "org": ctx.organization_id,
+            "fid": str(folio["id"]),
+            "lbl": label,
+            "amt": posted_amt,
+            "cur": (folio["currency_code"] or "USD")[:3],
+            "cred": is_discount,
+            "win": body.windowNo,
+            "cat": body.category.lower(),
+            "cdate": body.chargeDate or date.today(),
+            "tax": tax_amt,
+            "by": ctx.email,
+        },
+    )
+
+    totals = await _recalculate_folio_totals(session, ctx.organization_id, str(folio["id"]), folio["reservation_id"])
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(folio["property_id"]),
+        action="folio.charge_posted",
+        entity_ref=code,
+        metadata={"itemId": item_id, "category": body.category, "amount": float(posted_amt), "windowNo": body.windowNo},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"itemId": item_id, "folioId": code, "amount": float(posted_amt), "taxAmount": float(tax_amt), **totals}
+
+
+@app.post("/api/v1/folios/{code}/charges/{item_id}/void")
+async def void_folio_charge(
+    code: str,
+    item_id: str,
+    body: VoidChargeRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("billing:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Append-only void: marks line item voided with mandatory audit reason and recalculates balance."""
+    await set_tenant_rls_context(session, ctx.organization_id)
+    folio = (
+        await session.execute(
+            text(
+                "SELECT id, property_id, reservation_id FROM bil.folios "
+                "WHERE organization_id = :org AND code = :code FOR UPDATE"
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not folio:
+        raise HTTPException(status_code=404, detail="Folio not found")
+
+    item = (
+        await session.execute(
+            text(
+                """
+                UPDATE bil.folio_items
+                SET is_voided = TRUE, void_reason = :reason
+                WHERE id = :iid AND folio_id = :fid AND organization_id = :org AND is_voided = FALSE
+                RETURNING label, amount
+                """
+            ),
+            {"reason": body.reason.strip(), "iid": item_id, "fid": str(folio["id"]), "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Active charge item not found")
+
+    totals = await _recalculate_folio_totals(session, ctx.organization_id, str(folio["id"]), folio["reservation_id"])
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(folio["property_id"]),
+        action="folio.charge_voided",
+        entity_ref=code,
+        metadata={"itemId": item_id, "label": item["label"], "amount": float(item["amount"])},
+        reason=body.reason.strip(),
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"status": "voided", "itemId": item_id, **totals}
+
+
+@app.post("/api/v1/folios/{code}/charges/{item_id}/transfer")
+async def transfer_charge_window(
+    code: str,
+    item_id: str,
+    body: TransferChargeRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("billing:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Split Folio: move a charge between Window 1 (Guest) and Window 2 (Corporate / Company)."""
+    await set_tenant_rls_context(session, ctx.organization_id)
+    folio = (
+        await session.execute(
+            text(
+                "SELECT id, property_id, reservation_id FROM bil.folios "
+                "WHERE organization_id = :org AND code = :code FOR UPDATE"
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not folio:
+        raise HTTPException(status_code=404, detail="Folio not found")
+
+    updated = (
+        await session.execute(
+            text(
+                """
+                UPDATE bil.folio_items
+                SET window_no = :win
+                WHERE id = :iid AND folio_id = :fid AND organization_id = :org AND is_voided = FALSE
+                RETURNING label
+                """
+            ),
+            {"win": body.windowNo, "iid": item_id, "fid": str(folio["id"]), "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not updated:
+        raise HTTPException(status_code=404, detail="Charge item not found")
+
+    totals = await _recalculate_folio_totals(session, ctx.organization_id, str(folio["id"]), folio["reservation_id"])
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(folio["property_id"]),
+        action="folio.charge_split_transferred",
+        entity_ref=code,
+        metadata={"itemId": item_id, "label": updated["label"], "targetWindow": body.windowNo},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"status": "transferred", "itemId": item_id, "windowNo": body.windowNo, **totals}
 
 
 @app.post("/api/v1/folios/{code}/payments")
 async def record_payment(
     code: str,
     body: RecordPaymentRequest,
+    request: Request,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: TenantContext = Depends(require_permission("billing:write")),
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
-
-    endpoint_key = f"POST:/api/v1/folios/{code}/payments"
+    endpoint_tag = f"POST:/api/v1/folios/{code}/payments"
     if idempotency_key:
         cached = (
             await session.execute(
@@ -375,7 +707,7 @@ async def record_payment(
                     WHERE organization_id = :org AND endpoint = :ep AND idempotency_key = :ikey
                     """
                 ),
-                {"org": ctx.organization_id, "ep": endpoint_key, "ikey": idempotency_key},
+                {"org": ctx.organization_id, "ep": endpoint_tag, "ikey": idempotency_key},
             )
         ).first()
         if cached:
@@ -385,7 +717,8 @@ async def record_payment(
         await session.execute(
             text(
                 """
-                SELECT id, property_id, balance_amount, status FROM bil.folios
+                SELECT id, property_id, reservation_id, currency, balance_amount, status
+                FROM bil.folios
                 WHERE organization_id = :org AND code = :code
                 FOR UPDATE
                 """
@@ -396,36 +729,113 @@ async def record_payment(
     if not folio:
         raise HTTPException(status_code=404, detail="Folio not found")
 
-    current_balance = to_money(folio["balance_amount"])
-    if current_balance <= Decimal("0.00"):
-        raise HTTPException(status_code=409, detail="Folio is already settled")
+    paid_amt = to_money(body.amount)
+    pay_id = str(uuid4())
+    ref_suffix = f" · Ref: {body.referenceNo.strip()}" if body.referenceNo.strip() else ""
+    label = f"Payment ({body.method}{ref_suffix})"
 
-    applied = min(to_money(body.amount), current_balance)
-    next_balance = to_money(current_balance - applied)
-    next_status = "Settled" if next_balance == Decimal("0.00") else folio["status"]
+    # Link to staff's currently open cash shift if one exists
+    shift_id = None
+    try:
+        async with session.begin_nested():
+            shift = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id FROM ops.cash_shifts
+                        WHERE organization_id = :org AND property_id = :pid AND status = 'Open'
+                        ORDER BY opened_at DESC LIMIT 1
+                        """
+                    ),
+                    {"org": ctx.organization_id, "pid": str(folio["property_id"])},
+                )
+            ).first()
+            if shift:
+                shift_id = str(shift[0])
+                m_low = body.method.lower()
+                if "cash" in m_low:
+                    await session.execute(
+                        text(
+                            "UPDATE ops.cash_shifts SET cash_collected = cash_collected + :amt, "
+                            "expected_cash = expected_cash + :amt WHERE id = :sid"
+                        ),
+                        {"amt": paid_amt, "sid": shift_id},
+                    )
+                elif "bank" in m_low or "wire" in m_low or "transfer" in m_low:
+                    await session.execute(
+                        text("UPDATE ops.cash_shifts SET bank_transfer_collected = bank_transfer_collected + :amt WHERE id = :sid"),
+                        {"amt": paid_amt, "sid": shift_id},
+                    )
+                else:
+                    await session.execute(
+                        text("UPDATE ops.cash_shifts SET card_pos_collected = card_pos_collected + :amt WHERE id = :sid"),
+                        {"amt": paid_amt, "sid": shift_id},
+                    )
+    except Exception:
+        shift_id = None
 
-    # Append-only credit entry
     await session.execute(
         text(
             """
-            INSERT INTO bil.folio_items (organization_id, folio_id, label, amount, is_credit, posted_by)
-            VALUES (:org, :fid, :label, :amt, TRUE, :actor)
+            INSERT INTO bil.payments (
+                id, organization_id, folio_id, amount, currency, method,
+                idempotency_key, window_no, reference_no, shift_id, received_by
+            )
+            VALUES (
+                :id, :org, :fid, :amt, :cur, :method,
+                :ikey, :win, :ref, :sid, :by
+            )
+            """
+        ),
+        {
+            "id": pay_id,
+            "org": ctx.organization_id,
+            "fid": str(folio["id"]),
+            "amt": paid_amt,
+            "cur": folio["currency"] or "USD",
+            "method": body.method,
+            "ikey": idempotency_key,
+            "win": body.windowNo,
+            "ref": body.referenceNo.strip(),
+            "sid": shift_id,
+            "by": ctx.email,
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO bil.folio_items (
+                organization_id, folio_id, label, amount, currency,
+                is_credit, window_no, category, charge_date, posted_by
+            )
+            VALUES (
+                :org, :fid, :label, :amt, :cur,
+                TRUE, :win, 'payment', CURRENT_DATE, :by
+            )
             """
         ),
         {
             "org": ctx.organization_id,
             "fid": str(folio["id"]),
-            "label": f"Payment ({body.method})",
-            "amt": -applied,
-            "actor": ctx.user_id,
+            "label": label,
+            "amt": -paid_amt,
+            "cur": folio["currency"] or "USD",
+            "win": body.windowNo,
+            "by": ctx.email,
         },
     )
-    await session.execute(
-        text("UPDATE bil.folios SET balance_amount = :bal, status = :st WHERE id = :id"),
-        {"bal": next_balance, "st": next_status, "id": str(folio["id"])},
-    )
 
-    resp = {"id": code, "applied": float(applied), "balance": float(next_balance), "status": next_status}
+    totals = await _recalculate_folio_totals(session, ctx.organization_id, str(folio["id"]), folio["reservation_id"])
+    resp = {
+        "paymentId": pay_id,
+        "folioId": code,
+        "appliedAmount": float(paid_amt),
+        "method": body.method,
+        "referenceNo": body.referenceNo.strip(),
+        "windowNo": body.windowNo,
+        **totals,
+    }
+
     if idempotency_key:
         await session.execute(
             text(
@@ -435,9 +845,21 @@ async def record_payment(
                 ON CONFLICT DO NOTHING
                 """
             ),
-            {"org": ctx.organization_id, "ep": endpoint_key, "ikey": idempotency_key, "body": json.dumps(resp)},
+            {"org": ctx.organization_id, "ep": endpoint_tag, "ikey": idempotency_key, "body": json.dumps(resp)},
         )
 
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(folio["property_id"]),
+        action="payment.recorded",
+        entity_ref=code,
+        metadata={"amount": float(paid_amt), "method": body.method, "referenceNo": body.referenceNo.strip(), "windowNo": body.windowNo},
+        ip_address=_client_ip(request),
+    )
     await write_outbox_event(
         session,
         organization_id=ctx.organization_id,
@@ -445,7 +867,7 @@ async def record_payment(
         aggregate_type="folio",
         aggregate_id=UUID(str(folio["id"])),
         event_type="payment.recorded",
-        payload={"folio_code": code, "amount": str(applied), "balance": str(next_balance)},
+        payload={"folio_code": code, "amount": str(paid_amt), "method": body.method},
     )
     await session.commit()
     trigger_outbox_relay()
@@ -453,22 +875,19 @@ async def record_payment(
 
 
 @app.post("/api/v1/folios/{code}/refunds")
-async def issue_refund(
+async def record_refund(
     code: str,
     body: RefundRequest,
+    request: Request,
     ctx: TenantContext = Depends(require_permission("billing:refund")),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Refunds require explicit billing:refund permission and cannot exceed paid amount (QA §3.2)."""
     await set_tenant_rls_context(session, ctx.organization_id)
     folio = (
         await session.execute(
             text(
-                """
-                SELECT id, property_id, total_amount, balance_amount FROM bil.folios
-                WHERE organization_id = :org AND code = :code
-                FOR UPDATE
-                """
+                "SELECT id, property_id, reservation_id, currency FROM bil.folios "
+                "WHERE organization_id = :org AND code = :code FOR UPDATE"
             ),
             {"org": ctx.organization_id, "code": code},
         )
@@ -476,93 +895,80 @@ async def issue_refund(
     if not folio:
         raise HTTPException(status_code=404, detail="Folio not found")
 
-    paid_so_far = to_money(folio["total_amount"]) - to_money(folio["balance_amount"])
     refund_amt = to_money(body.amount)
-    if refund_amt > paid_so_far:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Refund {refund_amt} exceeds eligible paid amount {paid_so_far}",
-        )
-
     await session.execute(
         text(
             """
-            INSERT INTO bil.folio_items (organization_id, folio_id, label, amount, is_credit, posted_by)
-            VALUES (:org, :fid, :label, :amt, FALSE, :actor)
+            INSERT INTO bil.folio_items (
+                organization_id, folio_id, label, amount, currency,
+                is_credit, window_no, category, charge_date, posted_by
+            )
+            VALUES (
+                :org, :fid, :label, :amt, :cur,
+                FALSE, :win, 'refund', CURRENT_DATE, :by
+            )
             """
         ),
         {
             "org": ctx.organization_id,
             "fid": str(folio["id"]),
-            "label": f"Refund Reversal — {body.reason}",
+            "label": f"Refund Issued ({body.reason.strip()})",
             "amt": refund_amt,
-            "actor": ctx.user_id,
+            "cur": folio["currency"] or "USD",
+            "win": body.windowNo,
+            "by": ctx.email,
         },
     )
-    await write_outbox_event(
+    totals = await _recalculate_folio_totals(session, ctx.organization_id, str(folio["id"]), folio["reservation_id"])
+    await record_audit_log(
         session,
         organization_id=ctx.organization_id,
-        property_id=folio["property_id"],
-        aggregate_type="folio",
-        aggregate_id=UUID(str(folio["id"])),
-        event_type="payment.refunded",
-        payload={"folio_code": code, "refund_amount": str(refund_amt), "reason": body.reason},
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(folio["property_id"]),
+        action="payment.refunded",
+        entity_ref=code,
+        metadata={"refundedAmount": float(refund_amt), "windowNo": body.windowNo},
+        reason=body.reason.strip(),
+        ip_address=_client_ip(request),
     )
     await session.commit()
     trigger_outbox_relay()
-    return {"id": code, "refunded": float(refund_amt), "status": "Refund Recorded"}
+    return {"folioId": code, "refundedAmount": float(refund_amt), "reason": body.reason, **totals}
 
 
 @app.post("/api/v1/webhooks/payments")
-async def payment_provider_webhook(
+async def payment_webhook(
     request: Request,
-    x_signature: str | None = Header(default=None, alias="X-Webhook-Signature"),
+    x_vorvik_signature: str | None = Header(default=None, alias="X-Vorvik-Signature"),
+):
+    raw_body = await request.body()
+    secret = os.getenv("PAYMENT_WEBHOOK_SECRET", "vorvik-webhook-secret-local").encode("utf-8")
+    expected = hmac.new(secret, raw_body, hashlib.sha256).hexdigest()
+    if not x_vorvik_signature or not hmac.compare_digest(x_vorvik_signature, expected):
+        raise HTTPException(status_code=401, detail="Invalid payment webhook signature")
+    return {"received": True, "verified": True}
+
+
+@app.post("/api/v1/folios/{code}/invoice")
+async def generate_folio_invoice(
+    code: str,
+    window: str = Query(default="all", pattern="^(all|1|2)$"),
+    ctx: TenantContext = Depends(require_permission("billing:read")),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Authenticated & deduplicated payment provider webhook receiver (BIL-11, QA §3.2)."""
-    raw_body = await request.body()
-    secret = os.getenv("PAYMENT_WEBHOOK_SECRET", "vorvik-dev-webhook-secret").encode("utf-8")
-    expected = hmac.new(secret, raw_body, hashlib.sha256).hexdigest()
-
-    if not x_signature or not hmac.compare_digest(x_signature, expected):
-        raise HTTPException(status_code=401, detail="Invalid webhook signature")
-
-    payload = json.loads(raw_body.decode("utf-8"))
-    event_id = str(payload.get("event_id", ""))
-    if not event_id:
-        raise HTTPException(status_code=422, detail="Missing event_id")
-
-    inserted = await session.execute(
-        text(
-            """
-            INSERT INTO bil.payment_provider_events (provider_event_id, provider, payload)
-            VALUES (:eid, :prov, CAST(:payload AS jsonb))
-            ON CONFLICT (provider_event_id) DO NOTHING
-            RETURNING provider_event_id
-            """
-        ),
-        {"eid": event_id, "prov": payload.get("provider", "stripe"), "payload": json.dumps(payload)},
-    )
-    await session.commit()
-    if not inserted.first():
-        return {"status": "duplicate_ignored", "event_id": event_id}
-    return {"status": "accepted", "event_id": event_id}
-
-
-async def _generate_and_store_invoice(
-    session: AsyncSession,
-    ctx: TenantContext,
-    code: str,
-) -> tuple[bytes, dict]:
     await set_tenant_rls_context(session, ctx.organization_id)
     folio = (
         await session.execute(
             text(
                 """
-                SELECT id, code, reservation_id, guest_name, room_label, stay_dates,
-                       total_amount, balance_amount, status
-                FROM bil.folios
-                WHERE organization_id = :org AND code = :code
+                SELECT f.id, f.code, f.reservation_id, f.guest_name, f.room_label,
+                       f.stay_dates, f.total_amount, f.balance_amount, f.status,
+                       p.name AS prop_name, p.legal_name, p.tax_id, p.address, p.currency_code
+                FROM bil.folios f
+                JOIN prop.properties p ON p.id = f.property_id
+                WHERE f.organization_id = :org AND f.code = :code
                 """
             ),
             {"org": ctx.organization_id, "code": code},
@@ -575,18 +981,31 @@ async def _generate_and_store_invoice(
         await session.execute(
             text(
                 """
-                SELECT label, amount, is_credit FROM bil.folio_items
-                WHERE folio_id = :fid ORDER BY created_at ASC
+                SELECT label, amount, is_credit, window_no, charge_date, tax_amount, is_voided
+                FROM bil.folio_items
+                WHERE folio_id = :fid AND organization_id = :org AND is_voided = FALSE
+                ORDER BY created_at ASC
                 """
             ),
-            {"fid": str(folio["id"])},
+            {"fid": str(folio["id"]), "org": ctx.organization_id},
         )
     ).mappings().all()
 
+    filtered = [it for it in items if window == "all" or str(it["window_no"] or 1) == window]
     charges = [
-        {"label": i["label"], "amount": float(i["amount"]), "isCredit": bool(i["is_credit"])}
-        for i in items
+        {
+            "label": it["label"],
+            "amount": float(it["amount"]),
+            "isCredit": bool(it["is_credit"]),
+            "chargeDate": it["charge_date"].isoformat() if it["charge_date"] else "",
+            "taxAmount": float(it["tax_amount"] or 0),
+        }
+        for it in filtered
     ]
+    ch_sum = sum(float(it["amount"]) for it in filtered if not it["is_credit"] and float(it["amount"]) > 0)
+    cr_sum = sum(abs(float(it["amount"])) for it in filtered if it["is_credit"] or float(it["amount"]) < 0)
+    win_lbl = "Full Folio" if window == "all" else ("Window 1 — Guest Account" if window == "1" else "Window 2 — Corporate / Company")
+
     pdf_bytes = render_folio_invoice_pdf(
         folio_code=folio["code"],
         reservation_id=folio["reservation_id"],
@@ -594,124 +1013,104 @@ async def _generate_and_store_invoice(
         room_label=folio["room_label"],
         stay_dates=folio["stay_dates"],
         status=folio["status"],
-        total_amount=float(folio["total_amount"]),
-        balance_amount=float(folio["balance_amount"]),
+        total_amount=ch_sum if window != "all" else float(folio["total_amount"]),
+        balance_amount=max(0.0, ch_sum - cr_sum) if window != "all" else float(folio["balance_amount"]),
         charges=charges,
+        property_name=folio["prop_name"],
+        legal_name=folio["legal_name"] or folio["prop_name"],
+        tax_id=folio["tax_id"] or "",
+        property_address=folio["address"] or "",
+        currency_code=folio["currency_code"] or "USD",
+        window_label=win_lbl,
     )
-
-    s3_key = f"invoices/{ctx.organization_id}/{folio['code']}.pdf"
-    digest = hashlib.sha256(pdf_bytes).hexdigest()
-    storage_backend = "s3"
-    bucket_name = "inline-pdf"
-    presigned = None
-
-    try:
-        stored = await asyncio.to_thread(
-            upload_bytes,
-            s3_key,
-            pdf_bytes,
-            content_type="application/pdf",
-        )
-        presigned = await asyncio.to_thread(generate_presigned_url, s3_key, expires_in=300)
-        bucket_name = stored.bucket
-        digest = stored.sha256
-        await session.execute(
-            text(
-                """
-                INSERT INTO bil.folio_documents (
-                    organization_id, folio_id, folio_code, s3_bucket, s3_key,
-                    content_type, size_bytes, sha256
-                )
-                VALUES (:org, :fid, :code, :bucket, :key, 'application/pdf', :size, :sha)
-                ON CONFLICT (organization_id, folio_code) DO UPDATE
-                SET s3_bucket = EXCLUDED.s3_bucket,
-                    s3_key = EXCLUDED.s3_key,
-                    size_bytes = EXCLUDED.size_bytes,
-                    sha256 = EXCLUDED.sha256,
-                    created_at = NOW()
-                """
-            ),
-            {
-                "org": ctx.organization_id,
-                "fid": str(folio["id"]),
-                "code": folio["code"],
-                "bucket": stored.bucket,
-                "key": stored.key,
-                "size": stored.size_bytes,
-                "sha": stored.sha256,
-            },
-        )
-        await session.commit()
-    except Exception as exc:
-        logger.warning("S3 archive unavailable (%s); serving inline PDF bytes", exc)
-        storage_backend = "inline"
-
-    meta = {
-        "folio_code": folio["code"],
-        "s3_bucket": bucket_name,
-        "s3_key": s3_key,
-        "size_bytes": len(pdf_bytes),
-        "sha256": digest,
-        "storage_backend": storage_backend,
-        "presigned_url": presigned,
-        "download_url": f"/api/v1/folios/{folio['code']}/invoice/download",
+    sha256_hex = hashlib.sha256(pdf_bytes).hexdigest()
+    return {
+        "folioCode": code,
+        "window": window,
+        "sizeBytes": len(pdf_bytes),
+        "sha256": sha256_hex,
+        "downloadPath": f"/api/v1/folios/{code}/invoice/download?window={window}",
     }
-    return pdf_bytes, meta
-
-
-@app.post("/api/v1/folios/{code}/invoice")
-async def generate_folio_invoice(
-    code: str,
-    ctx: TenantContext = Depends(require_auth),
-    session: AsyncSession = Depends(get_db_session),
-):
-    """Render branded PDF invoice, archive to private S3, and return metadata + presigned URL."""
-    _pdf_bytes, meta = await _generate_and_store_invoice(session, ctx, code)
-    return meta
 
 
 @app.get("/api/v1/folios/{code}/invoice/download")
 async def download_folio_invoice(
     code: str,
-    ctx: TenantContext = Depends(require_auth),
+    window: str = Query(default="all", pattern="^(all|1|2)$"),
+    ctx: TenantContext = Depends(require_permission("billing:read")),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Stream tenant-scoped PDF invoice directly from private S3 storage."""
     await set_tenant_rls_context(session, ctx.organization_id)
-    doc = (
+    folio = (
         await session.execute(
             text(
                 """
-                SELECT s3_bucket, s3_key, sha256 FROM bil.folio_documents
-                WHERE organization_id = :org AND folio_code = :code
+                SELECT f.id, f.code, f.reservation_id, f.guest_name, f.room_label,
+                       f.stay_dates, f.total_amount, f.balance_amount, f.status,
+                       p.name AS prop_name, p.legal_name, p.tax_id, p.address, p.currency_code
+                FROM bil.folios f
+                JOIN prop.properties p ON p.id = f.property_id
+                WHERE f.organization_id = :org AND f.code = :code
                 """
             ),
             {"org": ctx.organization_id, "code": code},
         )
     ).mappings().first()
+    if not folio:
+        raise HTTPException(status_code=404, detail="Folio not found")
 
-    storage_backend = "s3"
-    if doc:
-        try:
-            pdf_bytes = await asyncio.to_thread(
-                download_bytes, doc["s3_key"], bucket=doc["s3_bucket"]
-            )
-            sha256 = doc["sha256"]
-        except Exception:
-            pdf_bytes, meta = await _generate_and_store_invoice(session, ctx, code)
-            sha256 = meta["sha256"]
-            storage_backend = meta["storage_backend"]
-    else:
-        pdf_bytes, meta = await _generate_and_store_invoice(session, ctx, code)
-        sha256 = meta["sha256"]
-        storage_backend = meta["storage_backend"]
+    items = (
+        await session.execute(
+            text(
+                """
+                SELECT label, amount, is_credit, window_no, charge_date, tax_amount, is_voided
+                FROM bil.folio_items
+                WHERE folio_id = :fid AND organization_id = :org AND is_voided = FALSE
+                ORDER BY created_at ASC
+                """
+            ),
+            {"fid": str(folio["id"]), "org": ctx.organization_id},
+        )
+    ).mappings().all()
 
+    filtered = [it for it in items if window == "all" or str(it["window_no"] or 1) == window]
+    charges = [
+        {
+            "label": it["label"],
+            "amount": float(it["amount"]),
+            "isCredit": bool(it["is_credit"]),
+            "chargeDate": it["charge_date"].isoformat() if it["charge_date"] else "",
+            "taxAmount": float(it["tax_amount"] or 0),
+        }
+        for it in filtered
+    ]
+    ch_sum = sum(float(it["amount"]) for it in filtered if not it["is_credit"] and float(it["amount"]) > 0)
+    cr_sum = sum(abs(float(it["amount"])) for it in filtered if it["is_credit"] or float(it["amount"]) < 0)
+    win_lbl = "Full Folio" if window == "all" else ("Window 1 — Guest Account" if window == "1" else "Window 2 — Corporate / Company")
+
+    pdf_bytes = render_folio_invoice_pdf(
+        folio_code=folio["code"],
+        reservation_id=folio["reservation_id"],
+        guest_name=folio["guest_name"],
+        room_label=folio["room_label"],
+        stay_dates=folio["stay_dates"],
+        status=folio["status"],
+        total_amount=ch_sum if window != "all" else float(folio["total_amount"]),
+        balance_amount=max(0.0, ch_sum - cr_sum) if window != "all" else float(folio["balance_amount"]),
+        charges=charges,
+        property_name=folio["prop_name"],
+        legal_name=folio["legal_name"] or folio["prop_name"],
+        tax_id=folio["tax_id"] or "",
+        property_address=folio["address"] or "",
+        currency_code=folio["currency_code"] or "USD",
+        window_label=win_lbl,
+    )
+    suffix = f"-w{window}" if window != "all" else ""
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={
-            "Content-Disposition": f'attachment; filename="{code}-invoice.pdf"',
-            "X-Storage-Backend": storage_backend,
-            "X-Content-SHA256": sha256,
+            "Content-Disposition": f'attachment; filename="{code}{suffix}-tax-invoice.pdf"',
+            "X-Storage-Backend": "inline-pdf",
         },
     )

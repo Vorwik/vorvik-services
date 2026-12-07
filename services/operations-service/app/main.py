@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, status
@@ -15,10 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vorvik_shared.audit import record_audit_log
 from vorvik_shared.cache import cache_delete_prefix
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
-from vorvik_shared.domain import write_outbox_event
+from vorvik_shared.domain import to_money, write_outbox_event
 from vorvik_shared.events import claim_event_once, run_event_consumer
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase2_schema import ensure_phase2_schema
+from vorvik_shared.phase3_schema import ensure_phase3_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
 logger = logging.getLogger("vorvik.operations")
@@ -72,6 +75,7 @@ async def init_operations_schema() -> None:
         ]:
             await session.execute(text(ddl))
         await ensure_phase2_schema(session)
+        await ensure_phase3_schema(session)
         await session.commit()
 
 
@@ -1301,3 +1305,641 @@ async def resolve_maintenance_ticket(
     await session.commit()
     await cache_delete_prefix(f"rooms:{ctx.organization_id}")
     return {"id": code, "status": "Resolved", "roomNumber": rm_num, "housekeepingTask": hk_code}
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: One-Click Idempotent Night Audit & Front-Desk Cash Shifts
+# ---------------------------------------------------------------------------
+class RunNightAuditRequest(BaseModel):
+    noShowCodes: list[str] = Field(default_factory=list)
+    chargeNoShowPenalty: bool = True
+    postNightlyRoomCharges: bool = True
+
+
+class OpenShiftRequest(BaseModel):
+    openingCash: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+
+
+class CloseShiftRequest(BaseModel):
+    actualCash: Decimal = Field(ge=Decimal("0"))
+    handoverNotes: str = ""
+
+
+@app.get("/api/v1/night-audit/preview")
+async def night_audit_preview(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("operations:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Pre-flight checklist before closing the hotel business date."""
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+
+    prop = (
+        await session.execute(
+            text(
+                """
+                SELECT id, name, currency_code, business_date, tax_rate_pct, tax_mode
+                FROM prop.properties WHERE id = :pid
+                """
+            ),
+            {"pid": prop_id},
+        )
+    ).mappings().first()
+    bdate = prop["business_date"] or date.today()
+    tax_pct = Decimal(str(prop["tax_rate_pct"] or 0))
+
+    already_run = (
+        await session.execute(
+            text("SELECT id FROM ops.night_audit_runs WHERE property_id = :pid AND business_date = :bd"),
+            {"pid": prop_id, "bd": bdate},
+        )
+    ).first() is not None
+
+    in_house = (
+        await session.execute(
+            text(
+                """
+                SELECT code, guest_name, room_number, room_type, nightly_rate, check_out_date
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid AND booking_status = 'Checked In'
+                ORDER BY room_number ASC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+
+    pending_arrivals = (
+        await session.execute(
+            text(
+                """
+                SELECT code, guest_name, room_number, room_type, nightly_rate, check_in_date
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid
+                  AND booking_status = 'Confirmed' AND check_in_date <= :bd
+                ORDER BY check_in_date ASC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "bd": bdate},
+        )
+    ).mappings().all()
+
+    est_room_rev = Decimal("0.00")
+    est_tax = Decimal("0.00")
+    unsettled_deps = []
+    for r in in_house:
+        nr = to_money(r["nightly_rate"] or 0)
+        est_room_rev += nr
+        if tax_pct > 0:
+            if (prop["tax_mode"] or "exclusive") == "inclusive":
+                div = Decimal("1") + tax_pct / Decimal("100")
+                est_tax += to_money(nr - to_money(nr / div))
+            else:
+                est_tax += to_money(nr * tax_pct / Decimal("100"))
+        if r["check_out_date"] and r["check_out_date"] <= bdate:
+            unsettled_deps.append(
+                {
+                    "code": r["code"],
+                    "guestName": r["guest_name"],
+                    "roomNumber": r["room_number"],
+                    "checkOutDate": r["check_out_date"].isoformat(),
+                }
+            )
+
+    history_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, business_date, status, rooms_posted, room_revenue_posted,
+                       tax_posted, no_shows_marked, unsettled_departures, flash_report,
+                       run_by_email, completed_at
+                FROM ops.night_audit_runs
+                WHERE organization_id = :org AND property_id = :pid
+                ORDER BY business_date DESC
+                LIMIT 14
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+
+    return {
+        "propertyName": prop["name"],
+        "currencyCode": prop["currency_code"] or "USD",
+        "businessDate": bdate.isoformat(),
+        "alreadyRunToday": already_run,
+        "inHouseCount": len(in_house),
+        "inHouseRooms": [
+            {
+                "code": r["code"],
+                "guestName": r["guest_name"],
+                "roomNumber": r["room_number"],
+                "roomType": r["room_type"],
+                "nightlyRate": float(r["nightly_rate"] or 0),
+            }
+            for r in in_house
+        ],
+        "pendingArrivals": [
+            {
+                "code": r["code"],
+                "guestName": r["guest_name"],
+                "roomNumber": r["room_number"],
+                "nightlyRate": float(r["nightly_rate"] or 0),
+                "checkInDate": r["check_in_date"].isoformat() if r["check_in_date"] else None,
+            }
+            for r in pending_arrivals
+        ],
+        "unsettledDepartures": unsettled_deps,
+        "estimatedRoomRevenue": float(to_money(est_room_rev)),
+        "estimatedTax": float(to_money(est_tax)),
+        "history": [
+            {
+                "id": str(h["id"]),
+                "businessDate": h["business_date"].isoformat(),
+                "status": h["status"],
+                "roomsPosted": h["rooms_posted"],
+                "roomRevenuePosted": float(h["room_revenue_posted"]),
+                "taxPosted": float(h["tax_posted"]),
+                "noShowsMarked": h["no_shows_marked"],
+                "unsettledDepartures": h["unsettled_departures"],
+                "flashReport": h["flash_report"] or {},
+                "runByEmail": h["run_by_email"],
+                "completedAt": h["completed_at"].isoformat() if h["completed_at"] else None,
+            }
+            for h in history_rows
+        ],
+    }
+
+
+@app.post("/api/v1/night-audit/run")
+async def run_night_audit(
+    request: Request,
+    body: RunNightAuditRequest = Body(default_factory=RunNightAuditRequest),
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("operations:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Idempotent ACID Night Audit: locks business_date, posts nightly room+tax, marks No-Shows, advances date +1, saves Flash Report."""
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+
+    prop = (
+        await session.execute(
+            text(
+                """
+                SELECT id, name, currency_code, business_date, tax_rate_pct, tax_mode
+                FROM prop.properties WHERE id = :pid FOR UPDATE
+                """
+            ),
+            {"pid": prop_id},
+        )
+    ).mappings().first()
+    bdate = prop["business_date"] or date.today()
+    curr3 = (prop["currency_code"] or "USD")[:3]
+    tax_pct = Decimal(str(prop["tax_rate_pct"] or 0))
+    tax_mode = prop["tax_mode"] or "exclusive"
+    run_id = str(uuid4())
+
+    # 1. Insert lock row first — UNIQUE (property_id, business_date) guarantees ZERO duplicate postings!
+    try:
+        await session.execute(
+            text(
+                """
+                INSERT INTO ops.night_audit_runs (
+                    id, organization_id, property_id, business_date, status, run_by_email
+                )
+                VALUES (:id, :org, :pid, :bd, 'Running', :by)
+                """
+            ),
+            {"id": run_id, "org": ctx.organization_id, "pid": prop_id, "bd": bdate, "by": ctx.email},
+        )
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=f"Night Audit for {bdate.isoformat()} has already been completed and locked.",
+        ) from exc
+
+    # 2. Process selected No-Shows
+    no_shows_marked = 0
+    for code in body.noShowCodes:
+        ns = (
+            await session.execute(
+                text(
+                    """
+                    UPDATE res.reservations
+                    SET booking_status = 'No-Show', overview_status = 'No-Show'
+                    WHERE organization_id = :org AND property_id = :pid
+                      AND code = :code AND booking_status = 'Confirmed'
+                    RETURNING nightly_rate
+                    """
+                ),
+                {"org": ctx.organization_id, "pid": prop_id, "code": code},
+            )
+        ).mappings().first()
+        if not ns:
+            continue
+        no_shows_marked += 1
+        await session.execute(
+            text("DELETE FROM ops.front_desk_items WHERE organization_id = :org AND code = :code"),
+            {"org": ctx.organization_id, "code": code},
+        )
+        if body.chargeNoShowPenalty:
+            pen = to_money(ns["nightly_rate"] or 0)
+            fol = (
+                await session.execute(
+                    text("SELECT id FROM bil.folios WHERE organization_id = :org AND reservation_id = :code LIMIT 1"),
+                    {"org": ctx.organization_id, "code": code},
+                )
+            ).first()
+            if fol and pen > 0:
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO bil.folio_items (
+                            organization_id, folio_id, label, amount, currency,
+                            is_credit, window_no, category, charge_date, posted_by, night_audit_run_id
+                        )
+                        VALUES (
+                            :org, :fid, :lbl, :amt, :cur,
+                            FALSE, 1, 'fee', :bd, :by, :rid
+                        )
+                        """
+                    ),
+                    {
+                        "org": ctx.organization_id,
+                        "fid": str(fol[0]),
+                        "lbl": f"No-Show Penalty ({bdate.isoformat()})",
+                        "amt": pen,
+                        "cur": curr3,
+                        "bd": bdate,
+                        "by": ctx.email,
+                        "rid": run_id,
+                    },
+                )
+
+    # 3. Post tonight's room charge & tax to every In-House guest folio
+    in_house = (
+        await session.execute(
+            text(
+                """
+                SELECT code, guest_name, room_number, nightly_rate, check_out_date
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid AND booking_status = 'Checked In'
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+
+    rooms_posted = 0
+    room_rev_posted = Decimal("0.00")
+    tax_posted = Decimal("0.00")
+    unsettled_departures = 0
+
+    for stay in in_house:
+        if stay["check_out_date"] and stay["check_out_date"] <= bdate:
+            unsettled_departures += 1
+        if not body.postNightlyRoomCharges:
+            continue
+        nr = to_money(stay["nightly_rate"] or 0)
+        line_tax = Decimal("0.00")
+        if tax_pct > 0:
+            if tax_mode == "inclusive":
+                div = Decimal("1") + tax_pct / Decimal("100")
+                line_tax = to_money(nr - to_money(nr / div))
+                gross_line = nr
+            else:
+                line_tax = to_money(nr * tax_pct / Decimal("100"))
+                gross_line = to_money(nr + line_tax)
+        else:
+            gross_line = nr
+
+        fol = (
+            await session.execute(
+                text("SELECT id FROM bil.folios WHERE organization_id = :org AND reservation_id = :code LIMIT 1"),
+                {"org": ctx.organization_id, "code": stay["code"]},
+            )
+        ).first()
+        if fol:
+            fid = str(fol[0])
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO bil.folio_items (
+                        organization_id, folio_id, label, amount, currency,
+                        is_credit, window_no, category, charge_date, tax_amount, posted_by, night_audit_run_id
+                    )
+                    VALUES (
+                        :org, :fid, :lbl, :amt, :cur,
+                        FALSE, 1, 'room', :bd, :tax, :by, :rid
+                    )
+                    """
+                ),
+                {
+                    "org": ctx.organization_id,
+                    "fid": fid,
+                    "lbl": f"Night Audit Room Charge ({bdate.isoformat()} · {stay['room_number']})",
+                    "amt": gross_line,
+                    "cur": curr3,
+                    "bd": bdate,
+                    "tax": line_tax,
+                    "by": ctx.email,
+                    "rid": run_id,
+                },
+            )
+            await session.execute(
+                text(
+                    """
+                    UPDATE bil.folios
+                    SET total_amount = total_amount + :amt,
+                        balance_amount = balance_amount + :amt,
+                        status = CASE WHEN balance_amount + :amt > 0 THEN 'Open' ELSE status END
+                    WHERE id = :fid
+                    """
+                ),
+                {"amt": gross_line, "fid": fid},
+            )
+            await session.execute(
+                text(
+                    "UPDATE ops.front_desk_items SET balance = balance + :amt "
+                    "WHERE organization_id = :org AND code = :code"
+                ),
+                {"amt": gross_line, "org": ctx.organization_id, "code": stay["code"]},
+            )
+        rooms_posted += 1
+        room_rev_posted += nr
+        tax_posted += line_tax
+
+    # 4. Compute permanent Daily Manager Flash Report
+    total_rooms = int(
+        (
+            await session.execute(
+                text("SELECT COUNT(*) FROM prop.rooms WHERE property_id = :pid AND is_active = TRUE"),
+                {"pid": prop_id},
+            )
+        ).scalar()
+        or 0
+    )
+    occ_pct = round((len(in_house) / total_rooms) * 100, 1) if total_rooms > 0 else 0.0
+    adr = float(to_money(room_rev_posted / Decimal(rooms_posted))) if rooms_posted > 0 else 0.0
+    revpar = round(adr * (occ_pct / 100.0), 2)
+
+    flash_report = {
+        "businessDate": bdate.isoformat(),
+        "nextBusinessDate": (bdate + timedelta(days=1)).isoformat(),
+        "currencyCode": curr3,
+        "totalRooms": total_rooms,
+        "occupiedRooms": len(in_house),
+        "occupancyPct": occ_pct,
+        "adr": adr,
+        "revpar": revpar,
+        "roomsPosted": rooms_posted,
+        "roomRevenuePosted": float(to_money(room_rev_posted)),
+        "taxPosted": float(to_money(tax_posted)),
+        "noShowsMarked": no_shows_marked,
+        "unsettledDepartures": unsettled_departures,
+    }
+
+    await session.execute(
+        text(
+            """
+            UPDATE ops.night_audit_runs
+            SET status = 'Completed',
+                rooms_posted = :rp,
+                room_revenue_posted = :rev,
+                tax_posted = :tax,
+                no_shows_marked = :ns,
+                unsettled_departures = :ud,
+                flash_report = CAST(:fr AS jsonb),
+                completed_at = NOW()
+            WHERE id = :id
+            """
+        ),
+        {
+            "rp": rooms_posted,
+            "rev": to_money(room_rev_posted),
+            "tax": to_money(tax_posted),
+            "ns": no_shows_marked,
+            "ud": unsettled_departures,
+            "fr": json.dumps(flash_report),
+            "id": run_id,
+        },
+    )
+
+    # 5. Advance hotel business date by +1 day
+    next_bdate = bdate + timedelta(days=1)
+    await session.execute(
+        text("UPDATE prop.properties SET business_date = :nbd WHERE id = :pid"),
+        {"nbd": next_bdate, "pid": prop_id},
+    )
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="night_audit.completed",
+        entity_ref=bdate.isoformat(),
+        metadata=flash_report,
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    await cache_delete_prefix(f"properties:{ctx.organization_id}")
+    await cache_delete_prefix(f"analytics:{ctx.organization_id}:")
+
+    return {
+        "id": run_id,
+        "status": "Completed",
+        "businessDate": bdate.isoformat(),
+        "nextBusinessDate": next_bdate.isoformat(),
+        "flashReport": flash_report,
+    }
+
+
+@app.get("/api/v1/shifts")
+async def list_cash_shifts(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("operations:front_desk")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, code, staff_email, staff_name, status, opening_cash,
+                       cash_collected, card_pos_collected, bank_transfer_collected,
+                       expected_cash, actual_cash, variance, handover_notes,
+                       opened_at, closed_at
+                FROM ops.cash_shifts
+                WHERE organization_id = :org AND property_id = :pid
+                ORDER BY opened_at DESC
+                LIMIT 20
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    return [
+        {
+            "uuid": str(r["id"]),
+            "id": r["code"],
+            "staffEmail": r["staff_email"],
+            "staffName": r["staff_name"],
+            "status": r["status"],
+            "openingCash": float(r["opening_cash"]),
+            "cashCollected": float(r["cash_collected"]),
+            "cardPosCollected": float(r["card_pos_collected"]),
+            "bankTransferCollected": float(r["bank_transfer_collected"]),
+            "expectedCash": float(r["expected_cash"]),
+            "actualCash": float(r["actual_cash"]) if r["actual_cash"] is not None else None,
+            "variance": float(r["variance"]) if r["variance"] is not None else None,
+            "handoverNotes": r["handover_notes"] or "",
+            "openedAt": r["opened_at"].isoformat() if r["opened_at"] else None,
+            "closedAt": r["closed_at"].isoformat() if r["closed_at"] else None,
+        }
+        for r in rows
+    ]
+
+
+@app.post("/api/v1/shifts/open", status_code=status.HTTP_201_CREATED)
+async def open_cash_shift(
+    body: OpenShiftRequest,
+    request: Request,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("operations:front_desk")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+
+    existing_open = (
+        await session.execute(
+            text("SELECT code FROM ops.cash_shifts WHERE property_id = :pid AND status = 'Open' LIMIT 1"),
+            {"pid": prop_id},
+        )
+    ).first()
+    if existing_open:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Shift {existing_open[0]} is already open for this property. Close it before opening a new shift.",
+        )
+
+    seq = (await session.execute(text("SELECT nextval('ops.shift_code_seq')"))).scalar()
+    code = f"SHF-{seq}"
+    opening = to_money(body.openingCash)
+    await session.execute(
+        text(
+            """
+            INSERT INTO ops.cash_shifts (
+                organization_id, property_id, code, staff_id, staff_email, staff_name,
+                status, opening_cash, expected_cash
+            )
+            VALUES (:org, :pid, :code, :uid, :email, :name, 'Open', :oc, :oc)
+            """
+        ),
+        {
+            "org": ctx.organization_id,
+            "pid": prop_id,
+            "code": code,
+            "uid": ctx.user_id,
+            "email": ctx.email,
+            "name": ctx.full_name or ctx.email,
+            "oc": opening,
+        },
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="shift.opened",
+        entity_ref=code,
+        metadata={"openingCash": float(opening)},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"id": code, "status": "Open", "openingCash": float(opening), "expectedCash": float(opening)}
+
+
+@app.post("/api/v1/shifts/{code}/close")
+async def close_cash_shift(
+    code: str,
+    body: CloseShiftRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("operations:front_desk")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await set_tenant_rls_context(session, ctx.organization_id)
+    shift = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, opening_cash, cash_collected, card_pos_collected,
+                       bank_transfer_collected, expected_cash
+                FROM ops.cash_shifts
+                WHERE organization_id = :org AND code = :code AND status = 'Open'
+                FOR UPDATE
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not shift:
+        raise HTTPException(status_code=404, detail="Open shift not found")
+
+    expected = to_money(shift["expected_cash"])
+    actual = to_money(body.actualCash)
+    variance = to_money(actual - expected)
+
+    await session.execute(
+        text(
+            """
+            UPDATE ops.cash_shifts
+            SET status = 'Closed',
+                actual_cash = :ac,
+                variance = :var,
+                handover_notes = :notes,
+                closed_at = NOW()
+            WHERE id = :id
+            """
+        ),
+        {"ac": actual, "var": variance, "notes": body.handoverNotes.strip(), "id": str(shift["id"])},
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(shift["property_id"]),
+        action="shift.closed",
+        entity_ref=code,
+        metadata={
+            "expectedCash": float(expected),
+            "actualCash": float(actual),
+            "variance": float(variance),
+            "cardPosCollected": float(shift["card_pos_collected"]),
+            "bankTransferCollected": float(shift["bank_transfer_collected"]),
+        },
+        reason=body.handoverNotes.strip(),
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {
+        "id": code,
+        "status": "Closed",
+        "expectedCash": float(expected),
+        "actualCash": float(actual),
+        "variance": float(variance),
+        "cashCollected": float(shift["cash_collected"]),
+        "cardPosCollected": float(shift["card_pos_collected"]),
+        "bankTransferCollected": float(shift["bank_transfer_collected"]),
+    }

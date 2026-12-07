@@ -66,6 +66,10 @@
     { "source": "/api/v1/housekeeping", "destination": "/api/operations.py" },
     { "source": "/api/v1/maintenance/:path*", "destination": "/api/operations.py" },
     { "source": "/api/v1/maintenance", "destination": "/api/operations.py" },
+    { "source": "/api/v1/night-audit/:path*", "destination": "/api/operations.py" },
+    { "source": "/api/v1/night-audit", "destination": "/api/operations.py" },
+    { "source": "/api/v1/shifts/:path*", "destination": "/api/operations.py" },
+    { "source": "/api/v1/shifts", "destination": "/api/operations.py" },
 
     { "source": "/api/v1/analytics/:path*", "destination": "/api/analytics.py" },
     { "source": "/api/v1/exports/:path*", "destination": "/api/analytics.py" },
