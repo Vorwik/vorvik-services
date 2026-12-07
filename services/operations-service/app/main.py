@@ -1311,6 +1311,7 @@ async def resolve_maintenance_ticket(
 # Phase 3: One-Click Idempotent Night Audit & Front-Desk Cash Shifts
 # ---------------------------------------------------------------------------
 class RunNightAuditRequest(BaseModel):
+    businessDate: date | None = None
     noShowCodes: list[str] = Field(default_factory=list)
     chargeNoShowPenalty: bool = True
     postNightlyRoomCharges: bool = True
@@ -1350,11 +1351,15 @@ async def night_audit_preview(
     tax_pct = Decimal(str(prop["tax_rate_pct"] or 0))
 
     already_run = (
-        await session.execute(
-            text("SELECT id FROM ops.night_audit_runs WHERE property_id = :pid AND business_date = :bd"),
-            {"pid": prop_id, "bd": bdate},
-        )
-    ).first() is not None
+        (
+            await session.execute(
+                text("SELECT id FROM ops.night_audit_runs WHERE property_id = :pid AND business_date = :bd"),
+                {"pid": prop_id, "bd": bdate},
+            )
+        ).first()
+        is not None
+        or bdate > date.today()
+    )
 
     in_house = (
         await session.execute(
@@ -1496,6 +1501,18 @@ async def run_night_audit(
         )
     ).mappings().first()
     bdate = prop["business_date"] or date.today()
+    if body.businessDate is not None and body.businessDate != bdate:
+        await session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=f"Night Audit for {body.businessDate.isoformat()} has already been closed (current business date is {bdate.isoformat()}).",
+        )
+    if bdate > date.today():
+        await session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=f"Night Audit has already closed today's business date. Property business date is now {bdate.isoformat()} and cannot be audited in advance.",
+        )
     curr3 = (prop["currency_code"] or "USD")[:3]
     tax_pct = Decimal(str(prop["tax_rate_pct"] or 0))
     tax_mode = prop["tax_mode"] or "exclusive"
