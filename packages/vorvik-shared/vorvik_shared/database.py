@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
+import os
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from vorvik_shared.config import get_settings
 
@@ -38,13 +40,21 @@ def normalize_asyncpg_url(raw_url: str) -> tuple[str, dict]:
 _settings = get_settings()
 _db_url, _connect_args = normalize_asyncpg_url(_settings.database_url)
 
-engine = create_async_engine(
-    _db_url,
-    connect_args=_connect_args,
-    pool_pre_ping=True,
-    pool_size=5,
-    max_overflow=10,
-)
+if os.getenv("VERCEL") == "1":
+    # Official SQLAlchemy + asyncpg serverless pattern: NullPool prevents cross-loop errors
+    engine = create_async_engine(
+        _db_url,
+        connect_args=_connect_args,
+        poolclass=NullPool,
+    )
+else:
+    engine = create_async_engine(
+        _db_url,
+        connect_args=_connect_args,
+        pool_pre_ping=True,
+        pool_size=5,
+        max_overflow=10,
+    )
 
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,

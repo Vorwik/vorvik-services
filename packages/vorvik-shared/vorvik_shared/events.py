@@ -8,8 +8,6 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any
 
-from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
-
 from .config import get_settings
 
 logger = logging.getLogger("vorvik.events")
@@ -88,6 +86,8 @@ async def publish_events_batch(
     if not envelopes:
         return []
 
+    from aiokafka import AIOKafkaProducer
+
     settings = get_settings()
     producer = AIOKafkaProducer(
         bootstrap_servers=settings.kafka_bootstrap_servers,
@@ -121,6 +121,8 @@ async def run_event_consumer(
     if os.getenv("ENABLE_KAFKA_CONSUMERS", "true").lower() in {"0", "false", "no"}:
         logger.info("Kafka consumer [%s] disabled via ENABLE_KAFKA_CONSUMERS=false", group_id)
         return
+    from aiokafka import AIOKafkaConsumer
+
     settings = get_settings()
     backoff = 2.0
 

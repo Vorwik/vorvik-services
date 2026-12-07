@@ -141,66 +141,74 @@ async def _bootstrap_database() -> None:
         await init_fn()
 
 
-async def _in_process_outbox_dispatcher(stop_event: asyncio.Event) -> None:
-    """In-process outbox relay for single-container free-tier hosting (mirrors Redpanda consumers)."""
+async def dispatch_pending_outbox_once() -> int:
+    """Process unpublished outbox events in-process (works on both Render and Vercel Serverless)."""
     handlers = [
         _billing_mod._handle_billing_event,
         _operations_mod._handle_operations_event,
         _analytics_mod._handle_analytics_event,
     ]
+    async with AsyncSessionLocal() as session:
+        rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT id, organization_id, property_id, aggregate_type,
+                           aggregate_id, event_type, payload, created_at
+                    FROM public.outbox_events
+                    WHERE published_at IS NULL
+                    ORDER BY created_at ASC
+                    LIMIT 25
+                    FOR UPDATE SKIP LOCKED
+                    """
+                )
+            )
+        ).mappings().all()
+
+        if not rows:
+            return 0
+
+        ids: list[str] = []
+        for r in rows:
+            payload = r["payload"]
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            env = build_event_envelope(
+                event_id=str(r["id"]),
+                event_type=r["event_type"],
+                organization_id=str(r["organization_id"]),
+                property_id=str(r["property_id"]) if r["property_id"] else None,
+                aggregate_type=r["aggregate_type"],
+                aggregate_id=str(r["aggregate_id"]),
+                payload=payload if isinstance(payload, dict) else {},
+                occurred_at=r["created_at"],
+            )
+            for h in handlers:
+                try:
+                    await h(env)
+                except Exception as exc:
+                    logger.warning("In-process handler error on %s: %s", env["event_type"], exc)
+            ids.append(str(r["id"]))
+
+        await session.execute(
+            text(
+                """
+                UPDATE public.outbox_events
+                SET published_at = NOW()
+                WHERE id = ANY(CAST(:ids AS uuid[]))
+                """
+            ),
+            {"ids": ids},
+        )
+        await session.commit()
+        return len(ids)
+
+
+async def _in_process_outbox_dispatcher(stop_event: asyncio.Event) -> None:
+    """Background outbox sweep for long-lived single-container hosting (Render)."""
     while not stop_event.is_set():
         try:
-            async with AsyncSessionLocal() as session:
-                rows = (
-                    await session.execute(
-                        text(
-                            """
-                            SELECT id, organization_id, property_id, aggregate_type,
-                                   aggregate_id, event_type, payload, created_at
-                            FROM public.outbox_events
-                            WHERE published_at IS NULL
-                            ORDER BY created_at ASC
-                            LIMIT 25
-                            FOR UPDATE SKIP LOCKED
-                            """
-                        )
-                    )
-                ).mappings().all()
-
-                if rows:
-                    ids: list[str] = []
-                    for r in rows:
-                        payload = r["payload"]
-                        if isinstance(payload, str):
-                            payload = json.loads(payload)
-                        env = build_event_envelope(
-                            event_id=str(r["id"]),
-                            event_type=r["event_type"],
-                            organization_id=str(r["organization_id"]),
-                            property_id=str(r["property_id"]) if r["property_id"] else None,
-                            aggregate_type=r["aggregate_type"],
-                            aggregate_id=str(r["aggregate_id"]),
-                            payload=payload if isinstance(payload, dict) else {},
-                            occurred_at=r["created_at"],
-                        )
-                        for h in handlers:
-                            try:
-                                await h(env)
-                            except Exception as exc:
-                                logger.warning("In-process handler error on %s: %s", env["event_type"], exc)
-                        ids.append(str(r["id"]))
-
-                    await session.execute(
-                        text(
-                            """
-                            UPDATE public.outbox_events
-                            SET published_at = NOW()
-                            WHERE id = ANY(CAST(:ids AS uuid[]))
-                            """
-                        ),
-                        {"ids": ids},
-                    )
-                    await session.commit()
+            await dispatch_pending_outbox_once()
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -212,13 +220,21 @@ async def _in_process_outbox_dispatcher(stop_event: asyncio.Event) -> None:
             pass
 
 
+_IS_VERCEL = os.getenv("VERCEL") == "1"
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    try:
-        await _bootstrap_database()
-        logger.info("VORWIK unified database schemas initialized cleanly.")
-    except Exception as exc:
-        logger.exception("Database bootstrap warning: %s", exc)
+    if os.getenv("SKIP_DB_BOOTSTRAP", "false").lower() not in {"1", "true", "yes"}:
+        try:
+            await _bootstrap_database()
+            logger.info("VORWIK unified database schemas initialized cleanly.")
+        except Exception as exc:
+            logger.exception("Database bootstrap warning: %s", exc)
+
+    if _IS_VERCEL:
+        yield
+        return
 
     stop_event = asyncio.Event()
     dispatcher_task = asyncio.create_task(_in_process_outbox_dispatcher(stop_event))
@@ -270,6 +286,19 @@ app.add_middleware(
 
 setup_observability(app, "vorvik-unified-api")
 
+
+@app.middleware("http")
+async def serverless_outbox_flush(request, call_next):
+    """On Vercel Serverless, flush newly written outbox events inline after write mutations."""
+    response = await call_next(request)
+    if _IS_VERCEL and request.method in {"POST", "PATCH", "PUT"} and response.status_code < 300:
+        if request.url.path.startswith("/api/v1/") and not request.url.path.startswith("/api/v1/auth"):
+            try:
+                await dispatch_pending_outbox_once()
+            except Exception as exc:
+                logger.debug("Serverless outbox flush skipped: %s", exc)
+    return response
+
 # Mount all /api/v1/* routes from all 7 microservices cleanly
 for _mod in _SERVICE_MODULES:
     for _route in _mod.app.router.routes:
@@ -282,7 +311,7 @@ for _mod in _SERVICE_MODULES:
 async def health():
     return {
         "service": "vorvik-api-gateway",
-        "mode": "unified-render",
+        "mode": "vercel-serverless" if _IS_VERCEL else "unified-render",
         "status": "ok",
         "services": [
             "identity-service",

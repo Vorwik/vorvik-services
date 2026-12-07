@@ -4,10 +4,6 @@ import hashlib
 import logging
 from dataclasses import dataclass
 
-import boto3
-from botocore.client import Config
-from botocore.exceptions import ClientError
-
 from .config import get_settings
 
 logger = logging.getLogger("vorvik.storage")
@@ -22,19 +18,32 @@ class StoredObject:
 
 
 def _build_s3_client():
+    import boto3
+    from botocore.client import Config
+
     settings = get_settings()
     endpoint = settings.s3_endpoint_url.strip() or None
+    if not endpoint and not settings.s3_access_key:
+        raise RuntimeError("S3 storage is not configured")
     return boto3.client(
         "s3",
         endpoint_url=endpoint,
         aws_access_key_id=settings.s3_access_key,
         aws_secret_access_key=settings.s3_secret_key,
         region_name="us-east-1",
-        config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+        config=Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"},
+            connect_timeout=2,
+            read_timeout=3,
+            retries={"max_attempts": 1},
+        ),
     )
 
 
 def ensure_bucket_exists(client=None, bucket: str | None = None) -> str:
+    from botocore.exceptions import ClientError
+
     settings = get_settings()
     target_bucket = bucket or settings.s3_bucket
     s3 = client or _build_s3_client()
