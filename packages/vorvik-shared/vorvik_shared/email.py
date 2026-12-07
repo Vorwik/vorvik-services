@@ -1,0 +1,241 @@
+"""Transactional email sender via Resend API (free 3,000 emails/mo) with safe dry-run fallback."""
+
+from __future__ import annotations
+
+import base64
+import html
+import logging
+from typing import Any
+
+import httpx
+
+from .config import get_settings
+
+logger = logging.getLogger("vorvik.email")
+
+RESEND_ENDPOINT = "https://api.resend.com/emails"
+
+
+async def send_email(
+    *,
+    to: str | list[str],
+    subject: str,
+    html_body: str,
+    reply_to: str | None = None,
+    attachments: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Send a transactional email via Resend. Gracefully degrades to dry-run if RESEND_API_KEY is unset."""
+    settings = get_settings()
+    recipients = [to] if isinstance(to, str) else [r for r in to if r]
+    recipients = [r.strip() for r in recipients if r and "@" in r]
+    if not recipients:
+        return {"sent": False, "mode": "skipped", "reason": "No valid recipient email"}
+
+    api_key = (settings.resend_api_key or "").strip()
+    if not api_key:
+        logger.info("[EMAIL DRY-RUN] to=%s subject=%r (configure RESEND_API_KEY to enable live delivery)", recipients, subject)
+        return {
+            "sent": False,
+            "provider": "resend",
+            "mode": "dry-run",
+            "to": recipients,
+            "reason": "RESEND_API_KEY not configured",
+        }
+
+    payload: dict[str, Any] = {
+        "from": settings.resend_from_email,
+        "to": recipients,
+        "subject": subject,
+        "html": html_body,
+    }
+    if reply_to:
+        payload["reply_to"] = reply_to
+    if attachments:
+        payload["attachments"] = attachments
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                RESEND_ENDPOINT,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            )
+            if 200 <= resp.status_code < 300:
+                data = resp.json()
+                return {
+                    "sent": True,
+                    "provider": "resend",
+                    "mode": "live",
+                    "id": data.get("id"),
+                    "to": recipients,
+                }
+            logger.warning("Resend returned %s: %s", resp.status_code, resp.text[:300])
+            return {
+                "sent": False,
+                "provider": "resend",
+                "mode": "error",
+                "status": resp.status_code,
+                "reason": resp.text[:240],
+            }
+    except Exception as exc:
+        logger.warning("Resend delivery exception: %s", exc)
+        return {"sent": False, "provider": "resend", "mode": "error", "reason": str(exc)[:240]}
+
+
+def _shell(title: str, subtitle: str, body_html: str, footer_note: str) -> str:
+    return f"""<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8" /></head>
+<body style="margin:0;padding:24px;background:#f4f7f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#18392b;">
+  <div style="max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #d7e2dc;border-radius:10px;overflow:hidden;">
+    <div style="background:#066839;color:#ffffff;padding:24px 28px;">
+      <div style="font-size:11px;letter-spacing:0.14em;text-transform:uppercase;opacity:0.85;">VORWIK Hospitality</div>
+      <h1 style="margin:6px 0 0;font-size:22px;font-weight:700;">{html.escape(title)}</h1>
+      <div style="margin-top:4px;font-size:13px;opacity:0.9;">{html.escape(subtitle)}</div>
+    </div>
+    <div style="padding:24px 28px;font-size:14px;line-height:1.6;">
+      {body_html}
+    </div>
+    <div style="background:#f7faf8;border-top:1px solid #e3ece7;padding:16px 28px;font-size:12px;color:#5a6b62;">
+      {html.escape(footer_note)}
+    </div>
+  </div>
+</body>
+</html>"""
+
+
+async def send_booking_confirmation_email(
+    *,
+    to_email: str,
+    guest_name: str,
+    confirmation_code: str,
+    hotel_name: str,
+    hotel_address: str,
+    check_in_date: str,
+    check_out_date: str,
+    check_in_time: str,
+    check_out_time: str,
+    room_type: str,
+    room_number: str,
+    nights: int,
+    currency: str,
+    subtotal: float,
+    discount_amount: float,
+    tax_amount: float,
+    total_amount: float,
+    special_requests: str = "",
+) -> dict[str, Any]:
+    e = html.escape
+    discount_row = (
+        f"<tr><td style='padding:6px 0;color:#1b7d4f;'>Promo Discount</td>"
+        f"<td style='padding:6px 0;text-align:right;font-family:monospace;color:#1b7d4f;'>-{e(currency)} {discount_amount:,.2f}</td></tr>"
+        if discount_amount > 0
+        else ""
+    )
+    req_block = (
+        f"<p style='margin:14px 0 0;padding:10px 12px;background:#f4f7f5;border-radius:6px;font-size:13px;'>"
+        f"<strong>Special Requests:</strong> {e(special_requests)}</p>"
+        if special_requests.strip()
+        else ""
+    )
+    body = f"""
+      <p style="margin:0 0 14px;">Dear <strong>{e(guest_name)}</strong>,</p>
+      <p style="margin:0 0 18px;">Your reservation at <strong>{e(hotel_name)}</strong> is confirmed. Present your confirmation code at reception on arrival.</p>
+      <div style="background:#eef6f1;border:1px solid #c4dfd0;border-radius:8px;padding:14px 18px;margin-bottom:18px;">
+        <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.08em;color:#0f5132;">Confirmation Reference</div>
+        <div style="font-size:22px;font-weight:700;font-family:monospace;color:#066839;margin-top:2px;">{e(confirmation_code)}</div>
+      </div>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:16px;">
+        <tr><td style="padding:6px 0;color:#5a6b62;">Room Category</td><td style="padding:6px 0;text-align:right;font-weight:600;">{e(room_type)} ({e(room_number)})</td></tr>
+        <tr><td style="padding:6px 0;color:#5a6b62;">Check-In</td><td style="padding:6px 0;text-align:right;font-weight:600;">{e(check_in_date)} (from {e(check_in_time)})</td></tr>
+        <tr><td style="padding:6px 0;color:#5a6b62;">Check-Out</td><td style="padding:6px 0;text-align:right;font-weight:600;">{e(check_out_date)} (by {e(check_out_time)})</td></tr>
+        <tr><td style="padding:6px 0;color:#5a6b62;">Stay Duration</td><td style="padding:6px 0;text-align:right;">{nights} night(s)</td></tr>
+        <tr style="border-top:1px solid #e3ece7;"><td style="padding:8px 0 6px;color:#5a6b62;">Room Subtotal</td><td style="padding:8px 0 6px;text-align:right;font-family:monospace;">{e(currency)} {subtotal:,.2f}</td></tr>
+        {discount_row}
+        <tr><td style="padding:6px 0;color:#5a6b62;">Taxes &amp; Charges</td><td style="padding:6px 0;text-align:right;font-family:monospace;">{e(currency)} {tax_amount:,.2f}</td></tr>
+        <tr style="border-top:2px solid #066839;"><td style="padding:10px 0;font-weight:700;font-size:15px;">Total Stay Amount</td><td style="padding:10px 0;text-align:right;font-weight:700;font-size:15px;font-family:monospace;color:#066839;">{e(currency)} {total_amount:,.2f}</td></tr>
+      </table>
+      {req_block}
+    """
+    return await send_email(
+        to=to_email,
+        subject=f"Booking Confirmed: {confirmation_code} — {hotel_name}",
+        html_body=_shell(
+            f"Reservation Confirmed · {confirmation_code}",
+            f"{hotel_name} · {hotel_address}" if hotel_address else hotel_name,
+            body,
+            f"Powered by VORWIK PMS · Direct Commission-Free Reservation for {hotel_name}",
+        ),
+    )
+
+
+async def send_folio_invoice_email(
+    *,
+    to_email: str,
+    guest_name: str,
+    folio_code: str,
+    hotel_name: str,
+    currency: str,
+    total_amount: float,
+    balance_amount: float,
+    window_label: str,
+    pdf_bytes: bytes,
+) -> dict[str, Any]:
+    e = html.escape
+    body = f"""
+      <p style="margin:0 0 14px;">Dear <strong>{e(guest_name)}</strong>,</p>
+      <p style="margin:0 0 16px;">Please find attached your official Legal Tax Invoice PDF for <strong>{e(folio_code)}</strong> ({e(window_label)}) from <strong>{e(hotel_name)}</strong>.</p>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;background:#f7faf8;border:1px solid #dce7e1;border-radius:8px;">
+        <tr><td style="padding:10px 14px;color:#5a6b62;">Invoice / Folio</td><td style="padding:10px 14px;text-align:right;font-family:monospace;font-weight:600;">{e(folio_code)}</td></tr>
+        <tr><td style="padding:10px 14px;color:#5a6b62;">Total Charges</td><td style="padding:10px 14px;text-align:right;font-family:monospace;">{e(currency)} {total_amount:,.2f}</td></tr>
+        <tr><td style="padding:10px 14px;color:#5a6b62;">Remaining Balance</td><td style="padding:10px 14px;text-align:right;font-family:monospace;font-weight:700;color:#066839;">{e(currency)} {balance_amount:,.2f}</td></tr>
+      </table>
+    """
+    encoded_pdf = base64.b64encode(pdf_bytes).decode("ascii")
+    return await send_email(
+        to=to_email,
+        subject=f"Tax Invoice {folio_code} — {hotel_name}",
+        html_body=_shell(
+            f"Tax Invoice · {folio_code}",
+            hotel_name,
+            body,
+            f"Official itemized tax statement generated by {hotel_name} via VORWIK PMS.",
+        ),
+        attachments=[{"filename": f"{folio_code}-tax-invoice.pdf", "content": encoded_pdf}],
+    )
+
+
+async def send_staff_invitation_email(
+    *,
+    to_email: str,
+    full_name: str,
+    role: str,
+    organization_name: str,
+    invited_by_email: str,
+    invite_url: str,
+) -> dict[str, Any]:
+    e = html.escape
+    body = f"""
+      <p style="margin:0 0 14px;">Hi <strong>{e(full_name)}</strong>,</p>
+      <p style="margin:0 0 16px;">You have been invited by <strong>{e(invited_by_email)}</strong> to join <strong>{e(organization_name)}</strong> on VORWIK PMS as <strong>{e(role)}</strong>.</p>
+      <div style="margin:22px 0;text-align:center;">
+        <a href="{e(invite_url)}" style="display:inline-block;background:#066839;color:#ffffff;text-decoration:none;font-weight:600;padding:12px 26px;border-radius:6px;font-size:14px;">
+          Accept Invitation &amp; Set Password
+        </a>
+      </div>
+      <p style="margin:0;font-size:12px;color:#5a6b62;">This one-time secure link expires in 7 days. If the button does not open, paste this URL into your browser:<br />
+      <span style="font-family:monospace;word-break:break-all;">{e(invite_url)}</span></p>
+    """
+    return await send_email(
+        to=to_email,
+        subject=f"You're invited to {organization_name} on VORWIK PMS",
+        html_body=_shell(
+            "Staff Workspace Invitation",
+            f"{organization_name} · Role: {role}",
+            body,
+            "If you did not expect this invitation, you can safely ignore this email.",
+        ),
+    )

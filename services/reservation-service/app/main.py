@@ -6,15 +6,17 @@ from datetime import date, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
-from pydantic import BaseModel, Field
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
+from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.audit import record_audit_log
+from vorvik_shared.cache import cache_delete_prefix, cache_get_json, cache_set_json, check_rate_limit
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import validate_reservation_transition, write_outbox_event
+from vorvik_shared.email import send_booking_confirmation_email
 from vorvik_shared.events import trigger_outbox_relay
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase2_schema import ensure_phase2_schema
@@ -1340,3 +1342,727 @@ async def cancel_reservation(
     await session.commit()
     trigger_outbox_relay()
     return {"id": code, "bookingStatus": "Cancelled"}
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Public Direct Booking Engine (/book/[hotel-slug]) — Zero Auth,
+# Redis Cached + Burst Rate Limited + ACID Zero-Double-Booking + Resend Email
+# ---------------------------------------------------------------------------
+class PublicBookRequest(BaseModel):
+    roomTypeId: str = Field(min_length=4, max_length=64)
+    checkInDate: date
+    checkOutDate: date
+    adults: int = Field(default=2, ge=1, le=20)
+    children: int = Field(default=0, ge=0, le=20)
+    guestName: str = Field(min_length=2, max_length=160)
+    email: EmailStr
+    phone: str = Field(default="", max_length=64)
+    promoCode: str | None = Field(default=None, max_length=40)
+    specialRequests: str = Field(default="", max_length=500)
+
+
+async def _load_public_property(session: AsyncSession, slug: str) -> dict:
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT id, organization_id, slug, name, legal_name, city, country, address,
+                       check_in_time, check_out_time, currency_code, tax_mode,
+                       tax_rate_pct, service_charge_pct, booking_enabled, rooms_count
+                FROM prop.properties
+                WHERE LOWER(slug) = LOWER(:slug)
+                LIMIT 1
+                """
+            ),
+            {"slug": slug.strip()},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Hotel not found")
+    return dict(row)
+
+
+@app.get("/api/v1/public/hotels/{slug}")
+async def public_hotel_profile(
+    slug: str,
+    response: Response,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Public hotel storefront metadata + room catalog (cached in Upstash Redis)."""
+    cache_key = f"pub:hotel:{slug.lower().strip()}"
+    cached = await cache_get_json(cache_key)
+    if cached is not None:
+        response.headers["X-Cache"] = "HIT"
+        return cached
+
+    prop = await _load_public_property(session, slug)
+    prop_id = str(prop["id"])
+    org_id = str(prop["organization_id"])
+    await set_tenant_rls_context(session, org_id)
+
+    rt_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, code, name, description, base_rate, max_adults, max_children,
+                       bed_config, size_sqm, amenities
+                FROM prop.room_types
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                ORDER BY base_rate ASC
+                """
+            ),
+            {"org": org_id, "pid": prop_id},
+        )
+    ).mappings().all()
+
+    payload = {
+        "slug": prop["slug"],
+        "name": prop["name"],
+        "legalName": prop["legal_name"] or prop["name"],
+        "city": prop["city"] or "",
+        "country": prop["country"] or "",
+        "address": prop["address"] or "",
+        "checkInTime": prop["check_in_time"] or "15:00",
+        "checkOutTime": prop["check_out_time"] or "11:00",
+        "currencyCode": prop["currency_code"] or "USD",
+        "taxMode": prop["tax_mode"] or "exclusive",
+        "taxRatePct": float(prop["tax_rate_pct"] or 0),
+        "serviceChargePct": float(prop["service_charge_pct"] or 0),
+        "bookingEnabled": bool(prop["booking_enabled"]),
+        "roomsCount": int(prop["rooms_count"] or 0),
+        "roomTypes": [
+            {
+                "id": str(rt["id"]),
+                "code": rt["code"],
+                "name": rt["name"],
+                "description": rt["description"] or "",
+                "baseRate": float(rt["base_rate"] or 0),
+                "maxAdults": int(rt["max_adults"] or 2),
+                "maxChildren": int(rt["max_children"] or 0),
+                "bedConfig": rt["bed_config"] or "Queen Bed",
+                "sizeSqm": int(rt["size_sqm"] or 26),
+                "amenities": list(rt["amenities"] or []),
+            }
+            for rt in rt_rows
+        ],
+    }
+    await cache_set_json(cache_key, payload, ttl_seconds=60)
+    response.headers["X-Cache"] = "MISS"
+    return payload
+
+
+@app.get("/api/v1/public/hotels/{slug}/availability")
+async def public_hotel_availability(
+    slug: str,
+    request: Request,
+    response: Response,
+    check_in: date = Query(...),
+    check_out: date = Query(...),
+    adults: int = Query(default=2, ge=1, le=20),
+    children: int = Query(default=0, ge=0, le=20),
+    promo_code: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Live date-range availability & dynamic rate quote for guests (rate-limited)."""
+    rl = await check_rate_limit(f"pub:avail:{_client_ip(request)}", limit=60, window_seconds=60)
+    response.headers["X-RateLimit-Limit"] = str(rl.limit)
+    response.headers["X-RateLimit-Remaining"] = str(rl.remaining)
+    if not rl.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many availability searches. Please try again shortly.",
+            headers={"Retry-After": str(rl.retry_after)},
+        )
+
+    if check_in < date.today():
+        raise HTTPException(status_code=422, detail="check_in cannot be in the past")
+    if check_out <= check_in:
+        raise HTTPException(status_code=422, detail="check_out must be strictly after check_in")
+    nights = (check_out - check_in).days
+    if nights > 60:
+        raise HTTPException(status_code=422, detail="Online bookings support stays up to 60 nights")
+
+    prop = await _load_public_property(session, slug)
+    if not prop["booking_enabled"]:
+        raise HTTPException(status_code=403, detail="Direct online bookings are currently paused for this property")
+
+    prop_id = str(prop["id"])
+    org_id = str(prop["organization_id"])
+    await set_tenant_rls_context(session, org_id)
+
+    blocked_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT DISTINCT room_number FROM res.reservations
+                WHERE property_id = :pid
+                  AND booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
+                  AND stay_range && daterange(:ci, :co, '[)')
+                UNION
+                SELECT DISTINCT room_number FROM prop.room_blocks
+                WHERE property_id = :pid
+                  AND is_active = TRUE
+                  AND block_range && daterange(:ci, :co, '[)')
+                """
+            ),
+            {"pid": prop_id, "ci": check_in, "co": check_out},
+        )
+    ).all()
+    unavailable_nums = {r[0] for r in blocked_rows}
+
+    room_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT room_number, room_type, room_type_id, occupancy
+                FROM prop.rooms
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                """
+            ),
+            {"org": org_id, "pid": prop_id},
+        )
+    ).mappings().all()
+
+    avail_counts: dict[str, int] = {}
+    for rm in room_rows:
+        if rm["room_number"] in unavailable_nums or rm["occupancy"] == "Out of Order":
+            continue
+        k = str(rm["room_type_id"]) if rm["room_type_id"] else rm["room_type"]
+        avail_counts[k] = avail_counts.get(k, 0) + 1
+
+    rt_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, code, name, description, base_rate, max_adults, max_children,
+                       bed_config, size_sqm, amenities
+                FROM prop.room_types
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                ORDER BY base_rate ASC
+                """
+            ),
+            {"org": org_id, "pid": prop_id},
+        )
+    ).mappings().all()
+
+    rate_plans, promo_rule = await _load_rate_plans_and_promo(session, org_id, prop_id, promo_code)
+    promo_clean = (promo_code or "").strip().upper()
+    promo_valid = bool(promo_clean and promo_rule is not None)
+    promo_message = (
+        f"Promo {promo_rule.code} applied!"
+        if promo_valid and promo_rule
+        else (f"Promo code '{promo_clean}' is invalid or expired" if promo_clean else "")
+    )
+
+    total_guests = adults + children
+    results = []
+    for rt in rt_rows:
+        rt_id = str(rt["id"])
+        cap_adults = int(rt["max_adults"] or 2)
+        cap_total = cap_adults + int(rt["max_children"] or 0)
+        fits_party = cap_adults >= adults and cap_total >= total_guests
+        cnt = avail_counts.get(rt_id, avail_counts.get(rt["name"], 0))
+        quote = calculate_stay_quote(
+            base_rate=Decimal(str(rt["base_rate"])),
+            check_in=check_in,
+            check_out=check_out,
+            room_type_id=rt_id,
+            rate_plans=rate_plans,
+            promo=promo_rule,
+            tax_rate_pct=Decimal(str(prop["tax_rate_pct"] or 0)),
+            service_charge_pct=Decimal(str(prop["service_charge_pct"] or 0)),
+            tax_mode=prop["tax_mode"] or "exclusive",
+        )
+        results.append(
+            {
+                "id": rt_id,
+                "code": rt["code"],
+                "name": rt["name"],
+                "description": rt["description"] or "",
+                "bedConfig": rt["bed_config"] or "Queen Bed",
+                "maxAdults": cap_adults,
+                "maxChildren": int(rt["max_children"] or 0),
+                "sizeSqm": int(rt["size_sqm"] or 26),
+                "amenities": list(rt["amenities"] or []),
+                "baseRate": float(rt["base_rate"] or 0),
+                "availableCount": cnt if fits_party else 0,
+                "fitsParty": fits_party,
+                "quote": {
+                    "nights": quote.nights,
+                    "averageNightlyRate": float(quote.room_subtotal / Decimal(quote.nights)),
+                    "roomSubtotal": float(quote.room_subtotal),
+                    "discountAmount": float(quote.discount_amount),
+                    "promoApplied": quote.promo_applied,
+                    "serviceChargeAmount": float(quote.service_charge_amount),
+                    "taxAmount": float(quote.tax_amount),
+                    "totalAmount": float(quote.total_amount),
+                    "taxMode": quote.tax_mode,
+                    "nightlyBreakdown": [
+                        {
+                            "date": n.stay_date.isoformat(),
+                            "effectiveRate": float(n.effective_rate),
+                            "appliedPlan": n.applied_plan,
+                        }
+                        for n in quote.nightly_breakdown
+                    ],
+                },
+            }
+        )
+
+    return {
+        "hotel": {
+            "slug": prop["slug"],
+            "name": prop["name"],
+            "city": prop["city"] or "",
+            "country": prop["country"] or "",
+            "address": prop["address"] or "",
+            "checkInTime": prop["check_in_time"] or "15:00",
+            "checkOutTime": prop["check_out_time"] or "11:00",
+            "currencyCode": prop["currency_code"] or "USD",
+            "taxMode": prop["tax_mode"] or "exclusive",
+            "taxRatePct": float(prop["tax_rate_pct"] or 0),
+        },
+        "checkInDate": check_in.isoformat(),
+        "checkOutDate": check_out.isoformat(),
+        "nights": nights,
+        "adults": adults,
+        "children": children,
+        "promoCode": promo_clean or None,
+        "promoValid": promo_valid,
+        "promoMessage": promo_message,
+        "roomTypes": results,
+    }
+
+
+@app.post("/api/v1/public/hotels/{slug}/book", status_code=status.HTTP_201_CREATED)
+async def public_direct_book(
+    slug: str,
+    body: PublicBookRequest,
+    request: Request,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Commission-free public direct booking: burst rate-limited, ACID zero-double-booking, instant Folio & Resend email."""
+    client_ip = _client_ip(request)
+    rl = await check_rate_limit(f"pub:book:{client_ip}:{slug.lower()}", limit=8, window_seconds=60)
+    response.headers["X-RateLimit-Limit"] = str(rl.limit)
+    response.headers["X-RateLimit-Remaining"] = str(rl.remaining)
+    if not rl.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many booking requests from your network. Please wait a minute before trying again.",
+            headers={"Retry-After": str(rl.retry_after)},
+        )
+
+    if body.checkInDate < date.today():
+        raise HTTPException(status_code=422, detail="Check-in date cannot be in the past")
+    if body.checkOutDate <= body.checkInDate:
+        raise HTTPException(status_code=422, detail="Check-out date must be strictly after check-in date")
+    if (body.checkOutDate - body.checkInDate).days > 60:
+        raise HTTPException(status_code=422, detail="Online bookings support stays up to 60 nights")
+
+    prop = await _load_public_property(session, slug)
+    if not prop["booking_enabled"]:
+        raise HTTPException(status_code=403, detail="Direct online bookings are currently paused for this property")
+
+    prop_id = str(prop["id"])
+    org_id = str(prop["organization_id"])
+    await set_tenant_rls_context(session, org_id)
+
+    endpoint_tag = f"POST:/api/v1/public/hotels/{prop['slug']}/book"
+    if idempotency_key:
+        cached = (
+            await session.execute(
+                text(
+                    """
+                    SELECT response_body FROM public.idempotency_keys
+                    WHERE organization_id = :org AND endpoint = :ep AND idempotency_key = :ikey
+                    """
+                ),
+                {"org": org_id, "ep": endpoint_tag, "ikey": idempotency_key},
+            )
+        ).first()
+        if cached:
+            return cached[0]
+
+    rt = (
+        await session.execute(
+            text(
+                """
+                SELECT id, name, base_rate, max_adults, max_children
+                FROM prop.room_types
+                WHERE organization_id = :org AND property_id = :pid AND CAST(id AS text) = :rtid AND is_active = TRUE
+                """
+            ),
+            {"org": org_id, "pid": prop_id, "rtid": body.roomTypeId},
+        )
+    ).mappings().first()
+    if not rt:
+        raise HTTPException(status_code=404, detail="Selected room type not found")
+
+    if body.adults > int(rt["max_adults"] or 2) or (body.adults + body.children) > (
+        int(rt["max_adults"] or 2) + int(rt["max_children"] or 0)
+    ):
+        raise HTTPException(status_code=422, detail="Party size exceeds room type maximum capacity")
+
+    # Find candidate physical rooms of this type not currently booked or blocked
+    candidates = (
+        await session.execute(
+            text(
+                """
+                SELECT r.room_number, r.housekeeping
+                FROM prop.rooms r
+                WHERE r.organization_id = :org
+                  AND r.property_id = :pid
+                  AND (r.room_type_id = :rtid OR r.room_type = :rtname)
+                  AND r.is_active = TRUE
+                  AND r.occupancy != 'Out of Order'
+                  AND r.room_number NOT IN (
+                      SELECT room_number FROM res.reservations
+                      WHERE property_id = :pid
+                        AND booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
+                        AND stay_range && daterange(:ci, :co, '[)')
+                  )
+                  AND r.room_number NOT IN (
+                      SELECT room_number FROM prop.room_blocks
+                      WHERE property_id = :pid
+                        AND is_active = TRUE
+                        AND block_range && daterange(:ci, :co, '[)')
+                  )
+                ORDER BY CASE r.housekeeping WHEN 'Inspected' THEN 0 WHEN 'Clean' THEN 1 ELSE 2 END, r.room_number ASC
+                """
+            ),
+            {
+                "org": org_id,
+                "pid": prop_id,
+                "rtid": str(rt["id"]),
+                "rtname": rt["name"],
+                "ci": body.checkInDate,
+                "co": body.checkOutDate,
+            },
+        )
+    ).mappings().all()
+
+    if not candidates:
+        raise HTTPException(
+            status_code=409,
+            detail=f"No {rt['name']} rooms remain available for {body.checkInDate} to {body.checkOutDate}.",
+        )
+
+    rate_plans, promo_rule = await _load_rate_plans_and_promo(session, org_id, prop_id, body.promoCode)
+    quote = calculate_stay_quote(
+        base_rate=Decimal(str(rt["base_rate"])),
+        check_in=body.checkInDate,
+        check_out=body.checkOutDate,
+        room_type_id=str(rt["id"]),
+        rate_plans=rate_plans,
+        promo=promo_rule,
+        tax_rate_pct=Decimal(str(prop["tax_rate_pct"] or 0)),
+        service_charge_pct=Decimal(str(prop["service_charge_pct"] or 0)),
+        tax_mode=prop["tax_mode"] or "exclusive",
+    )
+
+    seq_val = (await session.execute(text("SELECT nextval('res.reservation_code_seq')"))).scalar()
+    code = f"VRV-{seq_val}"
+    res_uuid = str(uuid4())
+    dates_short = f"{body.checkInDate.strftime('%b %d')} – {body.checkOutDate.strftime('%d')}"
+    dates_full = f"{body.checkInDate.strftime('%b %d')} – {body.checkOutDate.strftime('%b %d')}"
+    guests_label = f"{body.adults} Adult{'s' if body.adults > 1 else ''}" + (
+        f", {body.children} Child{'ren' if body.children > 1 else ''}" if body.children > 0 else ""
+    )
+    avg_nightly = (quote.room_subtotal / Decimal(quote.nights)).quantize(Decimal("0.01"))
+    curr3 = (prop["currency_code"] or "USD")[:3]
+    breakdown_json = json.dumps(
+        [{"date": n.stay_date.isoformat(), "rate": float(n.effective_rate), "plan": n.applied_plan} for n in quote.nightly_breakdown]
+    )
+
+    assigned_room = None
+    assigned_hk = "Inspected"
+    for cand in candidates:
+        try:
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO res.reservations (
+                            id, organization_id, property_id, code, guest_name, guests_label,
+                            email, phone, room_number, room_type, check_in_date, check_out_date,
+                            dates_short, dates_full, nights, nightly_rate, tax_amount,
+                            service_charge_amount, discount_amount, total_amount, promo_code,
+                            paid_amount, currency, rate_breakdown, special_requests, channel,
+                            payment_status, booking_status, overview_status
+                        )
+                        VALUES (
+                            :id, :org, :prop, :code, :gn, :gl,
+                            :em, :ph, :rn, :rt, :ci, :co,
+                            :ds, :df, :n, :nr, :tax,
+                            :svc, :disc, :tot, :promo,
+                            0, :cur, CAST(:brk AS jsonb), :req, 'Direct Web',
+                            'Pending', 'Confirmed', 'Confirmed'
+                        )
+                        """
+                    ),
+                    {
+                        "id": res_uuid,
+                        "org": org_id,
+                        "prop": prop_id,
+                        "code": code,
+                        "gn": body.guestName.strip(),
+                        "gl": guests_label,
+                        "em": str(body.email).strip(),
+                        "ph": body.phone.strip(),
+                        "rn": cand["room_number"],
+                        "rt": rt["name"],
+                        "ci": body.checkInDate,
+                        "co": body.checkOutDate,
+                        "ds": dates_short,
+                        "df": dates_full,
+                        "n": quote.nights,
+                        "nr": avg_nightly,
+                        "tax": quote.tax_amount,
+                        "svc": quote.service_charge_amount,
+                        "disc": quote.discount_amount,
+                        "tot": quote.total_amount,
+                        "promo": quote.promo_applied,
+                        "cur": curr3,
+                        "brk": breakdown_json,
+                        "req": body.specialRequests.strip(),
+                    },
+                )
+            assigned_room = cand["room_number"]
+            assigned_hk = cand["housekeeping"] or "Inspected"
+            break
+        except IntegrityError:
+            continue
+
+    if not assigned_room:
+        await session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="The last available room of this category was just booked by another guest. Please pick another room or date.",
+        )
+
+    if quote.promo_applied:
+        await session.execute(
+            text("UPDATE prop.promo_codes SET current_uses = current_uses + 1 WHERE property_id = :pid AND code = :c"),
+            {"pid": prop_id, "c": quote.promo_applied},
+        )
+
+    # Sync Guest CRM
+    guest_exists = (
+        await session.execute(
+            text("SELECT id FROM gst.guests WHERE organization_id = :org AND LOWER(email) = LOWER(:em) LIMIT 1"),
+            {"org": org_id, "em": str(body.email).strip()},
+        )
+    ).first()
+    if not guest_exists:
+        g_cnt = (await session.execute(text("SELECT COUNT(*) FROM gst.guests"))).scalar() or 0
+        initials = "".join(p[0].upper() for p in body.guestName.strip().split()[:2]) or "GS"
+        await session.execute(
+            text(
+                """
+                INSERT INTO gst.guests (
+                    organization_id, code, initials, full_name, tier, location,
+                    status, email, phone, stays, last_visit, lifetime_spend,
+                    preferences, staff_note, recent_stays
+                )
+                VALUES (
+                    :org, :gcode, :init, :gn, 'First-Time', 'Direct Web',
+                    'Upcoming', :em, :ph, 1, :lv, 0,
+                    '[]'::jsonb, '', '[]'::jsonb
+                )
+                ON CONFLICT (code) DO NOTHING
+                """
+            ),
+            {
+                "org": org_id,
+                "gcode": f"G-{g_cnt + 101:04d}",
+                "init": initials,
+                "gn": body.guestName.strip(),
+                "em": str(body.email).strip(),
+                "ph": body.phone.strip(),
+                "lv": body.checkInDate.strftime("%b %d, %Y"),
+            },
+        )
+
+    # Synchronous ACID Front Desk arrival queue
+    await session.execute(
+        text(
+            """
+            INSERT INTO ops.front_desk_items (
+                organization_id, property_id, code, guest_name, meta,
+                room, room_type, readiness, eta_or_time, balance, queue
+            )
+            VALUES (
+                :org, :prop, :code, :gn, :meta,
+                :rm, :rt, :rd, :eta, :bal, 'arrivals'
+            )
+            ON CONFLICT (code) DO NOTHING
+            """
+        ),
+        {
+            "org": org_id,
+            "prop": prop_id,
+            "code": code,
+            "gn": body.guestName.strip(),
+            "meta": f"Direct Web · {quote.nights} Nights",
+            "rm": assigned_room,
+            "rt": rt["name"],
+            "rd": assigned_hk,
+            "eta": body.checkInDate.strftime("%b %d"),
+            "bal": quote.total_amount,
+        },
+    )
+
+    # Synchronous ACID auto-open Folio
+    fol_seq = (await session.execute(text("SELECT nextval('bil.folio_code_seq')"))).scalar()
+    folio_code = f"FOL-{fol_seq}"
+    folio_uuid = str(uuid4())
+    folio_items = [(f"Room Charges ({quote.nights} nights · {rt['name']})", quote.room_subtotal, False)]
+    if quote.discount_amount > 0:
+        folio_items.append((f"Promo Discount ({quote.promo_applied})", -quote.discount_amount, True))
+    if quote.service_charge_amount > 0:
+        folio_items.append(("Service Charge", quote.service_charge_amount, False))
+    if quote.tax_amount > 0:
+        folio_items.append((f"Tax ({quote.tax_mode})", quote.tax_amount, False))
+
+    try:
+        async with session.begin_nested():
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO bil.folios (
+                        id, organization_id, property_id, code, reservation_id, guest_name,
+                        room_label, stay_dates, currency, total_amount, balance_amount, status
+                    )
+                    VALUES (:fid, :org, :prop, :fcode, :rcode, :gn, :rm, :dates, :cur, :tot, :bal, 'Open')
+                    ON CONFLICT (code) DO NOTHING
+                    """
+                ),
+                {
+                    "fid": folio_uuid,
+                    "org": org_id,
+                    "prop": prop_id,
+                    "fcode": folio_code,
+                    "rcode": code,
+                    "gn": body.guestName.strip(),
+                    "rm": assigned_room,
+                    "dates": dates_full,
+                    "cur": curr3,
+                    "tot": quote.total_amount,
+                    "bal": quote.total_amount,
+                },
+            )
+            for lbl, amt, is_cred in folio_items:
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO bil.folio_items (
+                            organization_id, folio_id, label, amount, currency, is_credit
+                        )
+                        VALUES (:org, :fid, :lbl, :amt, :cur, :cred)
+                        """
+                    ),
+                    {"org": org_id, "fid": folio_uuid, "lbl": lbl, "amt": amt, "cur": curr3, "cred": is_cred},
+                )
+    except Exception:
+        pass
+
+    await record_audit_log(
+        session,
+        organization_id=org_id,
+        actor_id=None,
+        actor_email=str(body.email).strip(),
+        actor_role="Guest",
+        property_id=prop_id,
+        action="reservation.direct_web_booked",
+        entity_ref=code,
+        metadata={
+            "roomNumber": assigned_room,
+            "roomType": rt["name"],
+            "totalAmount": float(quote.total_amount),
+            "promoCode": quote.promo_applied,
+        },
+        ip_address=client_ip,
+    )
+    await write_outbox_event(
+        session,
+        organization_id=org_id,
+        property_id=prop_id,
+        aggregate_type="reservation",
+        aggregate_id=UUID(res_uuid),
+        event_type="reservation.created",
+        payload={"code": code, "channel": "Direct Web", "room_number": assigned_room, "total_amount": str(quote.total_amount)},
+    )
+
+    email_result = await send_booking_confirmation_email(
+        to_email=str(body.email).strip(),
+        guest_name=body.guestName.strip(),
+        confirmation_code=code,
+        hotel_name=prop["name"],
+        hotel_address=", ".join(p for p in [prop["address"], prop["city"], prop["country"]] if p),
+        check_in_date=body.checkInDate.isoformat(),
+        check_out_date=body.checkOutDate.isoformat(),
+        check_in_time=prop["check_in_time"] or "15:00",
+        check_out_time=prop["check_out_time"] or "11:00",
+        room_type=rt["name"],
+        room_number=assigned_room,
+        nights=quote.nights,
+        currency=curr3,
+        subtotal=float(quote.room_subtotal),
+        discount_amount=float(quote.discount_amount),
+        tax_amount=float(quote.tax_amount + quote.service_charge_amount),
+        total_amount=float(quote.total_amount),
+        special_requests=body.specialRequests,
+    )
+
+    receipt = {
+        "confirmationCode": code,
+        "folioCode": folio_code,
+        "status": "Confirmed",
+        "channel": "Direct Web",
+        "hotelSlug": prop["slug"],
+        "hotelName": prop["name"],
+        "hotelAddress": ", ".join(p for p in [prop["address"], prop["city"], prop["country"]] if p),
+        "checkInTime": prop["check_in_time"] or "15:00",
+        "checkOutTime": prop["check_out_time"] or "11:00",
+        "guestName": body.guestName.strip(),
+        "email": str(body.email).strip(),
+        "guestsLabel": guests_label,
+        "roomType": rt["name"],
+        "roomNumber": assigned_room,
+        "checkInDate": body.checkInDate.isoformat(),
+        "checkOutDate": body.checkOutDate.isoformat(),
+        "nights": quote.nights,
+        "currencyCode": curr3,
+        "roomSubtotal": float(quote.room_subtotal),
+        "discountAmount": float(quote.discount_amount),
+        "promoApplied": quote.promo_applied,
+        "serviceChargeAmount": float(quote.service_charge_amount),
+        "taxAmount": float(quote.tax_amount),
+        "totalAmount": float(quote.total_amount),
+        "taxMode": quote.tax_mode,
+        "nightlyBreakdown": [
+            {"date": n.stay_date.isoformat(), "effectiveRate": float(n.effective_rate), "appliedPlan": n.applied_plan}
+            for n in quote.nightly_breakdown
+        ],
+        "emailDelivery": email_result,
+    }
+
+    if idempotency_key:
+        await session.execute(
+            text(
+                """
+                INSERT INTO public.idempotency_keys (organization_id, endpoint, idempotency_key, response_status, response_body)
+                VALUES (:org, :ep, :ikey, 201, CAST(:body AS jsonb))
+                ON CONFLICT DO NOTHING
+                """
+            ),
+            {"org": org_id, "ep": endpoint_tag, "ikey": idempotency_key, "body": json.dumps(receipt)},
+        )
+
+    await session.commit()
+    await cache_delete_prefix(f"analytics:{org_id}:")
+    trigger_outbox_relay()
+    return receipt

@@ -19,6 +19,7 @@ from vorvik_shared.cache import check_rate_limit
 from vorvik_shared.config import get_settings
 from vorvik_shared.database import AsyncSessionLocal, get_db_session
 from vorvik_shared.domain import write_outbox_event
+from vorvik_shared.email import send_staff_invitation_email
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.security import (
     ROLE_PERMISSIONS,
@@ -1014,7 +1015,23 @@ async def invite_staff(
     )
     await session.commit()
 
+    org_row = (
+        await session.execute(
+            text("SELECT name FROM iam.organizations WHERE id = :org"),
+            {"org": ctx.organization_id},
+        )
+    ).first()
+    org_name = org_row[0] if org_row else "VORWIK Hotel Workspace"
+
     invite_url = f"{PUBLIC_SITE_URL}/accept-invite?token={raw_token}"
+    email_delivery = await send_staff_invitation_email(
+        to_email=email,
+        full_name=body.name.strip(),
+        role=body.role,
+        organization_name=org_name,
+        invited_by_email=ctx.email,
+        invite_url=invite_url,
+    )
     return {
         "id": code,
         "name": body.name.strip(),
@@ -1028,6 +1045,7 @@ async def invite_staff(
         "inviteToken": raw_token,
         "inviteUrl": invite_url,
         "expiresAt": expires_at.isoformat(),
+        "emailDelivery": email_delivery,
     }
 
 

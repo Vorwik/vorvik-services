@@ -12,13 +12,14 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.audit import record_audit_log
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import to_money, write_outbox_event
+from vorvik_shared.email import send_folio_invoice_email
 from vorvik_shared.events import claim_event_once, run_event_consumer, trigger_outbox_relay
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.pdf import render_folio_invoice_pdf
@@ -1114,3 +1115,134 @@ async def download_folio_invoice(
             "X-Storage-Backend": "inline-pdf",
         },
     )
+
+
+class EmailInvoiceRequest(BaseModel):
+    toEmail: EmailStr | None = None
+    window: str = Field(default="all", pattern="^(all|1|2)$")
+
+
+@app.post("/api/v1/folios/{code}/invoice/email")
+async def email_folio_invoice(
+    code: str,
+    body: EmailInvoiceRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("billing:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Email the Legal Multi-Currency Tax Invoice PDF to the guest or corporate billing email via Resend."""
+    await set_tenant_rls_context(session, ctx.organization_id)
+    folio = (
+        await session.execute(
+            text(
+                """
+                SELECT f.id, f.property_id, f.code, f.reservation_id, f.guest_name, f.room_label,
+                       f.stay_dates, f.total_amount, f.balance_amount, f.status,
+                       p.name AS prop_name, p.legal_name, p.tax_id, p.address, p.currency_code
+                FROM bil.folios f
+                JOIN prop.properties p ON p.id = f.property_id
+                WHERE f.organization_id = :org AND f.code = :code
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not folio:
+        raise HTTPException(status_code=404, detail="Folio not found")
+
+    target_email = str(body.toEmail).strip() if body.toEmail else ""
+    if not target_email:
+        res_row = (
+            await session.execute(
+                text(
+                    "SELECT email FROM res.reservations WHERE organization_id = :org AND code = :rc LIMIT 1"
+                ),
+                {"org": ctx.organization_id, "rc": folio["reservation_id"]},
+            )
+        ).first()
+        target_email = str(res_row[0]).strip() if res_row and res_row[0] else ""
+    if not target_email or "@" not in target_email:
+        raise HTTPException(status_code=422, detail="No recipient email found on reservation; please provide toEmail")
+
+    items = (
+        await session.execute(
+            text(
+                """
+                SELECT label, amount, is_credit, window_no, charge_date, tax_amount, is_voided
+                FROM bil.folio_items
+                WHERE folio_id = :fid AND organization_id = :org AND is_voided = FALSE
+                ORDER BY created_at ASC
+                """
+            ),
+            {"fid": str(folio["id"]), "org": ctx.organization_id},
+        )
+    ).mappings().all()
+
+    window = body.window
+    filtered = [it for it in items if window == "all" or str(it["window_no"] or 1) == window]
+    charges = [
+        {
+            "label": it["label"],
+            "amount": float(it["amount"]),
+            "isCredit": bool(it["is_credit"]),
+            "chargeDate": it["charge_date"].isoformat() if it["charge_date"] else "",
+            "taxAmount": float(it["tax_amount"] or 0),
+        }
+        for it in filtered
+    ]
+    ch_sum = sum(float(it["amount"]) for it in filtered if not it["is_credit"] and float(it["amount"]) > 0)
+    cr_sum = sum(abs(float(it["amount"])) for it in filtered if it["is_credit"] or float(it["amount"]) < 0)
+    win_lbl = "Full Folio" if window == "all" else ("Window 1 — Guest Account" if window == "1" else "Window 2 — Corporate / Company")
+    tot_val = ch_sum if window != "all" else float(folio["total_amount"])
+    bal_val = max(0.0, ch_sum - cr_sum) if window != "all" else float(folio["balance_amount"])
+    curr = folio["currency_code"] or "USD"
+
+    pdf_bytes = render_folio_invoice_pdf(
+        folio_code=folio["code"],
+        reservation_id=folio["reservation_id"],
+        guest_name=folio["guest_name"],
+        room_label=folio["room_label"],
+        stay_dates=folio["stay_dates"],
+        status=folio["status"],
+        total_amount=tot_val,
+        balance_amount=bal_val,
+        charges=charges,
+        property_name=folio["prop_name"],
+        legal_name=folio["legal_name"] or folio["prop_name"],
+        tax_id=folio["tax_id"] or "",
+        property_address=folio["address"] or "",
+        currency_code=curr,
+        window_label=win_lbl,
+    )
+
+    delivery = await send_folio_invoice_email(
+        to_email=target_email,
+        guest_name=folio["guest_name"],
+        folio_code=folio["code"],
+        hotel_name=folio["prop_name"],
+        currency=curr,
+        total_amount=tot_val,
+        balance_amount=bal_val,
+        window_label=win_lbl,
+        pdf_bytes=pdf_bytes,
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(folio["property_id"]),
+        action="folio.invoice_emailed",
+        entity_ref=code,
+        metadata={"toEmail": target_email, "window": window, "mode": delivery.get("mode")},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {
+        "folioCode": code,
+        "toEmail": target_email,
+        "window": window,
+        "pdfBytes": len(pdf_bytes),
+        "emailDelivery": delivery,
+    }

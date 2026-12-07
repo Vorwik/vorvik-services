@@ -51,6 +51,7 @@
     { "source": "/api/v1/availability", "destination": "/api/reservation.py" },
     { "source": "/api/v1/tape-chart/:path*", "destination": "/api/reservation.py" },
     { "source": "/api/v1/tape-chart", "destination": "/api/reservation.py" },
+    { "source": "/api/v1/public/:path*", "destination": "/api/reservation.py" },
 
     { "source": "/api/v1/guests/:path*", "destination": "/api/guest.py" },
     { "source": "/api/v1/guests", "destination": "/api/guest.py" },

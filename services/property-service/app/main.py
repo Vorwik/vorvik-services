@@ -715,6 +715,7 @@ async def update_property_settings(
     )
     await session.commit()
     await cache_delete_prefix(f"properties:{ctx.organization_id}")
+    await cache_delete_prefix(f"pub:hotel:{res['slug']}")
     return {"status": "updated", "slug": res["slug"], "uuid": str(res["id"])}
 
 

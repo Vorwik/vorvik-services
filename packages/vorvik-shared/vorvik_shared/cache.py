@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,6 +13,7 @@ from .config import get_settings
 logger = logging.getLogger("vorvik.cache")
 
 _redis_client: Redis | None = None
+_local_rl_buckets: dict[str, tuple[int, float]] = {}
 
 
 def get_redis() -> Redis:
@@ -101,5 +103,18 @@ async def check_rate_limit(
             retry_after=0 if count <= limit else retry_after,
         )
     except Exception as exc:
-        logger.debug("Redis rate limit skipped (fail-open) for %s: %s", key, exc)
-        return RateLimitResult(allowed=True, limit=limit, remaining=limit, retry_after=0)
+        logger.debug("Redis rate limit fallback (in-memory) for %s: %s", key, exc)
+        now = time.monotonic()
+        count, exp = _local_rl_buckets.get(key, (0, now + window_seconds))
+        if now >= exp:
+            count = 0
+            exp = now + window_seconds
+        count += 1
+        _local_rl_buckets[key] = (count, exp)
+        retry_after = max(1, int(exp - now))
+        return RateLimitResult(
+            allowed=count <= limit,
+            limit=limit,
+            remaining=max(0, limit - count),
+            retry_after=0 if count <= limit else retry_after,
+        )

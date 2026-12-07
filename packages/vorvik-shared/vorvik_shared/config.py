@@ -23,6 +23,11 @@ class Settings(BaseSettings):
     cookie_domain: str | None = None
     cookie_samesite: str = "lax"
 
+    # Transactional Email (Resend — free 3,000 emails/mo)
+    resend_api_key: str = ""
+    resend_from_email: str = "VORWIK Reservations <reservations@vorwik.com>"
+    public_app_url: str = "https://vorwik.com"
+
 
 @lru_cache
 def get_settings() -> Settings:
