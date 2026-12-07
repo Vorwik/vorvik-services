@@ -1015,13 +1015,18 @@ async def invite_staff(
     )
     await session.commit()
 
-    org_row = (
-        await session.execute(
-            text("SELECT name FROM iam.organizations WHERE id = :org"),
-            {"org": ctx.organization_id},
-        )
-    ).first()
-    org_name = org_row[0] if org_row else "VORWIK Hotel Workspace"
+    org_name = "VORWIK Hotel Workspace"
+    try:
+        prop_row = (
+            await session.execute(
+                text("SELECT name FROM prop.properties WHERE organization_id = :org ORDER BY created_at ASC LIMIT 1"),
+                {"org": ctx.organization_id},
+            )
+        ).first()
+        if prop_row and prop_row[0]:
+            org_name = str(prop_row[0])
+    except Exception:
+        pass
 
     invite_url = f"{PUBLIC_SITE_URL}/accept-invite?token={raw_token}"
     email_delivery = await send_staff_invitation_email(

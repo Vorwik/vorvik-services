@@ -166,7 +166,8 @@ async def main() -> None:
         res_list = (await c.get(f"{API}/reservations", headers=hdr)).json()
         assert any(r["id"] == conf_code and r["channel"] == "Direct Web" for r in res_list), "Missing in reservations"
         fd_data = (await c.get(f"{API}/front-desk", headers=hdr)).json()
-        assert any(a["id"] == conf_code for a in fd_data.get("arrivals", [])), "Missing in front desk arrivals"
+        fd_arrivals = fd_data.get("arrivals", []) if isinstance(fd_data, dict) else [x for x in fd_data if x.get("queue") == "arrivals"]
+        assert any(a["id"] == conf_code for a in fd_arrivals), "Missing in front desk arrivals"
         folios = (await c.get(f"{API}/folios", headers=hdr)).json()
         assert any(f["id"] == folio_code for f in folios), "Missing auto-opened folio"
         audits = (await c.get(f"{API}/audit-logs", headers=hdr)).json()
