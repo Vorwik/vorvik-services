@@ -4,17 +4,22 @@ import json
 from contextlib import asynccontextmanager
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vorvik_shared.audit import record_audit_log
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import write_outbox_event
 from vorvik_shared.observability import setup_observability
+from vorvik_shared.phase2_schema import ensure_phase2_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
-DEFAULT_ORG_ID = "11111111-1111-1111-1111-111111111111"
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    return forwarded or (request.client.host if request.client else "unknown")
 
 
 async def init_guest_schema() -> None:
@@ -34,7 +39,7 @@ async def init_guest_schema() -> None:
                     email           VARCHAR(255) NOT NULL,
                     phone           VARCHAR(64) NOT NULL,
                     stays           INT NOT NULL DEFAULT 1,
-                    last_visit      VARCHAR(64) NOT NULL DEFAULT 'Dec 01, 2026',
+                    last_visit      VARCHAR(64) NOT NULL DEFAULT '',
                     lifetime_spend  NUMERIC(12, 2) NOT NULL DEFAULT 0,
                     preferences     JSONB NOT NULL DEFAULT '[]'::jsonb,
                     staff_note      TEXT NOT NULL DEFAULT '',
@@ -42,51 +47,11 @@ async def init_guest_schema() -> None:
                     consent_source  VARCHAR(64),
                     consent_at      TIMESTAMPTZ,
                     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
+                )
                 """
             )
         )
-        cnt = (await session.execute(text("SELECT COUNT(*) FROM gst.guests"))).scalar() or 0
-        if cnt == 0:
-            seeds = [
-                ("G-001", "CB", "Claire Beaumont", "VIP", "Zurich, Switzerland · VIP Tier", "In-House", "claire.beaumont@atelier.ch", "+41 79 412 88 10", 7, "Dec 01, 2026", 8940, ["High Floor", "Hypoallergenic Pillows", "Quiet Wing"], "Prefers Suite 401 when available; early espresso service at 07:30.", [{"ref": "VRV-8842", "date": "Dec 01", "amount": "$1,240.00 Paid", "paid": True}, {"ref": "VRV-8104", "date": "Sep 12", "amount": "$1,520.00 Paid", "paid": True}]),
-                ("G-002", "HL", "Henrik Lindqvist", "Corporate", "Stockholm, Sweden · Corporate", "In-House", "h.lindqvist@nordicbio.se", "+46 70 318 44 02", 4, "Nov 29, 2026", 3620, ["Workspace Desk", "Late Checkout", "Express Billing"], "Direct invoice to NordicBio AB when requested; prefers quiet courtyard.", [{"ref": "VRV-8839", "date": "Nov 29", "amount": "$614.50 Open", "paid": False}, {"ref": "VRV-7920", "date": "Aug 18", "amount": "$980.00 Paid", "paid": True}]),
-                ("G-003", "NA", "Nadia Al-Mansoor", "VIP", "Dubai, UAE · VIP Tier", "Upcoming", "nadia@almansoor.ae", "+971 50 882 19 40", 3, "Oct 14, 2026", 4180, ["Adjoining Room", "Airport Transfer", "Still Water"], "Travelling with family on Dec 02 arrival; prepare extra crib in RM 405.", [{"ref": "VRV-8836", "date": "Dec 02", "amount": "$1,520.00 Paid", "paid": True}, {"ref": "VRV-8291", "date": "Oct 14", "amount": "$1,340.00 Paid", "paid": True}]),
-                ("G-004", "MV", "Marcus Vance", "First-Time", "London, UK · First-Time", "Upcoming", "m.vance@kestrel.io", "+44 7700 900412", 1, "Dec 01, 2026", 540, ["King Bed", "Early Check-In"], "Arriving from Zurich Airport at 14:00; 50% deposit received via Booking.com.", [{"ref": "VRV-8841", "date": "Dec 01", "amount": "$270.00 Deposit", "paid": False}]),
-            ]
-            for s in seeds:
-                await session.execute(
-                    text(
-                        """
-                        INSERT INTO gst.guests (
-                            organization_id, code, initials, full_name, tier, location,
-                            status, email, phone, stays, last_visit, lifetime_spend,
-                            preferences, staff_note, recent_stays
-                        )
-                        VALUES (
-                            :org, :code, :init, :fn, :tier, :loc, :st, :em, :ph, :stays,
-                            :lv, :ls, CAST(:prefs AS jsonb), :note, CAST(:rs AS jsonb)
-                        )
-                        """
-                    ),
-                    {
-                        "org": DEFAULT_ORG_ID,
-                        "code": s[0],
-                        "init": s[1],
-                        "fn": s[2],
-                        "tier": s[3],
-                        "loc": s[4],
-                        "st": s[5],
-                        "em": s[6],
-                        "ph": s[7],
-                        "stays": s[8],
-                        "lv": s[9],
-                        "ls": s[10],
-                        "prefs": json.dumps(s[11]),
-                        "note": s[12],
-                        "rs": json.dumps(s[13]),
-                    },
-                )
+        await ensure_phase2_schema(session)
         await session.commit()
 
 
@@ -99,16 +64,48 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="VORWIK Guest CRM Service", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="VORWIK Guest CRM & Compliance Service", version="2.0.0", lifespan=lifespan)
 setup_observability(app, "guest-service")
+
+_gst_schema_ready = False
+
+
+@app.middleware("http")
+async def _ensure_gst_schema_once(request: Request, call_next):
+    global _gst_schema_ready
+    if not _gst_schema_ready and request.url.path != "/health":
+        try:
+            await init_guest_schema()
+            _gst_schema_ready = True
+        except Exception:
+            pass
+    return await call_next(request)
 
 
 class CreateGuestRequest(BaseModel):
     name: str = Field(min_length=2, max_length=160)
     email: str = "guest@example.com"
-    phone: str = "+41 79 000 00 00"
-    city: str = "Zurich, Switzerland"
+    phone: str = ""
+    city: str = ""
     tier: str = "First-Time"
+    idType: str = ""
+    idNumber: str = ""
+    nationality: str = ""
+    address: str = ""
+    vipFlag: bool = False
+    doNotRent: bool = False
+    dnrReason: str = ""
+
+
+class UpdateGuestComplianceRequest(BaseModel):
+    idType: str | None = None
+    idNumber: str | None = None
+    nationality: str | None = None
+    address: str | None = None
+    vipFlag: bool | None = None
+    doNotRent: bool | None = None
+    dnrReason: str | None = None
+    staffNote: str | None = None
 
 
 @app.get("/health")
@@ -127,7 +124,8 @@ async def list_guests(
             text(
                 """
                 SELECT code, initials, full_name, tier, location, status, email, phone,
-                       stays, last_visit, lifetime_spend, preferences, staff_note, recent_stays
+                       stays, last_visit, lifetime_spend, preferences, staff_note, recent_stays,
+                       id_type, id_number, nationality, address, vip_flag, do_not_rent, dnr_reason
                 FROM gst.guests
                 WHERE organization_id = :org_id
                 ORDER BY created_at DESC
@@ -149,9 +147,16 @@ async def list_guests(
             "stays": r["stays"],
             "lastVisit": r["last_visit"],
             "lifetimeSpend": float(r["lifetime_spend"]),
-            "preferences": r["preferences"],
-            "staffNote": r["staff_note"],
-            "recentStays": r["recent_stays"],
+            "preferences": r["preferences"] or [],
+            "staffNote": r["staff_note"] or "",
+            "recentStays": r["recent_stays"] or [],
+            "idType": r["id_type"] or "",
+            "idNumber": r["id_number"] or "",
+            "nationality": r["nationality"] or "",
+            "address": r["address"] or "",
+            "vipFlag": bool(r["vip_flag"]) or r["tier"] == "VIP",
+            "doNotRent": bool(r["do_not_rent"]),
+            "dnrReason": r["dnr_reason"] or "",
         }
         for r in rows
     ]
@@ -165,21 +170,23 @@ async def create_guest(
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
     count = (await session.execute(text("SELECT COUNT(*) FROM gst.guests"))).scalar() or 0
-    code = f"G-{count + 1:03d}"
+    code = f"G-{count + 101:04d}"
     guest_id = str(uuid4())
     initials = "".join(p[0].upper() for p in body.name.strip().split()[:2]) or "GS"
-    loc = f"{body.city} · {body.tier}"
+    loc = f"{body.city or 'Direct'} · {body.tier}"
 
     await session.execute(
         text(
             """
             INSERT INTO gst.guests (
                 id, organization_id, code, initials, full_name, tier, location,
-                status, email, phone, preferences, staff_note, recent_stays
+                status, email, phone, preferences, staff_note, recent_stays,
+                id_type, id_number, nationality, address, vip_flag, do_not_rent, dnr_reason
             )
             VALUES (
                 :id, :org, :code, :init, :fn, :tier, :loc, 'Upcoming', :em, :ph,
-                '["Standard Pillows"]'::jsonb, 'Newly created guest profile.', '[]'::jsonb
+                '[]'::jsonb, '', '[]'::jsonb,
+                :idt, :idn, :nat, :addr, :vip, :dnr, :dnr_r
             )
             """
         ),
@@ -191,18 +198,25 @@ async def create_guest(
             "fn": body.name.strip(),
             "tier": body.tier,
             "loc": loc,
-            "em": body.email,
-            "ph": body.phone,
+            "em": body.email.strip(),
+            "ph": body.phone.strip(),
+            "idt": body.idType.strip(),
+            "idn": body.idNumber.strip(),
+            "nat": body.nationality.strip(),
+            "addr": body.address.strip(),
+            "vip": body.vipFlag or body.tier == "VIP",
+            "dnr": body.doNotRent,
+            "dnr_r": body.dnrReason.strip(),
         },
     )
     await write_outbox_event(
         session,
         organization_id=ctx.organization_id,
-        property_id=ctx.active_property_id,
+        property_id=None,
         aggregate_type="guest",
         aggregate_id=UUID(guest_id),
         event_type="guest.created",
-        payload={"code": code, "tier": body.tier},
+        payload={"code": code, "name": body.name.strip()},
     )
     await session.commit()
     return {
@@ -212,12 +226,89 @@ async def create_guest(
         "tier": body.tier,
         "location": loc,
         "status": "Upcoming",
-        "email": body.email,
-        "phone": body.phone,
+        "email": body.email.strip(),
+        "phone": body.phone.strip(),
         "stays": 1,
-        "lastVisit": "Dec 01, 2026",
+        "lastVisit": "",
         "lifetimeSpend": 0.0,
-        "preferences": ["Standard Pillows"],
-        "staffNote": "Newly created guest profile.",
+        "preferences": [],
+        "staffNote": "",
         "recentStays": [],
+        "idType": body.idType.strip(),
+        "idNumber": body.idNumber.strip(),
+        "nationality": body.nationality.strip(),
+        "address": body.address.strip(),
+        "vipFlag": body.vipFlag or body.tier == "VIP",
+        "doNotRent": body.doNotRent,
+        "dnrReason": body.dnrReason.strip(),
+    }
+
+
+@app.patch("/api/v1/guests/{code}")
+async def update_guest_compliance(
+    code: str,
+    body: UpdateGuestComplianceRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("guests:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await set_tenant_rls_context(session, ctx.organization_id)
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE gst.guests
+                SET id_type = COALESCE(:idt, id_type),
+                    id_number = COALESCE(:idn, id_number),
+                    nationality = COALESCE(:nat, nationality),
+                    address = COALESCE(:addr, address),
+                    vip_flag = COALESCE(:vip, vip_flag),
+                    tier = CASE WHEN :vip = TRUE THEN 'VIP' ELSE tier END,
+                    do_not_rent = COALESCE(:dnr, do_not_rent),
+                    dnr_reason = COALESCE(:dnr_r, dnr_reason),
+                    staff_note = COALESCE(:note, staff_note)
+                WHERE organization_id = :org AND code = :code
+                RETURNING code, full_name, vip_flag, do_not_rent, dnr_reason, id_type, id_number, nationality
+                """
+            ),
+            {
+                "idt": body.idType,
+                "idn": body.idNumber,
+                "nat": body.nationality,
+                "addr": body.address,
+                "vip": body.vipFlag,
+                "dnr": body.doNotRent,
+                "dnr_r": body.dnrReason,
+                "note": body.staffNote,
+                "org": ctx.organization_id,
+                "code": code,
+            },
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Guest not found")
+
+    if body.doNotRent is not None:
+        await record_audit_log(
+            session,
+            organization_id=ctx.organization_id,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_role=ctx.role,
+            action="guest.dnr_updated",
+            entity_ref=code,
+            metadata={"doNotRent": bool(row["do_not_rent"]), "guest": row["full_name"]},
+            reason=row["dnr_reason"] or "",
+            ip_address=_client_ip(request),
+        )
+    await session.commit()
+    return {
+        "id": row["code"],
+        "name": row["full_name"],
+        "vipFlag": bool(row["vip_flag"]),
+        "doNotRent": bool(row["do_not_rent"]),
+        "dnrReason": row["dnr_reason"] or "",
+        "idType": row["id_type"] or "",
+        "idNumber": row["id_number"] or "",
+        "nationality": row["nationality"] or "",
     }

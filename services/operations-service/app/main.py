@@ -3,18 +3,23 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from datetime import date, timedelta
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vorvik_shared.audit import record_audit_log
+from vorvik_shared.cache import cache_delete_prefix
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import write_outbox_event
 from vorvik_shared.events import claim_event_once, run_event_consumer
 from vorvik_shared.observability import setup_observability
-from vorvik_shared.security import TenantContext, require_auth
+from vorvik_shared.phase2_schema import ensure_phase2_schema
+from vorvik_shared.security import TenantContext, require_auth, require_permission
 
 logger = logging.getLogger("vorvik.operations")
 
@@ -22,26 +27,14 @@ DEFAULT_ORG_ID = "11111111-1111-1111-1111-111111111111"
 ALDER_PROP_ID = "22222222-2222-2222-2222-222222222221"
 
 
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    return forwarded or (request.client.host if request.client else "unknown")
+
+
 async def init_operations_schema() -> None:
     async with AsyncSessionLocal() as session:
         for ddl in [
-            """
-            CREATE TABLE IF NOT EXISTS ops.room_assignments (
-                id              UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-                organization_id UUID NOT NULL,
-                property_id     UUID NOT NULL,
-                room_number     VARCHAR(32) NOT NULL,
-                reservation_code VARCHAR(32) NOT NULL,
-                stay_range      DATERANGE NOT NULL,
-                status          VARCHAR(24) NOT NULL DEFAULT 'assigned',
-                assigned_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                EXCLUDE USING gist (
-                    property_id WITH =,
-                    room_number WITH =,
-                    stay_range WITH &&
-                ) WHERE (status IN ('assigned', 'checked_in'))
-            )
-            """,
             """
             CREATE TABLE IF NOT EXISTS ops.front_desk_items (
                 id              UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -78,62 +71,11 @@ async def init_operations_schema() -> None:
             """,
         ]:
             await session.execute(text(ddl))
-        fd_cnt = (await session.execute(text("SELECT COUNT(*) FROM ops.front_desk_items"))).scalar() or 0
-        if fd_cnt == 0:
-            fd_seeds = [
-                ("VRV-8841", "Marcus Vance", "Booking.com · 2 Nights", "RM 208", "Deluxe King", "Inspected", "14:00", 270, "arrivals"),
-                ("VRV-8845", "Amina Okafor", "Direct · 4 Nights", None, "Deluxe King", "Unassigned", "15:30", 0, "arrivals"),
-                ("VRV-8848", "Lukas Weber", "Corporate · 1 Night", "RM 114", "Standard Queen", "Cleaning", "16:00", 220, "arrivals"),
-                ("VRV-8839", "Henrik Lindqvist", "Corporate · 2 Nights", "RM 312", "Superior Twin", "Occupied", "11:00", 364.5, "departures"),
-                ("VRV-8827", "Isabelle Moreau", "Direct · 3 Nights", "RM 204", "Deluxe King", "Occupied", "12:00", 0, "departures"),
-                ("VRV-8842", "Claire Beaumont", "Direct · 3 Nights", "Suite 401", "Harbor Suite", "Occupied", "Dec 04", 0, "in-house"),
-            ]
-            for s in fd_seeds:
-                await session.execute(
-                    text(
-                        """
-                        INSERT INTO ops.front_desk_items (
-                            organization_id, property_id, code, guest_name, meta,
-                            room, room_type, readiness, eta_or_time, balance, queue
-                        )
-                        VALUES (:org, :prop, :c, :gn, :m, :rm, :rt, :rd, :eta, :bal, :q)
-                        """
-                    ),
-                    {
-                        "org": DEFAULT_ORG_ID, "prop": ALDER_PROP_ID, "c": s[0], "gn": s[1],
-                        "m": s[2], "rm": s[3], "rt": s[4], "rd": s[5], "eta": s[6], "bal": s[7], "q": s[8],
-                    },
-                )
-
-        hk_cnt = (await session.execute(text("SELECT COUNT(*) FROM ops.housekeeping_tasks"))).scalar() or 0
-        if hk_cnt == 0:
-            hk_seeds = [
-                ("HK-101", "RM 114", "Standard Queen", "Checkout Turnover", "Next arrival 16:00", "High", "Elena R.", "Cleaning", "cleaning"),
-                ("HK-102", "RM 304", "Deluxe King", "Checkout Turnover", "Floor 3", "Normal", None, "Dirty", "cleaning"),
-                ("HK-103", "RM 215", "Superior Twin", "HVAC Thermostatic Fault", "Ticket #MT-109", "Urgent", "Marco T.", "Maintenance", "maintenance"),
-                ("HK-104", "RM 408", "Junior Suite", "Supervisor Inspection", "VIP arrival 17:00", "High", "Sofia L.", "Awaiting Inspection", "inspections"),
-            ]
-            for s in hk_seeds:
-                await session.execute(
-                    text(
-                        """
-                        INSERT INTO ops.housekeeping_tasks (
-                            organization_id, property_id, code, room, room_type,
-                            task_type, subtitle, priority, assigned_staff, status, category
-                        )
-                        VALUES (:org, :prop, :c, :rm, :rt, :tt, :sub, :pr, :asg, :st, :cat)
-                        """
-                    ),
-                    {
-                        "org": DEFAULT_ORG_ID, "prop": ALDER_PROP_ID, "c": s[0], "rm": s[1],
-                        "rt": s[2], "tt": s[3], "sub": s[4], "pr": s[5], "asg": s[6], "st": s[7], "cat": s[8],
-                    },
-                )
+        await ensure_phase2_schema(session)
         await session.commit()
 
 
 async def _handle_operations_event(event: dict) -> None:
-    """Kafka consumer: auto-enqueue arrivals on reservation.created & clean up on cancellation."""
     etype = event.get("event_type")
     payload = event.get("payload") or {}
     res_code = str(payload.get("code") or "")
@@ -144,18 +86,9 @@ async def _handle_operations_event(event: dict) -> None:
     prop_id = str(event.get("property_id") or ALDER_PROP_ID)
 
     if etype == "reservation.created":
-        guest_name = str(payload.get("guest_name") or "Hotel Guest")
-        room = payload.get("room_number") or "RM 304"
-        room_type = str(payload.get("room_type") or "Deluxe King")
-        nights = int(payload.get("nights") or 1)
-        channel = str(payload.get("channel") or "Direct")
-        balance = float(payload.get("total_amount") or 0)
-
         async with AsyncSessionLocal() as session:
             event_id = str(event.get("event_id") or "")
-            if event_id and not await claim_event_once(
-                session, event_id, "vorvik-operations-consumer"
-            ):
+            if event_id and not await claim_event_once(session, event_id, "vorvik-operations-consumer"):
                 return
             await session.execute(
                 text(
@@ -175,30 +108,24 @@ async def _handle_operations_event(event: dict) -> None:
                     "org": org_id,
                     "prop": prop_id,
                     "code": res_code,
-                    "gn": guest_name,
-                    "meta": f"{channel} · {nights} Nights",
-                    "rm": room,
-                    "rt": room_type,
-                    "bal": balance,
+                    "gn": str(payload.get("guest_name") or "Hotel Guest"),
+                    "meta": f"{payload.get('channel', 'Direct')} · {payload.get('nights', 1)} Nights",
+                    "rm": payload.get("room_number"),
+                    "rt": str(payload.get("room_type") or "Standard Room"),
+                    "bal": float(payload.get("total_amount") or 0),
                 },
             )
             await session.commit()
-            logger.info("Auto-enqueued arrival %s on Front Desk via Kafka", res_code)
     elif etype == "reservation.cancelled":
         async with AsyncSessionLocal() as session:
             event_id = str(event.get("event_id") or "")
-            if event_id and not await claim_event_once(
-                session, event_id, "vorvik-operations-consumer"
-            ):
+            if event_id and not await claim_event_once(session, event_id, "vorvik-operations-consumer"):
                 return
             await session.execute(
-                text(
-                    "DELETE FROM ops.front_desk_items WHERE organization_id = :org AND code = :code"
-                ),
+                text("DELETE FROM ops.front_desk_items WHERE organization_id = :org AND code = :code"),
                 {"org": org_id, "code": res_code},
             )
             await session.commit()
-            logger.info("Removed cancelled reservation %s from Front Desk via Kafka", res_code)
 
 
 @asynccontextmanager
@@ -226,8 +153,81 @@ async def lifespan(_app: FastAPI):
             pass
 
 
-app = FastAPI(title="VORWIK Operations Service (Front Desk & Housekeeping)", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="VORWIK Operations Service (Front Desk, Housekeeping & Maintenance)", version="2.0.0", lifespan=lifespan)
 setup_observability(app, "operations-service")
+
+_ops_schema_ready = False
+
+
+@app.middleware("http")
+async def _ensure_ops_schema_once(request: Request, call_next):
+    global _ops_schema_ready
+    if not _ops_schema_ready and request.url.path != "/health":
+        try:
+            await init_operations_schema()
+            _ops_schema_ready = True
+        except Exception:
+            pass
+    return await call_next(request)
+
+
+async def _resolve_property_id(
+    session: AsyncSession,
+    ctx: TenantContext,
+    requested_property_id: str | None = None,
+) -> str:
+    candidate = requested_property_id or ctx.active_property_id
+    if candidate:
+        row = (
+            await session.execute(
+                text(
+                    """
+                    SELECT id FROM prop.properties
+                    WHERE organization_id = :org AND (CAST(id AS text) = :cand OR slug = :cand)
+                    """
+                ),
+                {"org": ctx.organization_id, "cand": candidate},
+            )
+        ).first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Property not found in organization")
+        prop_id = str(row[0])
+        ctx.assert_tenant_scope(ctx.organization_id, prop_id)
+        return prop_id
+
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT id FROM prop.properties
+                WHERE organization_id = :org
+                ORDER BY created_at ASC, rooms_count DESC
+                LIMIT 1
+                """
+            ),
+            {"org": ctx.organization_id},
+        )
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="No properties configured for organization")
+    prop_id = str(row[0])
+    ctx.assert_tenant_scope(ctx.organization_id, prop_id)
+    return prop_id
+
+
+class CheckInRequest(BaseModel):
+    guestIdType: str = ""  # passport | national_id | drivers_license
+    guestIdNumber: str = ""
+    guestNationality: str = ""
+    guestAddress: str = ""
+    overrideDirtyRoom: bool = False
+    overrideDnr: bool = False
+    overrideReason: str = ""
+
+
+class CheckOutRequest(BaseModel):
+    allowUnsettled: bool = False
+    reason: str = ""
 
 
 class AssignRoomRequest(BaseModel):
@@ -237,18 +237,35 @@ class AssignRoomRequest(BaseModel):
 class WalkInRequest(BaseModel):
     guestName: str = Field(min_length=2)
     room: str
+    email: str = "walkin@guest.local"
+    nights: int = Field(default=1, ge=1, le=30)
 
 
 class CreateHousekeepingRequest(BaseModel):
     room: str
-    roomType: str = "Deluxe King"
+    roomType: str = "Standard Room"
     taskType: str = "Checkout Turnover"
     priority: str = "High"
     assignedStaff: str | None = None
 
 
 class AssignTaskRequest(BaseModel):
-    staffName: str = "Sofia L."
+    staffName: str = "Staff"
+
+
+class CreateMaintenanceRequest(BaseModel):
+    roomNumber: str = Field(min_length=1, max_length=32)
+    title: str = Field(min_length=2, max_length=160)
+    description: str = Field(default="", max_length=1000)
+    priority: str = Field(default="High")  # Low | Normal | High | Urgent
+    blocksRoom: bool = False
+    oooStartDate: date | None = None
+    oooEndDate: date | None = None
+    assignedTo: str | None = None
+
+
+class ResolveMaintenanceRequest(BaseModel):
+    resolutionNotes: str = ""
 
 
 @app.get("/health")
@@ -256,23 +273,45 @@ async def health():
     return {"service": "operations-service", "status": "ok"}
 
 
+# ---------------------------------------------------------------------------
+# Front Desk (Check-In Gate, Check-Out Auto-Housekeeping, Walk-In)
+# ---------------------------------------------------------------------------
 @app.get("/api/v1/front-desk")
 async def list_front_desk(
+    property_id: str | None = Query(default=None),
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
     rows = (
         await session.execute(
             text(
                 """
-                SELECT code, guest_name, meta, room, room_type, readiness, eta_or_time, balance, queue
-                FROM ops.front_desk_items
-                WHERE organization_id = :org_id
-                ORDER BY created_at ASC
+                SELECT f.code, f.guest_name, f.meta, f.room, f.room_type,
+                       COALESCE(
+                           CASE WHEN f.queue = 'in-house' THEN 'Occupied' ELSE r.housekeeping END,
+                           f.readiness
+                       ) AS live_readiness,
+                       r.occupancy AS room_occupancy,
+                       f.eta_or_time, f.balance, f.queue,
+                       res.email, res.phone, res.check_in_date, res.check_out_date,
+                       res.guest_id_type, res.guest_id_number, res.guest_nationality, res.guest_address,
+                       COALESCE(g.vip_flag, FALSE) AS vip_flag,
+                       COALESCE(g.do_not_rent, FALSE) AS do_not_rent,
+                       COALESCE(g.dnr_reason, '') AS dnr_reason
+                FROM ops.front_desk_items f
+                LEFT JOIN prop.rooms r
+                  ON r.property_id = f.property_id AND r.room_number = f.room AND r.is_active = TRUE
+                LEFT JOIN res.reservations res
+                  ON res.organization_id = f.organization_id AND res.code = f.code
+                LEFT JOIN gst.guests g
+                  ON g.organization_id = f.organization_id AND LOWER(g.email) = LOWER(res.email)
+                WHERE f.organization_id = :org_id AND f.property_id = :pid
+                ORDER BY f.created_at DESC
                 """
             ),
-            {"org_id": ctx.organization_id},
+            {"org_id": ctx.organization_id, "pid": prop_id},
         )
     ).mappings().all()
     return [
@@ -282,10 +321,21 @@ async def list_front_desk(
             "meta": r["meta"],
             "room": r["room"],
             "roomType": r["room_type"],
-            "readiness": r["readiness"],
+            "readiness": "Out of Order" if r["room_occupancy"] == "Out of Order" else r["live_readiness"],
             "etaOrTime": r["eta_or_time"],
             "balance": float(r["balance"]),
             "queue": r["queue"],
+            "email": r["email"] or "",
+            "phone": r["phone"] or "",
+            "checkInDate": r["check_in_date"].isoformat() if r["check_in_date"] else None,
+            "checkOutDate": r["check_out_date"].isoformat() if r["check_out_date"] else None,
+            "guestIdType": r["guest_id_type"] or "",
+            "guestIdNumber": r["guest_id_number"] or "",
+            "guestNationality": r["guest_nationality"] or "",
+            "guestAddress": r["guest_address"] or "",
+            "vipFlag": bool(r["vip_flag"]),
+            "doNotRent": bool(r["do_not_rent"]),
+            "dnrReason": r["dnr_reason"] or "",
         }
         for r in rows
     ]
@@ -294,17 +344,27 @@ async def list_front_desk(
 @app.post("/api/v1/front-desk/{code}/check-in")
 async def check_in(
     code: str,
-    ctx: TenantContext = Depends(require_auth),
+    request: Request,
+    body: CheckInRequest = Body(default_factory=CheckInRequest),
+    ctx: TenantContext = Depends(require_permission("operations:front_desk")),
     session: AsyncSession = Depends(get_db_session),
 ):
+    """Commercial Check-In: enforces Dirty-Room Gate, OOO Block, DNR Check, and Legal ID/Passport capture."""
     await set_tenant_rls_context(session, ctx.organization_id)
     row = (
         await session.execute(
             text(
                 """
-                SELECT id, property_id, room, readiness FROM ops.front_desk_items
-                WHERE organization_id = :org AND code = :code
-                FOR UPDATE
+                SELECT f.id, f.property_id, f.guest_name, f.room, f.readiness,
+                       r.id AS room_uuid, r.housekeeping AS live_hk, r.occupancy AS live_occ,
+                       res.email AS res_email
+                FROM ops.front_desk_items f
+                LEFT JOIN prop.rooms r
+                  ON r.property_id = f.property_id AND r.room_number = f.room AND r.is_active = TRUE
+                LEFT JOIN res.reservations res
+                  ON res.organization_id = f.organization_id AND res.code = f.code
+                WHERE f.organization_id = :org AND f.code = :code
+                FOR UPDATE OF f
                 """
             ),
             {"org": ctx.organization_id, "code": code},
@@ -312,12 +372,162 @@ async def check_in(
     ).mappings().first()
     if not row:
         raise HTTPException(status_code=404, detail="Arrival not found")
-    if not row["room"] or row["readiness"] != "Inspected":
-        raise HTTPException(status_code=409, detail="Room must be assigned and Inspected before check-in (FD-05)")
 
+    if not row["room"]:
+        raise HTTPException(status_code=409, detail="Assign a physical room before check-in")
+
+    if row["live_occ"] == "Out of Order":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Room {row['room']} is Out of Order (Maintenance). Move guest to an available room first.",
+        )
+
+    effective_hk = row["live_hk"] or row["readiness"]
+    if effective_hk not in ("Inspected", "Clean"):
+        if not body.overrideDirtyRoom:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Dirty-Room Gate: {row['room']} is currently '{effective_hk}'. Housekeeping must inspect it first (or Manager override required).",
+            )
+        if not ctx.has_permission("frontdesk:override_dirty"):
+            raise HTTPException(
+                status_code=403,
+                detail="Only a Manager, Administrator, or Owner can override a Dirty-Room check-in gate",
+            )
+        if not body.overrideReason.strip():
+            raise HTTPException(
+                status_code=422,
+                detail="A written overrideReason is required to override a Dirty-Room gate",
+            )
+        await record_audit_log(
+            session,
+            organization_id=ctx.organization_id,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_role=ctx.role,
+            property_id=str(row["property_id"]),
+            action="frontdesk.dirty_checkin_override",
+            entity_ref=code,
+            metadata={"room": row["room"], "roomState": effective_hk},
+            reason=body.overrideReason.strip(),
+            ip_address=_client_ip(request),
+        )
+
+    # Check Do-Not-Rent (DNR) flag on Guest CRM
+    if row["res_email"]:
+        dnr = (
+            await session.execute(
+                text(
+                    """
+                    SELECT do_not_rent, dnr_reason FROM gst.guests
+                    WHERE organization_id = :org AND LOWER(email) = LOWER(:em)
+                    LIMIT 1
+                    """
+                ),
+                {"org": ctx.organization_id, "em": row["res_email"]},
+            )
+        ).mappings().first()
+        if dnr and dnr["do_not_rent"]:
+            if not body.overrideDnr:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Guest is flagged Do-Not-Rent (DNR): {dnr['dnr_reason'] or 'Restricted guest'}. Manager override required.",
+                )
+            if not ctx.has_permission("frontdesk:override_dirty"):
+                raise HTTPException(status_code=403, detail="Only Management can override a DNR alert")
+            await record_audit_log(
+                session,
+                organization_id=ctx.organization_id,
+                actor_id=ctx.user_id,
+                actor_email=ctx.email,
+                actor_role=ctx.role,
+                property_id=str(row["property_id"]),
+                action="frontdesk.dnr_override",
+                entity_ref=code,
+                metadata={"guest": row["guest_name"], "dnrReason": dnr["dnr_reason"]},
+                reason=body.overrideReason.strip() or "Manager override",
+                ip_address=_client_ip(request),
+            )
+
+    # 1. Update Front Desk Queue
     await session.execute(
         text("UPDATE ops.front_desk_items SET queue = 'in-house', readiness = 'Occupied' WHERE id = :id"),
         {"id": str(row["id"])},
+    )
+
+    # 2. Update Reservation status + Legal ID/Passport capture
+    await session.execute(
+        text(
+            """
+            UPDATE res.reservations
+            SET booking_status = 'Checked In',
+                overview_status = 'Checked In',
+                checked_in_at = NOW(),
+                guest_id_type = CASE WHEN :idt <> '' THEN :idt ELSE guest_id_type END,
+                guest_id_number = CASE WHEN :idn <> '' THEN :idn ELSE guest_id_number END,
+                guest_nationality = CASE WHEN :nat <> '' THEN :nat ELSE guest_nationality END,
+                guest_address = CASE WHEN :addr <> '' THEN :addr ELSE guest_address END
+            WHERE organization_id = :org AND code = :code
+            """
+        ),
+        {
+            "idt": body.guestIdType.strip(),
+            "idn": body.guestIdNumber.strip(),
+            "nat": body.guestNationality.strip(),
+            "addr": body.guestAddress.strip(),
+            "org": ctx.organization_id,
+            "code": code,
+        },
+    )
+
+    # 3. Sync legal ID/Passport to Guest CRM
+    if row["res_email"] and (body.guestIdNumber.strip() or body.guestNationality.strip()):
+        await session.execute(
+            text(
+                """
+                UPDATE gst.guests
+                SET status = 'In-House',
+                    id_type = CASE WHEN :idt <> '' THEN :idt ELSE id_type END,
+                    id_number = CASE WHEN :idn <> '' THEN :idn ELSE id_number END,
+                    nationality = CASE WHEN :nat <> '' THEN :nat ELSE nationality END,
+                    address = CASE WHEN :addr <> '' THEN :addr ELSE address END
+                WHERE organization_id = :org AND LOWER(email) = LOWER(:em)
+                """
+            ),
+            {
+                "idt": body.guestIdType.strip(),
+                "idn": body.guestIdNumber.strip(),
+                "nat": body.guestNationality.strip(),
+                "addr": body.guestAddress.strip(),
+                "org": ctx.organization_id,
+                "em": row["res_email"],
+            },
+        )
+
+    # 4. Sync physical Room occupancy
+    if row["room_uuid"]:
+        await session.execute(
+            text(
+                """
+                UPDATE prop.rooms
+                SET occupancy = 'Occupied', occupant_or_note = :gn
+                WHERE id = :rid
+                """
+            ),
+            {"gn": row["guest_name"], "rid": str(row["room_uuid"])},
+        )
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(row["property_id"]),
+        action="guest.checked_in",
+        entity_ref=code,
+        metadata={"room": row["room"], "idCaptured": bool(body.guestIdNumber.strip())},
+        ip_address=_client_ip(request),
     )
     await write_outbox_event(
         session,
@@ -329,22 +539,31 @@ async def check_in(
         payload={"code": code, "room": row["room"]},
     )
     await session.commit()
-    return {"id": code, "queue": "in-house", "readiness": "Occupied"}
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    return {
+        "id": code,
+        "queue": "in-house",
+        "readiness": "Occupied",
+        "room": row["room"],
+        "idCaptured": bool(body.guestIdNumber.strip()),
+    }
 
 
 @app.post("/api/v1/front-desk/{code}/check-out")
 async def check_out(
     code: str,
-    ctx: TenantContext = Depends(require_auth),
+    request: Request,
+    body: CheckOutRequest = Body(default_factory=CheckOutRequest),
+    ctx: TenantContext = Depends(require_permission("operations:front_desk")),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Checkout validates record, ends stay, and auto-creates a Dirty housekeeping task (QA §2.7)."""
+    """Commercial Checkout: checks folio balance, updates room to Dirty, and auto-creates High-Priority Housekeeping Turnover."""
     await set_tenant_rls_context(session, ctx.organization_id)
     row = (
         await session.execute(
             text(
                 """
-                SELECT id, property_id, room, room_type, balance FROM ops.front_desk_items
+                SELECT id, property_id, guest_name, room, room_type, balance FROM ops.front_desk_items
                 WHERE organization_id = :org AND code = :code
                 FOR UPDATE
                 """
@@ -355,10 +574,38 @@ async def check_out(
     if not row:
         raise HTTPException(status_code=404, detail="Stay not found")
 
-    await session.execute(text("DELETE FROM ops.front_desk_items WHERE id = :id"), {"id": str(row["id"])})
+    if float(row["balance"] or 0) > 0 and not body.allowUnsettled:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Folio has unpaid balance ({float(row['balance']):.2f}). Settle payment first or authorize City Ledger checkout.",
+        )
 
+    await session.execute(text("DELETE FROM ops.front_desk_items WHERE id = :id"), {"id": str(row["id"])})
+    await session.execute(
+        text(
+            """
+            UPDATE res.reservations
+            SET booking_status = 'Checked Out', overview_status = 'Checked Out', checked_out_at = NOW()
+            WHERE organization_id = :org AND code = :code
+            """
+        ),
+        {"org": ctx.organization_id, "code": code},
+    )
+
+    hk_task_code = None
     if row["room"]:
-        hk_count = (await session.execute(text("SELECT COUNT(*) FROM ops.housekeeping_tasks"))).scalar() or 0
+        await session.execute(
+            text(
+                """
+                UPDATE prop.rooms
+                SET occupancy = 'Available', housekeeping = 'Dirty', occupant_or_note = ''
+                WHERE property_id = :pid AND room_number = :rm
+                """
+            ),
+            {"pid": str(row["property_id"]), "rm": row["room"]},
+        )
+        hk_seq = (await session.execute(text("SELECT nextval('ops.housekeeping_code_seq')"))).scalar()
+        hk_task_code = f"HK-{hk_seq}"
         await session.execute(
             text(
                 """
@@ -368,19 +615,33 @@ async def check_out(
                 )
                 VALUES (
                     :org, :prop, :code, :rm, :rt, 'Checkout Turnover',
-                    'Triggered by checkout', 'High', NULL, 'Dirty', 'cleaning'
+                    :sub, 'High', NULL, 'Dirty', 'cleaning'
                 )
                 """
             ),
             {
                 "org": ctx.organization_id,
                 "prop": str(row["property_id"]),
-                "code": f"HK-{110 + hk_count}",
+                "code": hk_task_code,
                 "rm": row["room"],
                 "rt": row["room_type"],
+                "sub": f"Auto-created on checkout of {row['guest_name']} ({code})",
             },
         )
 
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(row["property_id"]),
+        action="guest.checked_out",
+        entity_ref=code,
+        metadata={"room": row["room"], "autoHousekeepingTask": hk_task_code, "unsettledOverride": body.allowUnsettled},
+        reason=body.reason,
+        ip_address=_client_ip(request),
+    )
     await write_outbox_event(
         session,
         organization_id=ctx.organization_id,
@@ -388,49 +649,110 @@ async def check_out(
         aggregate_type="front_desk",
         aggregate_id=UUID(str(row["id"])),
         event_type="guest.checked_out",
-        payload={"code": code, "room": row["room"]},
+        payload={"code": code, "room": row["room"], "housekeeping_task": hk_task_code},
     )
     await session.commit()
-    return {"id": code, "status": "checked_out"}
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    return {"id": code, "status": "checked_out", "housekeepingTask": hk_task_code}
 
 
 @app.post("/api/v1/front-desk/{code}/assign-room")
 async def assign_room(
     code: str,
     body: AssignRoomRequest,
-    ctx: TenantContext = Depends(require_auth),
+    ctx: TenantContext = Depends(require_permission("operations:front_desk")),
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
+    fd = (
+        await session.execute(
+            text("SELECT property_id FROM ops.front_desk_items WHERE organization_id = :org AND code = :code"),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not fd:
+        raise HTTPException(status_code=404, detail="Arrival not found")
+
+    rm = (
+        await session.execute(
+            text(
+                """
+                SELECT room_number, housekeeping FROM prop.rooms
+                WHERE property_id = :pid AND (room_number = :rm OR room_key = :rm) AND is_active = TRUE
+                """
+            ),
+            {"pid": str(fd["property_id"]), "rm": body.room},
+        )
+    ).mappings().first()
+    real_num = rm["room_number"] if rm else body.room
+    real_hk = rm["housekeeping"] if rm else "Inspected"
+
     await session.execute(
         text(
             """
             UPDATE ops.front_desk_items
-            SET room = :room, readiness = 'Inspected'
+            SET room = :room, readiness = :hk
             WHERE organization_id = :org AND code = :code
             """
         ),
-        {"room": body.room, "org": ctx.organization_id, "code": code},
+        {"room": real_num, "hk": real_hk, "org": ctx.organization_id, "code": code},
+    )
+    await session.execute(
+        text("UPDATE res.reservations SET room_number = :room WHERE organization_id = :org AND code = :code"),
+        {"room": real_num, "org": ctx.organization_id, "code": code},
     )
     await session.commit()
-    return {"id": code, "room": body.room, "readiness": "Inspected"}
+    return {"id": code, "room": real_num, "readiness": real_hk}
 
 
 @app.post("/api/v1/front-desk/{code}/payment")
 async def record_desk_payment(
     code: str,
-    ctx: TenantContext = Depends(require_auth),
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("billing:write")),
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE ops.front_desk_items SET balance = 0
+                WHERE organization_id = :org AND code = :code
+                RETURNING property_id
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Stay not found")
     await session.execute(
         text(
             """
-            UPDATE ops.front_desk_items SET balance = 0
+            UPDATE res.reservations SET paid_amount = total_amount, payment_status = 'Paid'
             WHERE organization_id = :org AND code = :code
             """
         ),
         {"org": ctx.organization_id, "code": code},
+    )
+    try:
+        await session.execute(
+            text("UPDATE bil.folios SET balance = 0, status = 'Settled' WHERE organization_id = :org AND reservation_code = :code"),
+            {"org": ctx.organization_id, "code": code},
+        )
+    except Exception:
+        pass
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(row["property_id"]),
+        action="frontdesk.payment_settled",
+        entity_ref=code,
+        ip_address=_client_ip(request),
     )
     await session.commit()
     return {"id": code, "balance": 0.0}
@@ -439,12 +761,33 @@ async def record_desk_payment(
 @app.post("/api/v1/front-desk/walk-in", status_code=status.HTTP_201_CREATED)
 async def create_walk_in(
     body: WalkInRequest,
-    ctx: TenantContext = Depends(require_auth),
+    ctx: TenantContext = Depends(require_permission("operations:front_desk")),
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
-    count = (await session.execute(text("SELECT COUNT(*) FROM ops.front_desk_items"))).scalar() or 0
-    code = f"VRV-{8855 + count}"
+    prop_id = await _resolve_property_id(session, ctx)
+    seq_val = (await session.execute(text("SELECT nextval('res.reservation_code_seq')"))).scalar()
+    code = f"VRV-{seq_val}"
+
+    rm = (
+        await session.execute(
+            text(
+                """
+                SELECT room_number, room_type, housekeeping, occupancy FROM prop.rooms
+                WHERE property_id = :pid AND (room_number = :rm OR room_key = :rm) AND is_active = TRUE
+                """
+            ),
+            {"pid": prop_id, "rm": body.room},
+        )
+    ).mappings().first()
+    if rm and rm["occupancy"] == "Out of Order":
+        raise HTTPException(status_code=409, detail=f"Room {rm['room_number']} is Out of Order")
+
+    room_num = rm["room_number"] if rm else body.room
+    room_type = rm["room_type"] if rm else "Standard Room"
+    ci = date.today()
+    co = ci + timedelta(days=body.nights)
+
     await session.execute(
         text(
             """
@@ -453,40 +796,55 @@ async def create_walk_in(
                 room, room_type, readiness, eta_or_time, balance, queue
             )
             VALUES (
-                :org, :prop, :code, :gn, 'Walk-In · 1 Night',
-                :room, 'Deluxe King', 'Occupied', 'Dec 02', 0, 'in-house'
+                :org, :prop, :code, :gn, :meta,
+                :room, :rt, 'Occupied', :eta, 0, 'in-house'
             )
             """
         ),
         {
             "org": ctx.organization_id,
-            "prop": ctx.active_property_id or ALDER_PROP_ID,
+            "prop": prop_id,
             "code": code,
             "gn": body.guestName.strip(),
-            "room": body.room,
+            "meta": f"Walk-In · {body.nights} Night{'s' if body.nights > 1 else ''}",
+            "room": room_num,
+            "rt": room_type,
+            "eta": co.strftime("%b %d"),
         },
     )
+    if rm:
+        await session.execute(
+            text("UPDATE prop.rooms SET occupancy = 'Occupied', occupant_or_note = :gn WHERE property_id = :pid AND room_number = :rm"),
+            {"gn": body.guestName.strip(), "pid": prop_id, "rm": room_num},
+        )
     await session.commit()
-    return {"id": code, "guestName": body.guestName.strip(), "room": body.room, "queue": "in-house"}
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    return {"id": code, "guestName": body.guestName.strip(), "room": room_num, "queue": "in-house"}
 
 
+# ---------------------------------------------------------------------------
+# Housekeeping Board (Live Sync back to Rooms & Front Desk)
+# ---------------------------------------------------------------------------
 @app.get("/api/v1/housekeeping")
 async def list_housekeeping(
+    property_id: str | None = Query(default=None),
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
     rows = (
         await session.execute(
             text(
                 """
-                SELECT code, room, room_type, task_type, subtitle, priority, assigned_staff, status, category
+                SELECT code, room, room_type, task_type, subtitle, priority,
+                       assigned_staff, status, category
                 FROM ops.housekeeping_tasks
-                WHERE organization_id = :org_id
+                WHERE organization_id = :org AND property_id = :pid
                 ORDER BY created_at DESC
                 """
             ),
-            {"org_id": ctx.organization_id},
+            {"org": ctx.organization_id, "pid": prop_id},
         )
     ).mappings().all()
     return [
@@ -508,34 +866,30 @@ async def list_housekeeping(
 @app.post("/api/v1/housekeeping", status_code=status.HTTP_201_CREATED)
 async def create_housekeeping_task(
     body: CreateHousekeepingRequest,
-    ctx: TenantContext = Depends(require_auth),
+    ctx: TenantContext = Depends(require_permission("operations:housekeeping")),
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
-    count = (await session.execute(text("SELECT COUNT(*) FROM ops.housekeeping_tasks"))).scalar() or 0
-    code = f"HK-{110 + count}"
-    task_id = str(uuid4())
-    is_maint = "maint" in body.taskType.lower()
-    st = "Maintenance" if is_maint else "Dirty"
-    cat = "maintenance" if is_maint else "cleaning"
-
+    prop_id = await _resolve_property_id(session, ctx)
+    hk_seq = (await session.execute(text("SELECT nextval('ops.housekeeping_code_seq')"))).scalar()
+    code = f"HK-{hk_seq}"
+    st = "Cleaning" if body.assignedStaff else "Dirty"
     await session.execute(
         text(
             """
             INSERT INTO ops.housekeeping_tasks (
-                id, organization_id, property_id, code, room, room_type,
+                organization_id, property_id, code, room, room_type,
                 task_type, subtitle, priority, assigned_staff, status, category
             )
             VALUES (
-                :id, :org, :prop, :code, :rm, :rt, :tt, 'Scheduled today',
-                :pr, :asg, :st, :cat
+                :org, :prop, :code, :rm, :rt, :tt,
+                'Scheduled today', :pr, :asg, :st, 'cleaning'
             )
             """
         ),
         {
-            "id": task_id,
             "org": ctx.organization_id,
-            "prop": ctx.active_property_id or ALDER_PROP_ID,
+            "prop": prop_id,
             "code": code,
             "rm": body.room,
             "rt": body.roomType,
@@ -543,19 +897,14 @@ async def create_housekeeping_task(
             "pr": body.priority,
             "asg": body.assignedStaff,
             "st": st,
-            "cat": cat,
         },
     )
-    await write_outbox_event(
-        session,
-        organization_id=ctx.organization_id,
-        property_id=ctx.active_property_id or ALDER_PROP_ID,
-        aggregate_type="housekeeping",
-        aggregate_id=UUID(task_id),
-        event_type="housekeeping.task_created",
-        payload={"code": code, "room": body.room, "priority": body.priority},
+    await session.execute(
+        text("UPDATE prop.rooms SET housekeeping = :st WHERE property_id = :pid AND room_number = :rm"),
+        {"st": st, "pid": prop_id, "rm": body.room},
     )
     await session.commit()
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
     return {
         "id": code,
         "room": body.room,
@@ -565,7 +914,7 @@ async def create_housekeeping_task(
         "priority": body.priority,
         "assignedStaff": body.assignedStaff,
         "status": st,
-        "category": cat,
+        "category": "cleaning",
     }
 
 
@@ -573,40 +922,378 @@ async def create_housekeeping_task(
 async def assign_housekeeping_task(
     code: str,
     body: AssignTaskRequest,
-    ctx: TenantContext = Depends(require_auth),
+    ctx: TenantContext = Depends(require_permission("operations:housekeeping")),
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
-    await session.execute(
-        text(
-            """
-            UPDATE ops.housekeeping_tasks
-            SET assigned_staff = :staff, status = 'Cleaning'
-            WHERE organization_id = :org AND code = :code
-            """
-        ),
-        {"staff": body.staffName, "org": ctx.organization_id, "code": code},
-    )
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE ops.housekeeping_tasks
+                SET assigned_staff = :staff, status = 'Cleaning'
+                WHERE organization_id = :org AND code = :code
+                RETURNING property_id, room
+                """
+            ),
+            {"staff": body.staffName, "org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if row:
+        await session.execute(
+            text("UPDATE prop.rooms SET housekeeping = 'Cleaning' WHERE property_id = :pid AND room_number = :rm"),
+            {"pid": str(row["property_id"]), "rm": row["room"]},
+        )
     await session.commit()
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
     return {"id": code, "assignedStaff": body.staffName, "status": "Cleaning"}
 
 
 @app.post("/api/v1/housekeeping/{code}/complete")
 async def complete_housekeeping_task(
     code: str,
+    ctx: TenantContext = Depends(require_permission("operations:housekeeping")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Completing housekeeping marks the physical room Inspected & unlocks Front Desk check-in immediately."""
+    await set_tenant_rls_context(session, ctx.organization_id)
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE ops.housekeeping_tasks
+                SET status = 'Inspected', category = 'inspections'
+                WHERE organization_id = :org AND code = :code
+                RETURNING property_id, room
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Housekeeping task not found")
+
+    await session.execute(
+        text("UPDATE prop.rooms SET housekeeping = 'Inspected' WHERE property_id = :pid AND room_number = :rm"),
+        {"pid": str(row["property_id"]), "rm": row["room"]},
+    )
+    await session.execute(
+        text(
+            """
+            UPDATE ops.front_desk_items SET readiness = 'Inspected'
+            WHERE property_id = :pid AND room = :rm AND queue = 'arrivals'
+            """
+        ),
+        {"pid": str(row["property_id"]), "rm": row["room"]},
+    )
+    await session.commit()
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    return {"id": code, "room": row["room"], "status": "Inspected"}
+
+
+# ---------------------------------------------------------------------------
+# Maintenance Work Orders + OOO Date Blocking
+# ---------------------------------------------------------------------------
+@app.get("/api/v1/maintenance")
+async def list_maintenance(
+    property_id: str | None = Query(default=None),
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, code, room_number, title, description, priority, status,
+                       blocks_room, ooo_start_date, ooo_end_date, reported_by,
+                       assigned_to, resolved_at, created_at
+                FROM ops.maintenance_tickets
+                WHERE organization_id = :org AND property_id = :pid
+                ORDER BY CASE WHEN status = 'Resolved' THEN 1 ELSE 0 END ASC, created_at DESC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    return [
+        {
+            "uuid": str(r["id"]),
+            "id": r["code"],
+            "roomNumber": r["room_number"],
+            "title": r["title"],
+            "description": r["description"],
+            "priority": r["priority"],
+            "status": r["status"],
+            "blocksRoom": bool(r["blocks_room"]),
+            "oooStartDate": r["ooo_start_date"].isoformat() if r["ooo_start_date"] else None,
+            "oooEndDate": r["ooo_end_date"].isoformat() if r["ooo_end_date"] else None,
+            "reportedBy": r["reported_by"],
+            "assignedTo": r["assigned_to"],
+            "resolvedAt": r["resolved_at"].isoformat() if r["resolved_at"] else None,
+            "createdAt": r["created_at"].isoformat() if r["created_at"] else None,
+        }
+        for r in rows
+    ]
+
+
+@app.post("/api/v1/maintenance", status_code=status.HTTP_201_CREATED)
+async def create_maintenance_ticket(
+    body: CreateMaintenanceRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Create Maintenance Work Order and optionally place an ACID Out-of-Order (OOO) date block on the Tape Chart."""
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx)
+
+    rm = (
+        await session.execute(
+            text(
+                """
+                SELECT id, room_number, room_type FROM prop.rooms
+                WHERE organization_id = :org AND property_id = :pid
+                  AND (room_number = :rn OR room_key = :rn) AND is_active = TRUE
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "rn": body.roomNumber.strip()},
+        )
+    ).mappings().first()
+    if not rm:
+        raise HTTPException(status_code=404, detail=f"Room '{body.roomNumber}' not found in property")
+
+    ooo_start = body.oooStartDate or date.today()
+    ooo_end = body.oooEndDate or (ooo_start + timedelta(days=2))
+    if body.blocksRoom and ooo_end <= ooo_start:
+        raise HTTPException(status_code=422, detail="oooEndDate must be strictly after oooStartDate")
+
+    # Guard: cannot place OOO block over an active reservation without moving guest first
+    if body.blocksRoom:
+        conflict = (
+            await session.execute(
+                text(
+                    """
+                    SELECT code, guest_name, dates_full FROM res.reservations
+                    WHERE property_id = :pid AND room_number = :rn
+                      AND booking_status NOT IN ('Cancelled', 'Checked Out')
+                      AND stay_range && daterange(:sd, :ed, '[)')
+                    LIMIT 1
+                    """
+                ),
+                {"pid": prop_id, "rn": rm["room_number"], "sd": ooo_start, "ed": ooo_end},
+            )
+        ).mappings().first()
+        if conflict:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot block {rm['room_number']} OOO: active reservation {conflict['code']} "
+                    f"({conflict['guest_name']}, {conflict['dates_full']}) overlaps. Move guest to another room first."
+                ),
+            )
+
+    mt_seq = (await session.execute(text("SELECT nextval('ops.maintenance_code_seq')"))).scalar()
+    mt_code = f"MT-{mt_seq}"
+    mt_id = str(uuid4())
+
     await session.execute(
         text(
             """
-            UPDATE ops.housekeeping_tasks
-            SET status = 'Inspected', category = 'inspections'
-            WHERE organization_id = :org AND code = :code
+            INSERT INTO ops.maintenance_tickets (
+                id, organization_id, property_id, code, room_number, title, description,
+                priority, status, blocks_room, ooo_start_date, ooo_end_date,
+                reported_by, assigned_to
+            )
+            VALUES (
+                :id, :org, :pid, :code, :rn, :title, :desc,
+                :prio, 'Open', :blk, :sd, :ed,
+                :rep, :asg
+            )
             """
         ),
-        {"org": ctx.organization_id, "code": code},
+        {
+            "id": mt_id,
+            "org": ctx.organization_id,
+            "pid": prop_id,
+            "code": mt_code,
+            "rn": rm["room_number"],
+            "title": body.title.strip(),
+            "desc": body.description.strip(),
+            "prio": body.priority,
+            "blk": body.blocksRoom,
+            "sd": ooo_start if body.blocksRoom else None,
+            "ed": ooo_end if body.blocksRoom else None,
+            "rep": ctx.full_name or ctx.email,
+            "asg": body.assignedTo,
+        },
+    )
+
+    if body.blocksRoom:
+        try:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO prop.room_blocks (
+                        organization_id, property_id, room_id, room_number, block_type,
+                        start_date, end_date, reason, maintenance_ticket_id, created_by
+                    )
+                    VALUES (
+                        :org, :pid, :rid, :rn, 'OOO',
+                        :sd, :ed, :reason, :mt_id, :by
+                    )
+                    """
+                ),
+                {
+                    "org": ctx.organization_id,
+                    "pid": prop_id,
+                    "rid": str(rm["id"]),
+                    "rn": rm["room_number"],
+                    "sd": ooo_start,
+                    "ed": ooo_end,
+                    "reason": f"{mt_code}: {body.title.strip()}",
+                    "mt_id": mt_id,
+                    "by": ctx.user_id,
+                },
+            )
+        except IntegrityError as exc:
+            await session.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=f"Room {rm['room_number']} already has an overlapping OOO/iCal block for those dates",
+            ) from exc
+
+        if ooo_start <= date.today() < ooo_end:
+            await session.execute(
+                text(
+                    """
+                    UPDATE prop.rooms
+                    SET occupancy = 'Out of Order', housekeeping = 'Maintenance', occupant_or_note = :note
+                    WHERE id = :rid
+                    """
+                ),
+                {"note": f"{mt_code}: {body.title.strip()[:80]}", "rid": str(rm["id"])},
+            )
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="maintenance.created",
+        entity_ref=mt_code,
+        metadata={"room": rm["room_number"], "blocksRoom": body.blocksRoom, "title": body.title.strip()},
+        ip_address=_client_ip(request),
     )
     await session.commit()
-    return {"id": code, "status": "Inspected"}
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    return {
+        "uuid": mt_id,
+        "id": mt_code,
+        "roomNumber": rm["room_number"],
+        "title": body.title.strip(),
+        "priority": body.priority,
+        "status": "Open",
+        "blocksRoom": body.blocksRoom,
+        "oooStartDate": ooo_start.isoformat() if body.blocksRoom else None,
+        "oooEndDate": ooo_end.isoformat() if body.blocksRoom else None,
+    }
+
+
+@app.post("/api/v1/maintenance/{code}/resolve")
+async def resolve_maintenance_ticket(
+    code: str,
+    request: Request,
+    body: ResolveMaintenanceRequest = Body(default_factory=ResolveMaintenanceRequest),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Resolve ticket, release OOO date block, and auto-create a Post-Maintenance Housekeeping Inspection task."""
+    await set_tenant_rls_context(session, ctx.organization_id)
+    ticket = (
+        await session.execute(
+            text(
+                """
+                UPDATE ops.maintenance_tickets
+                SET status = 'Resolved', resolved_at = NOW()
+                WHERE organization_id = :org AND code = :code AND status <> 'Resolved'
+                RETURNING id, property_id, room_number, title, blocks_room
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Open maintenance ticket not found")
+
+    prop_id = str(ticket["property_id"])
+    rm_num = ticket["room_number"]
+
+    # Release OOO block(s) linked to this ticket
+    await session.execute(
+        text("UPDATE prop.room_blocks SET is_active = FALSE WHERE maintenance_ticket_id = :mt_id"),
+        {"mt_id": str(ticket["id"])},
+    )
+
+    # Restore room from Out of Order -> Available (Dirty, pending post-maintenance inspection)
+    rm_row = (
+        await session.execute(
+            text(
+                """
+                UPDATE prop.rooms
+                SET occupancy = CASE WHEN occupancy = 'Out of Order' THEN 'Available' ELSE occupancy END,
+                    housekeeping = 'Dirty',
+                    occupant_or_note = 'Post-maintenance inspect'
+                WHERE property_id = :pid AND room_number = :rn
+                RETURNING room_type
+                """
+            ),
+            {"pid": prop_id, "rn": rm_num},
+        )
+    ).mappings().first()
+
+    # Auto-create Housekeeping Inspection task
+    hk_seq = (await session.execute(text("SELECT nextval('ops.housekeeping_code_seq')"))).scalar()
+    hk_code = f"HK-{hk_seq}"
+    await session.execute(
+        text(
+            """
+            INSERT INTO ops.housekeeping_tasks (
+                organization_id, property_id, code, room, room_type,
+                task_type, subtitle, priority, assigned_staff, status, category
+            )
+            VALUES (
+                :org, :pid, :hk_code, :rn, :rt,
+                'Post-Maintenance Inspect', :sub, 'High', NULL, 'Dirty', 'inspections'
+            )
+            """
+        ),
+        {
+            "org": ctx.organization_id,
+            "pid": prop_id,
+            "hk_code": hk_code,
+            "rn": rm_num,
+            "rt": rm_row["room_type"] if rm_row else "Room",
+            "sub": f"Resolved {code}: {ticket['title'][:80]}",
+        },
+    )
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="maintenance.resolved",
+        entity_ref=code,
+        metadata={"room": rm_num, "autoHousekeepingTask": hk_code},
+        reason=body.resolutionNotes,
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    return {"id": code, "status": "Resolved", "roomNumber": rm_num, "housekeepingTask": hk_code}

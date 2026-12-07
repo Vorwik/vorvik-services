@@ -49,6 +49,8 @@
     { "source": "/api/v1/reservations", "destination": "/api/reservation.py" },
     { "source": "/api/v1/availability/:path*", "destination": "/api/reservation.py" },
     { "source": "/api/v1/availability", "destination": "/api/reservation.py" },
+    { "source": "/api/v1/tape-chart/:path*", "destination": "/api/reservation.py" },
+    { "source": "/api/v1/tape-chart", "destination": "/api/reservation.py" },
 
     { "source": "/api/v1/guests/:path*", "destination": "/api/guest.py" },
     { "source": "/api/v1/guests", "destination": "/api/guest.py" },
@@ -63,6 +65,7 @@
     { "source": "/api/v1/housekeeping/:path*", "destination": "/api/operations.py" },
     { "source": "/api/v1/housekeeping", "destination": "/api/operations.py" },
     { "source": "/api/v1/maintenance/:path*", "destination": "/api/operations.py" },
+    { "source": "/api/v1/maintenance", "destination": "/api/operations.py" },
 
     { "source": "/api/v1/analytics/:path*", "destination": "/api/analytics.py" },
     { "source": "/api/v1/exports/:path*", "destination": "/api/analytics.py" },
