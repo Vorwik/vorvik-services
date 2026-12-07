@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import os
+import secrets
 from contextlib import asynccontextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID, uuid4
 
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import text
@@ -18,8 +23,10 @@ from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant
 from vorvik_shared.domain import validate_reservation_transition, write_outbox_event
 from vorvik_shared.email import send_booking_confirmation_email
 from vorvik_shared.events import trigger_outbox_relay
+from vorvik_shared.ical import ICalBlockEvent, build_room_ical_feed, parse_ical_events, validate_ical_import_url
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase2_schema import ensure_phase2_schema
+from vorvik_shared.phase5_schema import ensure_phase5_schema
 from vorvik_shared.pricing import PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
@@ -90,6 +97,7 @@ async def init_reservation_schema() -> None:
         ]:
             await session.execute(text(ddl))
         await ensure_phase2_schema(session)
+        await ensure_phase5_schema(session)
         await session.commit()
 
 
@@ -2068,3 +2076,696 @@ async def public_direct_book(
     await cache_delete_prefix(f"analytics:{org_id}:")
     trigger_outbox_relay()
     return receipt
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: Free Two-Way OTA iCal Sync (Booking.com / Airbnb / Vrbo / Expedia)
+# + Future-Ready Channex / Direct OTA API Webhook Adapter
+# ---------------------------------------------------------------------------
+ALLOWED_CHANNELS = {"booking_com", "airbnb", "vrbo", "expedia", "google_calendar", "channex", "custom"}
+CHANNEL_LABELS = {
+    "booking_com": "Booking.com",
+    "airbnb": "Airbnb",
+    "vrbo": "Vrbo",
+    "expedia": "Expedia",
+    "google_calendar": "Google Calendar",
+    "channex": "Channex API",
+    "custom": "Custom iCal",
+}
+
+
+class CreateChannelConnectionRequest(BaseModel):
+    propertyId: str | None = None
+    roomNumber: str = Field(min_length=1, max_length=32)
+    channelName: str = Field(default="booking_com")
+    providerType: str = Field(default="ical")  # ical | channex_api
+    label: str = Field(default="", max_length=120)
+    importUrl: str = Field(default="", max_length=2000)
+
+
+class UpdateChannelConnectionRequest(BaseModel):
+    importUrl: str | None = Field(default=None, max_length=2000)
+    label: str | None = Field(default=None, max_length=120)
+    isActive: bool | None = None
+
+
+def _public_api_origin(request: Request) -> str:
+    env_origin = os.getenv("PUBLIC_API_ORIGIN", "").rstrip("/")
+    if env_origin:
+        return env_origin
+    host = request.headers.get("host", "api.vorwik.com")
+    scheme = request.headers.get("x-forwarded-proto", "https")
+    if "localhost" in host or "127.0.0.1" in host:
+        scheme = "http"
+    return f"{scheme}://{host}"
+
+
+def _serialize_channel_row(r: dict, api_origin: str) -> dict:
+    token = r["export_token"]
+    return {
+        "id": str(r["id"]),
+        "roomNumber": r["room_number"],
+        "channelName": r["channel_name"],
+        "channelLabel": CHANNEL_LABELS.get(r["channel_name"], r["channel_name"]),
+        "providerType": r["provider_type"],
+        "label": r["label"] or f"{CHANNEL_LABELS.get(r['channel_name'], r['channel_name'])} · {r['room_number']}",
+        "exportToken": token,
+        "exportUrl": f"{api_origin}/api/v1/ical/{token}.ics",
+        "importUrl": r["import_url"] or "",
+        "lastSyncedAt": r["last_synced_at"].isoformat() if r["last_synced_at"] else None,
+        "lastSyncStatus": r["last_sync_status"] or "Never",
+        "lastSyncEvents": int(r["last_sync_events"] or 0),
+        "collisionCount": int(r["collision_count"] or 0),
+        "lastError": r["last_error"] or "",
+        "isActive": bool(r["is_active"]),
+    }
+
+
+@app.get("/api/v1/ical/{export_token}.ics")
+async def export_room_ical_feed(
+    export_token: str,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Public RFC 5545 .ics export feed per room (paste into Booking.com / Airbnb / Vrbo). Zero guest PII."""
+    conn = (
+        await session.execute(
+            text(
+                """
+                SELECT c.id, c.organization_id, c.property_id, c.room_number, p.name AS hotel_name
+                FROM res.channel_connections c
+                JOIN prop.properties p ON p.id = c.property_id
+                WHERE c.export_token = :tok AND c.is_active = TRUE
+                LIMIT 1
+                """
+            ),
+            {"tok": export_token.strip()},
+        )
+    ).mappings().first()
+    if not conn:
+        raise HTTPException(status_code=404, detail="iCal feed not found")
+
+    org_id = str(conn["organization_id"])
+    prop_id = str(conn["property_id"])
+    room_num = conn["room_number"]
+    await set_tenant_rls_context(session, org_id)
+
+    cutoff = date.today() - timedelta(days=7)
+    res_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT code, check_in_date, check_out_date
+                FROM res.reservations
+                WHERE organization_id = :org
+                  AND property_id = :pid
+                  AND room_number = :rn
+                  AND booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
+                  AND check_out_date >= :cutoff
+                ORDER BY check_in_date ASC
+                """
+            ),
+            {"org": org_id, "pid": prop_id, "rn": room_num, "cutoff": cutoff},
+        )
+    ).mappings().all()
+
+    # Export Maintenance OOO blocks too (deliberately exclude ICAL blocks to prevent echo loops)
+    ooo_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, start_date, end_date
+                FROM prop.room_blocks
+                WHERE organization_id = :org
+                  AND property_id = :pid
+                  AND room_number = :rn
+                  AND is_active = TRUE
+                  AND block_type = 'OOO'
+                  AND end_date >= :cutoff
+                ORDER BY start_date ASC
+                """
+            ),
+            {"org": org_id, "pid": prop_id, "rn": room_num, "cutoff": cutoff},
+        )
+    ).mappings().all()
+
+    events: list[ICalBlockEvent] = []
+    for r in res_rows:
+        events.append(
+            ICalBlockEvent(
+                uid=f"res-{r['code']}",
+                start_date=r["check_in_date"],
+                end_date=r["check_out_date"],
+                summary="Reserved - VORWIK",
+            )
+        )
+    for b in ooo_rows:
+        events.append(
+            ICalBlockEvent(
+                uid=f"ooo-{b['id']}",
+                start_date=b["start_date"],
+                end_date=b["end_date"],
+                summary="Not Available (Maintenance) - VORWIK",
+            )
+        )
+
+    ics_body = build_room_ical_feed(
+        hotel_name=conn["hotel_name"],
+        room_number=room_num,
+        events=events,
+    )
+    return Response(
+        content=ics_body,
+        media_type="text/calendar; charset=utf-8",
+        headers={
+            "Content-Disposition": f'inline; filename="vorwik-{room_num.replace(" ", "-")}.ics"',
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+        },
+    )
+
+
+@app.get("/api/v1/channels")
+async def list_channel_connections(
+    request: Request,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("rooms:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await _resolve_property(session, ctx, property_id)
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, room_number, channel_name, provider_type, label, export_token,
+                       import_url, last_synced_at, last_sync_status, last_sync_events,
+                       collision_count, last_error, is_active
+                FROM res.channel_connections
+                WHERE organization_id = :org AND property_id = :pid
+                ORDER BY room_number ASC, created_at DESC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": str(prop["id"])},
+        )
+    ).mappings().all()
+    origin = _public_api_origin(request)
+    return [_serialize_channel_row(dict(r), origin) for r in rows]
+
+
+@app.post("/api/v1/channels", status_code=status.HTTP_201_CREATED)
+async def create_channel_connection(
+    body: CreateChannelConnectionRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await _resolve_property(session, ctx, body.propertyId)
+    prop_id = str(prop["id"])
+
+    ch_name = body.channelName.strip().lower()
+    if ch_name not in ALLOWED_CHANNELS:
+        raise HTTPException(status_code=422, detail=f"Unsupported channelName: {body.channelName}")
+    prov_type = body.providerType.strip().lower()
+    if prov_type not in ("ical", "channex_api"):
+        raise HTTPException(status_code=422, detail="providerType must be 'ical' or 'channex_api'")
+
+    rm = (
+        await session.execute(
+            text(
+                "SELECT room_number FROM prop.rooms WHERE organization_id = :org AND property_id = :pid AND (room_number = :rn OR room_key = :rn) AND is_active = TRUE"
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "rn": body.roomNumber.strip()},
+        )
+    ).first()
+    if not rm:
+        raise HTTPException(status_code=404, detail=f"Active room '{body.roomNumber}' not found in property")
+    real_room = rm[0]
+
+    clean_import = ""
+    if body.importUrl.strip():
+        try:
+            clean_import = validate_ical_import_url(body.importUrl)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    conn_id = str(uuid4())
+    export_token = secrets.token_urlsafe(24)
+    lbl = body.label.strip() or f"{CHANNEL_LABELS.get(ch_name, ch_name)} · {real_room}"
+
+    row = (
+        await session.execute(
+            text(
+                """
+                INSERT INTO res.channel_connections (
+                    id, organization_id, property_id, room_number, channel_name,
+                    provider_type, label, export_token, import_url
+                )
+                VALUES (:id, :org, :pid, :rn, :ch, :pt, :lbl, :tok, :url)
+                RETURNING id, room_number, channel_name, provider_type, label, export_token,
+                          import_url, last_synced_at, last_sync_status, last_sync_events,
+                          collision_count, last_error, is_active
+                """
+            ),
+            {
+                "id": conn_id,
+                "org": ctx.organization_id,
+                "pid": prop_id,
+                "rn": real_room,
+                "ch": ch_name,
+                "pt": prov_type,
+                "lbl": lbl,
+                "tok": export_token,
+                "url": clean_import,
+            },
+        )
+    ).mappings().first()
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="channel.connected",
+        entity_ref=real_room,
+        metadata={"channelName": ch_name, "providerType": prov_type, "hasImportUrl": bool(clean_import)},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return _serialize_channel_row(dict(row), _public_api_origin(request))
+
+
+@app.patch("/api/v1/channels/{conn_id}")
+async def update_channel_connection(
+    conn_id: str,
+    body: UpdateChannelConnectionRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await set_tenant_rls_context(session, ctx.organization_id)
+    clean_url = None
+    if body.importUrl is not None:
+        if body.importUrl.strip():
+            try:
+                clean_url = validate_ical_import_url(body.importUrl)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        else:
+            clean_url = ""
+
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE res.channel_connections
+                SET import_url = COALESCE(:url, import_url),
+                    label = COALESCE(:lbl, label),
+                    is_active = COALESCE(:act, is_active)
+                WHERE organization_id = :org AND CAST(id AS text) = :cid
+                RETURNING id, room_number, channel_name, provider_type, label, export_token,
+                          import_url, last_synced_at, last_sync_status, last_sync_events,
+                          collision_count, last_error, is_active
+                """
+            ),
+            {
+                "url": clean_url,
+                "lbl": body.label.strip() if body.label is not None else None,
+                "act": body.isActive,
+                "org": ctx.organization_id,
+                "cid": conn_id,
+            },
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Channel connection not found")
+    await session.commit()
+    return _serialize_channel_row(dict(row), _public_api_origin(request))
+
+
+@app.delete("/api/v1/channels/{conn_id}")
+async def delete_channel_connection(
+    conn_id: str,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await set_tenant_rls_context(session, ctx.organization_id)
+    deleted = (
+        await session.execute(
+            text(
+                "DELETE FROM res.channel_connections WHERE organization_id = :org AND CAST(id AS text) = :cid RETURNING property_id, room_number, channel_name"
+            ),
+            {"org": ctx.organization_id, "cid": conn_id},
+        )
+    ).mappings().first()
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Channel connection not found")
+
+    await session.execute(
+        text("DELETE FROM prop.room_blocks WHERE organization_id = :org AND CAST(channel_connection_id AS text) = :cid"),
+        {"org": ctx.organization_id, "cid": conn_id},
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(deleted["property_id"]),
+        action="channel.disconnected",
+        entity_ref=deleted["room_number"],
+        metadata={"channelName": deleted["channel_name"]},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"deleted": True, "id": conn_id}
+
+
+async def _execute_channel_ical_sync(session: AsyncSession, conn: dict) -> dict:
+    """Fetch external .ics feed, replace channel's ICAL room_blocks cleanly, and detect collisions."""
+    conn_id = str(conn["id"])
+    org_id = str(conn["organization_id"])
+    prop_id = str(conn["property_id"])
+    room_num = conn["room_number"]
+    import_url = (conn["import_url"] or "").strip()
+    ch_label = CHANNEL_LABELS.get(conn["channel_name"], conn["channel_name"])
+
+    if not import_url:
+        raise HTTPException(status_code=422, detail="No external importUrl configured on this connection")
+
+    try:
+        safe_url = validate_ical_import_url(import_url)
+    except ValueError as exc:
+        await session.execute(
+            text(
+                "UPDATE res.channel_connections SET last_synced_at = NOW(), last_sync_status = 'Error', last_error = :err WHERE id = :cid"
+            ),
+            {"err": str(exc)[:300], "cid": conn_id},
+        )
+        await session.commit()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    try:
+        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+            resp = await client.get(safe_url, headers={"User-Agent": "VORWIK-PMS-iCalSync/2.0"})
+            resp.raise_for_status()
+            ics_text = resp.text
+        parsed_events = parse_ical_events(ics_text)
+    except Exception as exc:
+        err_msg = f"iCal fetch/parse failed: {str(exc)[:240]}"
+        await session.execute(
+            text(
+                "UPDATE res.channel_connections SET last_synced_at = NOW(), last_sync_status = 'Error', last_error = :err WHERE id = :cid"
+            ),
+            {"err": err_msg, "cid": conn_id},
+        )
+        await session.commit()
+        raise HTTPException(status_code=502, detail=err_msg) from exc
+
+    today = date.today()
+    future_events = [e for e in parsed_events if e.end_date > today]
+
+    # Replace previous blocks owned by this channel_connection_id (removes cancelled external OTA bookings cleanly)
+    prev_deleted = (
+        await session.execute(
+            text("DELETE FROM prop.room_blocks WHERE organization_id = :org AND channel_connection_id = :cid"),
+            {"org": org_id, "cid": conn_id},
+        )
+    ).rowcount or 0
+
+    collisions: list[dict] = []
+    imported = 0
+    for ev in future_events:
+        # Detect collision with existing active VORWIK reservations on the same room
+        overlap = (
+            await session.execute(
+                text(
+                    """
+                    SELECT code, guest_name, check_in_date, check_out_date
+                    FROM res.reservations
+                    WHERE organization_id = :org
+                      AND property_id = :pid
+                      AND room_number = :rn
+                      AND booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
+                      AND stay_range && daterange(:sd, :ed, '[)')
+                    LIMIT 1
+                    """
+                ),
+                {"org": org_id, "pid": prop_id, "rn": room_num, "sd": ev.start_date, "ed": ev.end_date},
+            )
+        ).mappings().first()
+        if overlap:
+            collisions.append(
+                {
+                    "externalUid": ev.uid,
+                    "externalDates": f"{ev.start_date.isoformat()} to {ev.end_date.isoformat()}",
+                    "vorwikReservationCode": overlap["code"],
+                    "vorwikGuest": overlap["guest_name"],
+                }
+            )
+
+        try:
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO prop.room_blocks (
+                            organization_id, property_id, room_number, block_type,
+                            start_date, end_date, reason, is_active,
+                            channel_connection_id, external_uid
+                        )
+                        VALUES (
+                            :org, :pid, :rn, 'ICAL',
+                            :sd, :ed, :reason, TRUE,
+                            :cid, :uid
+                        )
+                        """
+                    ),
+                    {
+                        "org": org_id,
+                        "pid": prop_id,
+                        "rn": room_num,
+                        "sd": ev.start_date,
+                        "ed": ev.end_date,
+                        "reason": f"{ch_label}: {ev.summary}",
+                        "cid": conn_id,
+                        "uid": ev.uid,
+                    },
+                )
+            imported += 1
+        except IntegrityError:
+            collisions.append(
+                {
+                    "externalUid": ev.uid,
+                    "externalDates": f"{ev.start_date.isoformat()} to {ev.end_date.isoformat()}",
+                    "vorwikReservationCode": "BLOCK-OVERLAP",
+                    "vorwikGuest": "Overlaps existing OOO or external OTA block",
+                }
+            )
+
+    sync_status = "Collision" if collisions else "Synced"
+    await session.execute(
+        text(
+            """
+            UPDATE res.channel_connections
+            SET last_synced_at = NOW(),
+                last_sync_status = :st,
+                last_sync_events = :cnt,
+                collision_count = :cols,
+                last_error = ''
+            WHERE id = :cid
+            """
+        ),
+        {"st": sync_status, "cnt": imported, "cols": len(collisions), "cid": conn_id},
+    )
+    return {
+        "connectionId": conn_id,
+        "roomNumber": room_num,
+        "channelLabel": ch_label,
+        "status": sync_status,
+        "importedEvents": imported,
+        "removedPrevious": int(prev_deleted),
+        "collisions": collisions,
+        "syncedAt": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.post("/api/v1/channels/{conn_id}/sync")
+async def sync_channel_connection(
+    conn_id: str,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Trigger immediate two-way iCal import sync for a single OTA channel connection."""
+    await set_tenant_rls_context(session, ctx.organization_id)
+    conn = (
+        await session.execute(
+            text(
+                """
+                SELECT id, organization_id, property_id, room_number, channel_name, import_url
+                FROM res.channel_connections
+                WHERE organization_id = :org AND CAST(id AS text) = :cid AND is_active = TRUE
+                """
+            ),
+            {"org": ctx.organization_id, "cid": conn_id},
+        )
+    ).mappings().first()
+    if not conn:
+        raise HTTPException(status_code=404, detail="Channel connection not found")
+
+    result = await _execute_channel_ical_sync(session, dict(conn))
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(conn["property_id"]),
+        action="channel.ical_synced",
+        entity_ref=conn["room_number"],
+        metadata={"channel": conn["channel_name"], "importedEvents": result["importedEvents"], "collisions": len(result["collisions"])},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return result
+
+
+@app.post("/api/v1/channels/sync-all")
+async def sync_all_channels(
+    request: Request,
+    x_cron_secret: str | None = Header(default=None, alias="X-Cron-Secret"),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Vercel Cron / batch iCal sync across active connections with import URLs."""
+    expected_secret = os.getenv("CRON_SECRET", "").strip()
+    authorized = bool(expected_secret and x_cron_secret and hmac.compare_digest(x_cron_secret, expected_secret))
+    org_filter = None
+
+    if not authorized:
+        # Allow authenticated Owner/Manager JWT as fallback
+        auth_hdr = request.headers.get("Authorization", "")
+        if auth_hdr.startswith("Bearer "):
+            from vorvik_shared.security import decode_access_token
+
+            ctx = decode_access_token(auth_hdr[7:].strip())
+            if ctx.has_permission("rooms:manage"):
+                authorized = True
+                org_filter = ctx.organization_id
+    if not authorized:
+        raise HTTPException(status_code=401, detail="Unauthorized cron/batch sync trigger")
+
+    if org_filter:
+        await set_tenant_rls_context(session, org_filter)
+        rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT id, organization_id, property_id, room_number, channel_name, import_url
+                    FROM res.channel_connections
+                    WHERE organization_id = :org AND is_active = TRUE AND import_url <> ''
+                    """
+                ),
+                {"org": org_filter},
+            )
+        ).mappings().all()
+    else:
+        rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT id, organization_id, property_id, room_number, channel_name, import_url
+                    FROM res.channel_connections
+                    WHERE is_active = TRUE AND import_url <> ''
+                    LIMIT 100
+                    """
+                )
+            )
+        ).mappings().all()
+
+    results = []
+    for row in rows:
+        try:
+            await set_tenant_rls_context(session, str(row["organization_id"]))
+            res = await _execute_channel_ical_sync(session, dict(row))
+            await session.commit()
+            results.append(res)
+        except Exception as exc:
+            await session.rollback()
+            results.append({"connectionId": str(row["id"]), "status": "Error", "error": str(exc)[:200]})
+    return {"syncedCount": len(results), "results": results}
+
+
+class OtaWebhookPayload(BaseModel):
+    provider: str = Field(default="channex")
+    propertySlug: str
+    externalBookingId: str = Field(min_length=2, max_length=120)
+    action: str = Field(default="block")  # block | cancel
+    roomNumber: str
+    checkInDate: date
+    checkOutDate: date
+    guestName: str = Field(default="OTA Guest")
+
+
+@app.post("/api/v1/webhooks/ota")
+async def ota_channel_webhook(
+    request: Request,
+    x_vorvik_ota_signature: str | None = Header(default=None, alias="X-Vorvik-OTA-Signature"),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Channex / Direct OTA API webhook receiver (HMAC-SHA256 verified) for instant API-based blocks."""
+    raw = await request.body()
+    secret = os.getenv("OTA_WEBHOOK_SECRET", "vorvik-ota-webhook-dev").encode("utf-8")
+    expected = hmac.new(secret, raw, hashlib.sha256).hexdigest()
+    if not x_vorvik_ota_signature or not hmac.compare_digest(x_vorvik_ota_signature, expected):
+        raise HTTPException(status_code=401, detail="Invalid OTA webhook signature")
+
+    payload = OtaWebhookPayload.model_validate_json(raw)
+    prop = await _load_public_property(session, payload.propertySlug)
+    org_id = str(prop["organization_id"])
+    prop_id = str(prop["id"])
+    await set_tenant_rls_context(session, org_id)
+
+    ext_uid = f"{payload.provider}:{payload.externalBookingId}"
+    if payload.action.lower() == "cancel":
+        await session.execute(
+            text("DELETE FROM prop.room_blocks WHERE organization_id = :org AND property_id = :pid AND external_uid = :uid"),
+            {"org": org_id, "pid": prop_id, "uid": ext_uid},
+        )
+        await session.commit()
+        return {"received": True, "action": "cancelled", "externalUid": ext_uid}
+
+    if payload.checkOutDate <= payload.checkInDate:
+        raise HTTPException(status_code=422, detail="checkOutDate must be after checkInDate")
+
+    await session.execute(
+        text("DELETE FROM prop.room_blocks WHERE organization_id = :org AND property_id = :pid AND external_uid = :uid"),
+        {"org": org_id, "pid": prop_id, "uid": ext_uid},
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO prop.room_blocks (
+                organization_id, property_id, room_number, block_type,
+                start_date, end_date, reason, is_active, external_uid
+            )
+            VALUES (
+                :org, :pid, :rn, 'ICAL',
+                :sd, :ed, :reason, TRUE, :uid
+            )
+            """
+        ),
+        {
+            "org": org_id,
+            "pid": prop_id,
+            "rn": payload.roomNumber,
+            "sd": payload.checkInDate,
+            "ed": payload.checkOutDate,
+            "reason": f"{payload.provider.upper()} API: {payload.guestName} ({payload.externalBookingId})",
+            "uid": ext_uid,
+        },
+    )
+    await session.commit()
+    return {"received": True, "action": "blocked", "externalUid": ext_uid, "roomNumber": payload.roomNumber}
