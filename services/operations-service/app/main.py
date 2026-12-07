@@ -737,10 +737,14 @@ async def record_desk_payment(
         {"org": ctx.organization_id, "code": code},
     )
     try:
-        await session.execute(
-            text("UPDATE bil.folios SET balance = 0, status = 'Settled' WHERE organization_id = :org AND reservation_code = :code"),
-            {"org": ctx.organization_id, "code": code},
-        )
+        async with session.begin_nested():
+            await session.execute(
+                text(
+                    "UPDATE bil.folios SET balance_amount = 0, status = 'Settled' "
+                    "WHERE organization_id = :org AND reservation_id = :code"
+                ),
+                {"org": ctx.organization_id, "code": code},
+            )
     except Exception:
         pass
     await record_audit_log(

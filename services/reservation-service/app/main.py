@@ -881,54 +881,70 @@ async def create_reservation(
         },
     )
 
-    # 7. Synchronous ACID auto-open Folio in Billing (so Billing stays live on Vercel)
+    # 7. Synchronous ACID auto-open Folio + itemized charges in Billing (serverless-safe, no Kafka needed)
     fol_seq = (await session.execute(text("SELECT nextval('bil.folio_code_seq')"))).scalar()
-    folio_charges = [
-        {"label": f"Room Charges ({quote.nights} nights · {resolved_room_type})", "amount": float(quote.room_subtotal), "isCredit": False}
+    folio_uuid = str(uuid4())
+    curr3 = (prop["currency_code"] or "USD")[:3]
+    folio_items = [
+        (f"Room Charges ({quote.nights} nights · {resolved_room_type})", quote.room_subtotal, False)
     ]
     if quote.discount_amount > 0:
-        folio_charges.append(
-            {"label": f"Promo Discount ({quote.promo_applied})", "amount": -float(quote.discount_amount), "isCredit": True}
-        )
+        folio_items.append((f"Promo Discount ({quote.promo_applied})", -quote.discount_amount, True))
     if quote.service_charge_amount > 0:
-        folio_charges.append(
-            {"label": "Service Charge", "amount": float(quote.service_charge_amount), "isCredit": False}
-        )
+        folio_items.append(("Service Charge", quote.service_charge_amount, False))
     if quote.tax_amount > 0:
-        folio_charges.append(
-            {"label": f"Tax ({quote.tax_mode})", "amount": float(quote.tax_amount), "isCredit": False}
-        )
+        folio_items.append((f"Tax ({quote.tax_mode})", quote.tax_amount, False))
 
     try:
-        await session.execute(
-            text(
-                """
-                INSERT INTO bil.folios (
-                    organization_id, property_id, code, reservation_code, guest_name,
-                    room_label, stay_dates, total, balance, status, charges
+        async with session.begin_nested():
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO bil.folios (
+                        id, organization_id, property_id, code, reservation_id, guest_name,
+                        room_label, stay_dates, currency, total_amount, balance_amount, status
+                    )
+                    VALUES (
+                        :fid, :org, :prop, :fcode, :rcode, :gn,
+                        :rm, :dates, :cur, :tot, :bal, 'Open'
+                    )
+                    ON CONFLICT (code) DO NOTHING
+                    """
+                ),
+                {
+                    "fid": folio_uuid,
+                    "org": ctx.organization_id,
+                    "prop": prop_id,
+                    "fcode": f"FOL-{fol_seq}",
+                    "rcode": code,
+                    "gn": body.guestName.strip(),
+                    "rm": resolved_room_num,
+                    "dates": dates_full,
+                    "cur": curr3,
+                    "tot": quote.total_amount,
+                    "bal": quote.total_amount,
+                },
+            )
+            for lbl, amt, is_cred in folio_items:
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO bil.folio_items (
+                            organization_id, folio_id, label, amount, currency, is_credit
+                        )
+                        VALUES (:org, :fid, :lbl, :amt, :cur, :cred)
+                        """
+                    ),
+                    {
+                        "org": ctx.organization_id,
+                        "fid": folio_uuid,
+                        "lbl": lbl,
+                        "amt": amt,
+                        "cur": curr3,
+                        "cred": is_cred,
+                    },
                 )
-                VALUES (
-                    :org, :prop, :fcode, :rcode, :gn,
-                    :rm, :dates, :tot, :bal, 'Open', CAST(:charges AS jsonb)
-                )
-                ON CONFLICT (code) DO NOTHING
-                """
-            ),
-            {
-                "org": ctx.organization_id,
-                "prop": prop_id,
-                "fcode": f"FOL-{fol_seq}",
-                "rcode": code,
-                "gn": body.guestName.strip(),
-                "rm": resolved_room_num,
-                "dates": dates_full,
-                "tot": quote.total_amount,
-                "bal": quote.total_amount,
-                "charges": json.dumps(folio_charges),
-            },
-        )
     except Exception:
-        # Don't block reservation if bil.folios table hasn't been booted yet in minimal test env
         pass
 
     response_payload = {
