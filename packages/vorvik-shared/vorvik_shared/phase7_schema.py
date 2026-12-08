@@ -12,7 +12,20 @@ PHASE7_DDL: tuple[str, ...] = (
         ADD COLUMN IF NOT EXISTS owner_phone VARCHAR(40) NOT NULL DEFAULT '',
         ADD COLUMN IF NOT EXISTS google_review_url TEXT NOT NULL DEFAULT '',
         ADD COLUMN IF NOT EXISTS map_url TEXT NOT NULL DEFAULT '',
-        ADD COLUMN IF NOT EXISTS returning_promo_code VARCHAR(40) NOT NULL DEFAULT ''
+        ADD COLUMN IF NOT EXISTS returning_promo_code VARCHAR(40) NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS website_tagline VARCHAR(200) NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS website_about TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS website_theme VARCHAR(24) NOT NULL DEFAULT 'emerald',
+        ADD COLUMN IF NOT EXISTS website_amenities JSONB NOT NULL DEFAULT '[]'::jsonb,
+        ADD COLUMN IF NOT EXISTS website_instagram VARCHAR(255) NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS website_email VARCHAR(160) NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS website_hero_image TEXT NOT NULL DEFAULT '',
+        ADD COLUMN IF NOT EXISTS website_gallery JSONB NOT NULL DEFAULT '[]'::jsonb,
+        ADD COLUMN IF NOT EXISTS website_reviews JSONB NOT NULL DEFAULT '[]'::jsonb
+    """,
+    """
+    ALTER TABLE prop.room_types
+        ADD COLUMN IF NOT EXISTS image_url TEXT NOT NULL DEFAULT ''
     """,
     """
     ALTER TABLE res.reservations

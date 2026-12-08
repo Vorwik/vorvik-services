@@ -1379,13 +1379,26 @@ class PublicBookRequest(BaseModel):
 
 
 async def _load_public_property(session: AsyncSession, slug: str) -> dict:
+    await ensure_phase7_schema(session)
     row = (
         await session.execute(
             text(
                 """
                 SELECT id, organization_id, slug, name, legal_name, city, country, address,
                        check_in_time, check_out_time, currency_code, tax_mode,
-                       tax_rate_pct, service_charge_pct, booking_enabled, rooms_count
+                       tax_rate_pct, service_charge_pct, booking_enabled, rooms_count,
+                       COALESCE(owner_phone, '') AS owner_phone,
+                       COALESCE(google_review_url, '') AS google_review_url,
+                       COALESCE(map_url, '') AS map_url,
+                       COALESCE(website_tagline, '') AS website_tagline,
+                       COALESCE(website_about, '') AS website_about,
+                       COALESCE(website_theme, 'emerald') AS website_theme,
+                       COALESCE(website_amenities, '[]'::jsonb) AS website_amenities,
+                       COALESCE(website_instagram, '') AS website_instagram,
+                       COALESCE(website_email, '') AS website_email,
+                       COALESCE(website_hero_image, '') AS website_hero_image,
+                       COALESCE(website_gallery, '[]'::jsonb) AS website_gallery,
+                       COALESCE(website_reviews, '[]'::jsonb) AS website_reviews
                 FROM prop.properties
                 WHERE LOWER(slug) = LOWER(:slug)
                 LIMIT 1
@@ -1422,7 +1435,7 @@ async def public_hotel_profile(
             text(
                 """
                 SELECT id, code, name, description, base_rate, max_adults, max_children,
-                       bed_config, size_sqm, amenities
+                       bed_config, size_sqm, amenities, COALESCE(image_url, '') AS image_url
                 FROM prop.room_types
                 WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
                 ORDER BY base_rate ASC
@@ -1431,6 +1444,14 @@ async def public_hotel_profile(
             {"org": org_id, "pid": prop_id},
         )
     ).mappings().all()
+
+    reviews_list = list(prop.get("website_reviews") or [])
+    review_count = len(reviews_list)
+    avg_rating = (
+        round(sum(float(r.get("rating", 5)) for r in reviews_list if isinstance(r, dict)) / review_count, 1)
+        if review_count > 0
+        else None
+    )
 
     payload = {
         "slug": prop["slug"],
@@ -1447,6 +1468,20 @@ async def public_hotel_profile(
         "serviceChargePct": float(prop["service_charge_pct"] or 0),
         "bookingEnabled": bool(prop["booking_enabled"]),
         "roomsCount": int(prop["rooms_count"] or 0),
+        "tagline": prop.get("website_tagline") or "",
+        "about": prop.get("website_about") or "",
+        "theme": prop.get("website_theme") or "emerald",
+        "amenities": list(prop.get("website_amenities") or []),
+        "instagram": prop.get("website_instagram") or "",
+        "contactEmail": prop.get("website_email") or "",
+        "whatsappPhone": prop.get("owner_phone") or "",
+        "mapUrl": prop.get("map_url") or "",
+        "googleReviewUrl": prop.get("google_review_url") or "",
+        "heroImage": prop.get("website_hero_image") or "",
+        "gallery": list(prop.get("website_gallery") or []),
+        "reviews": reviews_list,
+        "reviewCount": review_count,
+        "avgRating": avg_rating,
         "roomTypes": [
             {
                 "id": str(rt["id"]),
@@ -1459,6 +1494,7 @@ async def public_hotel_profile(
                 "bedConfig": rt["bed_config"] or "Queen Bed",
                 "sizeSqm": int(rt["size_sqm"] or 26),
                 "amenities": list(rt["amenities"] or []),
+                "imageUrl": rt["image_url"] or "",
             }
             for rt in rt_rows
         ],
@@ -1553,7 +1589,7 @@ async def public_hotel_availability(
             text(
                 """
                 SELECT id, code, name, description, base_rate, max_adults, max_children,
-                       bed_config, size_sqm, amenities
+                       bed_config, size_sqm, amenities, COALESCE(image_url, '') AS image_url
                 FROM prop.room_types
                 WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
                 ORDER BY base_rate ASC
@@ -1602,6 +1638,7 @@ async def public_hotel_availability(
                 "maxChildren": int(rt["max_children"] or 0),
                 "sizeSqm": int(rt["size_sqm"] or 26),
                 "amenities": list(rt["amenities"] or []),
+                "imageUrl": rt["image_url"] or "",
                 "baseRate": float(rt["base_rate"] or 0),
                 "availableCount": cnt if fits_party else 0,
                 "fitsParty": fits_party,

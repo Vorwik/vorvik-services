@@ -19,6 +19,7 @@ from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant
 from vorvik_shared.domain import write_outbox_event
 from vorvik_shared.entitlements import require_feature, require_quota
 from vorvik_shared.observability import setup_observability
+from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.pricing import PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
@@ -1893,4 +1894,208 @@ async def preview_rate_quote(
         "taxAmount": float(quote.tax_amount),
         "totalAmount": float(quote.total_amount),
         "taxMode": quote.tax_mode,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Boutique Hotel Website Builder (Photos, Story, Amenities & Guest Reviews)
+# ---------------------------------------------------------------------------
+class WebsitePhotoItem(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    url: str = Field(min_length=5, max_length=500_000)
+    caption: str = Field(default="", max_length=160)
+
+
+class WebsiteReviewItem(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    guestName: str = Field(min_length=2, max_length=120)
+    country: str = Field(default="", max_length=80)
+    rating: int = Field(default=5, ge=1, le=5)
+    quote: str = Field(min_length=5, max_length=1000)
+    source: str = Field(default="Google", max_length=40)
+    date: str = Field(default="", max_length=32)
+
+
+class UpdateWebsiteRequest(BaseModel):
+    tagline: str = Field(default="", max_length=200)
+    about: str = Field(default="", max_length=4000)
+    theme: str = Field(default="emerald", max_length=24)
+    amenities: list[str] = Field(default_factory=list)
+    instagram: str = Field(default="", max_length=255)
+    contactEmail: str = Field(default="", max_length=160)
+    heroImage: str = Field(default="", max_length=500_000)
+    gallery: list[WebsitePhotoItem] = Field(default_factory=list, max_length=8)
+    reviews: list[WebsiteReviewItem] = Field(default_factory=list, max_length=24)
+    roomTypeImages: dict[str, str] = Field(default_factory=dict)
+
+
+@app.get("/api/v1/properties/{slug}/website")
+async def get_property_website(
+    slug: str,
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Fetch boutique hotel website content, uploaded photos, room photos, and featured reviews."""
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT id, slug, name, city, country, address, currency_code,
+                       COALESCE(owner_phone, '') AS owner_phone,
+                       COALESCE(google_review_url, '') AS google_review_url,
+                       COALESCE(map_url, '') AS map_url,
+                       COALESCE(website_tagline, '') AS website_tagline,
+                       COALESCE(website_about, '') AS website_about,
+                       COALESCE(website_theme, 'emerald') AS website_theme,
+                       COALESCE(website_amenities, '[]'::jsonb) AS website_amenities,
+                       COALESCE(website_instagram, '') AS website_instagram,
+                       COALESCE(website_email, '') AS website_email,
+                       COALESCE(website_hero_image, '') AS website_hero_image,
+                       COALESCE(website_gallery, '[]'::jsonb) AS website_gallery,
+                       COALESCE(website_reviews, '[]'::jsonb) AS website_reviews
+                FROM prop.properties
+                WHERE organization_id = :org AND (slug = :slug OR CAST(id AS text) = :slug)
+                LIMIT 1
+                """
+            ),
+            {"org": ctx.organization_id, "slug": slug},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Property not found")
+
+    rt_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, code, name, base_rate, COALESCE(image_url, '') AS image_url
+                FROM prop.room_types
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                ORDER BY base_rate ASC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": str(row["id"])},
+        )
+    ).mappings().all()
+
+    return {
+        "slug": row["slug"],
+        "name": row["name"],
+        "city": row["city"] or "",
+        "country": row["country"] or "",
+        "tagline": row["website_tagline"] or "",
+        "about": row["website_about"] or "",
+        "theme": row["website_theme"] or "emerald",
+        "amenities": list(row["website_amenities"] or []),
+        "instagram": row["website_instagram"] or "",
+        "contactEmail": row["website_email"] or "",
+        "whatsappPhone": row["owner_phone"] or "",
+        "googleReviewUrl": row["google_review_url"] or "",
+        "mapUrl": row["map_url"] or "",
+        "heroImage": row["website_hero_image"] or "",
+        "gallery": list(row["website_gallery"] or []),
+        "reviews": list(row["website_reviews"] or []),
+        "roomTypes": [
+            {
+                "id": str(rt["id"]),
+                "code": rt["code"],
+                "name": rt["name"],
+                "baseRate": float(rt["base_rate"] or 0),
+                "imageUrl": rt["image_url"] or "",
+            }
+            for rt in rt_rows
+        ],
+    }
+
+
+@app.put("/api/v1/properties/{slug}/website")
+async def update_property_website(
+    slug: str,
+    body: UpdateWebsiteRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("property:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Save & publish boutique hotel website (photos, room photos, story, theme, amenities, reviews)."""
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    theme = body.theme.strip().lower()
+    if theme not in ("emerald", "coastal", "terracotta", "charcoal"):
+        theme = "emerald"
+
+    clean_amenities = [a.strip()[:60] for a in body.amenities if a.strip()][:20]
+    gallery_json = json.dumps([g.model_dump() for g in body.gallery[:8]])
+    reviews_json = json.dumps([r.model_dump() for r in body.reviews[:24]])
+
+    res = (
+        await session.execute(
+            text(
+                """
+                UPDATE prop.properties
+                SET website_tagline = :tag,
+                    website_about = :abt,
+                    website_theme = :thm,
+                    website_amenities = CAST(:amen AS jsonb),
+                    website_instagram = :ig,
+                    website_email = :em,
+                    website_hero_image = :hero,
+                    website_gallery = CAST(:gal AS jsonb),
+                    website_reviews = CAST(:rev AS jsonb)
+                WHERE organization_id = :org AND (slug = :slug OR CAST(id AS text) = :slug)
+                RETURNING id, slug
+                """
+            ),
+            {
+                "tag": body.tagline.strip(),
+                "abt": body.about.strip(),
+                "thm": theme,
+                "amen": json.dumps(clean_amenities),
+                "ig": body.instagram.strip(),
+                "em": body.contactEmail.strip(),
+                "hero": body.heroImage.strip(),
+                "gal": gallery_json,
+                "rev": reviews_json,
+                "org": ctx.organization_id,
+                "slug": slug,
+            },
+        )
+    ).mappings().first()
+    if not res:
+        raise HTTPException(status_code=404, detail="Property not found")
+
+    prop_id = str(res["id"])
+    for rt_id, img_url in (body.roomTypeImages or {}).items():
+        if len(img_url) <= 500_000:
+            await session.execute(
+                text(
+                    """
+                    UPDATE prop.room_types
+                    SET image_url = :img
+                    WHERE id = :rtid AND organization_id = :org AND property_id = :pid
+                    """
+                ),
+                {"img": img_url.strip(), "rtid": rt_id, "org": ctx.organization_id, "pid": prop_id},
+            )
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="property.website_published",
+        entity_ref=res["slug"],
+        metadata={"theme": theme, "galleryCount": len(body.gallery[:8]), "reviewCount": len(body.reviews[:24])},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    await cache_delete_prefix(f"pub:hotel:{res['slug']}")
+    return {
+        "status": "published",
+        "slug": res["slug"],
+        "websiteUrl": f"https://vorwik.com/hotel/{res['slug']}",
+        "bookingUrl": f"https://vorwik.com/book/{res['slug']}",
     }
