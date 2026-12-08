@@ -23,6 +23,8 @@ FEATURE_LABELS: dict[str, str] = {
     "maintenance_ooo": "Maintenance Work Orders & OOO Room Blocking",
     "rate_plans_promos": "Seasonal Rate Plans & Promo Codes",
     "audit_log": "Immutable Anti-Fraud Audit Trail",
+    "owner_watchdog": "Owner Anti-Theft & Cash Leakage Watchdog",
+    "qr_concierge": "In-Room QR Digital Concierge & Upsell Menu",
 }
 
 DEFAULT_STARTER_FEATURES: dict[str, bool] = {k: False for k in FEATURE_LABELS}
@@ -152,7 +154,8 @@ async def get_org_entitlements(session: AsyncSession, organization_id: str) -> d
         }
     else:
         raw_feats = dict(pkg["features"] or {})
-        features = {k: bool(raw_feats.get(k, False)) for k in FEATURE_LABELS}
+        default_missing = effective_code in ("pro", "enterprise")
+        features = {k: bool(raw_feats.get(k, default_missing)) for k in FEATURE_LABELS}
         result = {
             "organizationId": org_id,
             "packageCode": pkg_code,

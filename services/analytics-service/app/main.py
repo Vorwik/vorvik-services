@@ -17,6 +17,7 @@ from vorvik_shared.database import get_db_session, set_tenant_rls_context
 from vorvik_shared.entitlements import require_feature
 from vorvik_shared.events import run_event_consumer
 from vorvik_shared.observability import setup_observability
+from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.security import TenantContext, require_permission
 
 logger = logging.getLogger("vorvik.analytics")
@@ -62,24 +63,11 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="VORWIK Commercial Analytics & Accountant Exports Service", version="2.0.0", lifespan=lifespan)
 setup_observability(app, "analytics-service")
 
-_OTA_COL_READY = False
-
-
 async def _ensure_ota_commission_column(session: AsyncSession) -> None:
-    global _OTA_COL_READY
-    if _OTA_COL_READY:
-        return
     try:
-        await session.execute(
-            text(
-                "ALTER TABLE prop.properties "
-                "ADD COLUMN IF NOT EXISTS ota_commission_pct NUMERIC(5,2) NOT NULL DEFAULT 18.00"
-            )
-        )
-        await session.commit()
+        await ensure_phase7_schema(session)
     except Exception:
         await session.rollback()
-    _OTA_COL_READY = True
 
 
 async def _resolve_property(
@@ -652,3 +640,467 @@ async def export_tax_summary_csv(
         ["Payment Method", "Currency", "Transactions", "Total Collected"],
         [[str(v) if v is not None else "" for v in r] for r in rows],
     )
+
+
+async def _query_guest_register(
+    session: AsyncSession, org_id: str, prop_id: str, target_date: date
+) -> list[dict]:
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT code, room_number, guest_name, guests_label,
+                       COALESCE(guest_id_type, '') AS guest_id_type,
+                       COALESCE(guest_id_number, '') AS guest_id_number,
+                       COALESCE(guest_nationality, '') AS guest_nationality,
+                       COALESCE(guest_address, '') AS guest_address,
+                       COALESCE(vehicle_plate, '') AS vehicle_plate,
+                       check_in_date, check_out_date, booking_status,
+                       COALESCE(phone, '') AS phone, COALESCE(email, '') AS email
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid
+                  AND booking_status IN ('Checked In', 'Confirmed', 'Checked Out')
+                  AND check_in_date <= :dt AND check_out_date >= :dt
+                ORDER BY room_number ASC, check_in_date ASC
+                """
+            ),
+            {"org": org_id, "pid": prop_id, "dt": target_date},
+        )
+    ).mappings().all()
+    return [
+        {
+            "reservationCode": r["code"],
+            "roomNumber": r["room_number"],
+            "guestName": r["guest_name"],
+            "guestsLabel": r["guests_label"] or "1 Adult",
+            "idType": r["guest_id_type"] or "",
+            "idNumber": r["guest_id_number"] or "",
+            "nationality": r["guest_nationality"] or "",
+            "address": r["guest_address"] or "",
+            "vehiclePlate": r["vehicle_plate"] or "",
+            "checkInDate": r["check_in_date"].isoformat() if r["check_in_date"] else "",
+            "checkOutDate": r["check_out_date"].isoformat() if r["check_out_date"] else "",
+            "status": r["booking_status"],
+            "phone": r["phone"] or "",
+            "email": r["email"] or "",
+        }
+        for r in rows
+    ]
+
+
+@app.get("/api/v1/analytics/guest-register")
+async def get_legal_guest_register(
+    register_date: str | None = Query(default=None, alias="date"),
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("reservations:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Daily Tourist Police / SLTDA legal guest registration log (JSON for printable view)."""
+    prop = await _resolve_property(session, ctx, property_id)
+    target = date.fromisoformat(register_date) if register_date else (prop["business_date"] or date.today())
+    entries = await _query_guest_register(session, ctx.organization_id, str(prop["id"]), target)
+    return {
+        "propertyName": prop["name"],
+        "propertySlug": prop["slug"],
+        "date": target.isoformat(),
+        "totalGuests": len(entries),
+        "missingIdCount": sum(1 for e in entries if not e["idNumber"]),
+        "entries": entries,
+    }
+
+
+@app.get("/api/v1/exports/guest-register.csv")
+async def export_legal_guest_register_csv(
+    register_date: str | None = Query(default=None, alias="date"),
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("reservations:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """1-Click Tourist Police / SLTDA daily legal guest register CSV."""
+    prop = await _resolve_property(session, ctx, property_id)
+    target = date.fromisoformat(register_date) if register_date else (prop["business_date"] or date.today())
+    entries = await _query_guest_register(session, ctx.organization_id, str(prop["id"]), target)
+    return _csv_response(
+        f"{prop['slug']}-legal-guest-register-{target.isoformat()}.csv",
+        [
+            "Room",
+            "Reservation",
+            "Guest Name",
+            "Guests",
+            "ID Type",
+            "Passport / NIC #",
+            "Nationality",
+            "Address",
+            "Vehicle Plate",
+            "Check-In",
+            "Check-Out",
+            "Status",
+            "Phone",
+            "Email",
+        ],
+        [
+            [
+                e["roomNumber"],
+                e["reservationCode"],
+                e["guestName"],
+                e["guestsLabel"],
+                e["idType"],
+                e["idNumber"],
+                e["nationality"],
+                e["address"],
+                e["vehiclePlate"],
+                e["checkInDate"],
+                e["checkOutDate"],
+                e["status"],
+                e["phone"],
+                e["email"],
+            ]
+            for e in entries
+        ],
+    )
+
+
+@app.get("/api/v1/analytics/watchdog")
+async def owner_leakage_watchdog(
+    days: int = Query(default=30, ge=1, le=180),
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("audit:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Owner Anti-Theft & Cash Leakage Watchdog (real SQL anomalies across shifts, voids, overrides, balances)."""
+    prop = await _resolve_property(session, ctx, property_id)
+    await require_feature(session, ctx.organization_id, "owner_watchdog")
+    prop_id = str(prop["id"])
+    curr = prop["currency_code"] or "USD"
+    since_dt = datetime.now(timezone.utc) - timedelta(days=days)
+
+    alerts: list[dict] = []
+
+    # 1. Cash Drawer Variances
+    try:
+        shift_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT code, staff_name, expected_cash, actual_cash, variance, closed_at
+                    FROM ops.cash_shifts
+                    WHERE organization_id = :org AND property_id = :pid
+                      AND status = 'Closed' AND ABS(COALESCE(variance, 0)) > 0.01
+                      AND closed_at >= :since
+                    ORDER BY closed_at DESC
+                    LIMIT 15
+                    """
+                ),
+                {"org": ctx.organization_id, "pid": prop_id, "since": since_dt},
+            )
+        ).mappings().all()
+        for r in shift_rows:
+            var = float(r["variance"] or 0)
+            alerts.append(
+                {
+                    "type": "cash_variance",
+                    "severity": "high" if var < 0 else "medium",
+                    "title": f"Cash Drawer Variance ({curr} {var:+,.2f})",
+                    "detail": f"Shift {r['code']} by {r['staff_name']} — expected {curr} {float(r['expected_cash'] or 0):,.2f}, counted {curr} {float(r['actual_cash'] or 0):,.2f}.",
+                    "actor": r["staff_name"],
+                    "amount": abs(var),
+                    "timestamp": r["closed_at"].isoformat() if r["closed_at"] else "",
+                }
+            )
+    except Exception:
+        await session.rollback()
+        await set_tenant_rls_context(session, ctx.organization_id)
+
+    # 2. Voided Folio Charges
+    try:
+        void_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT f.code AS folio_code, f.guest_name, fi.label, fi.amount,
+                           COALESCE(fi.void_reason, '') AS void_reason,
+                           COALESCE(NULLIF(fi.posted_by, ''), 'Staff') AS actor,
+                           fi.created_at AS ts
+                    FROM bil.folio_items fi
+                    JOIN bil.folios f ON f.id = fi.folio_id
+                    WHERE fi.organization_id = :org AND f.property_id = :pid
+                      AND fi.is_voided = TRUE AND fi.created_at >= :since
+                    ORDER BY fi.created_at DESC
+                    LIMIT 15
+                    """
+                ),
+                {"org": ctx.organization_id, "pid": prop_id, "since": since_dt},
+            )
+        ).mappings().all()
+        for r in void_rows:
+            amt = abs(float(r["amount"] or 0))
+            alerts.append(
+                {
+                    "type": "voided_charge",
+                    "severity": "medium",
+                    "title": f"Voided Charge ({curr} {amt:,.2f})",
+                    "detail": f"{r['folio_code']} ({r['guest_name']}): '{r['label']}' voided. Reason: {r['void_reason'] or 'No reason noted'}",
+                    "actor": str(r["actor"]),
+                    "amount": amt,
+                    "timestamp": r["ts"].isoformat() if r["ts"] else "",
+                }
+            )
+    except Exception:
+        await session.rollback()
+        await set_tenant_rls_context(session, ctx.organization_id)
+
+    # 3. Dirty-Room Check-In Overrides
+    try:
+        ovr_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT actor_email, action, entity_ref, metadata, created_at
+                    FROM iam.audit_logs
+                    WHERE organization_id = :org
+                      AND (property_id = :pid OR property_id IS NULL)
+                      AND action IN ('frontdesk.dirty_checkin_override', 'frontdesk.dnr_override', 'frontdesk.dirty_override')
+                      AND created_at >= :since
+                    ORDER BY created_at DESC
+                    LIMIT 10
+                    """
+                ),
+                {"org": ctx.organization_id, "pid": prop_id, "since": since_dt},
+            )
+        ).mappings().all()
+        for r in ovr_rows:
+            meta = r["metadata"] or {}
+            reason = (meta.get("reason") or meta.get("dnrReason") or "") if isinstance(meta, dict) else ""
+            is_dnr = r["action"] == "frontdesk.dnr_override"
+            alerts.append(
+                {
+                    "type": "dnr_override" if is_dnr else "dirty_override",
+                    "severity": "high" if is_dnr else "medium",
+                    "title": f"{'Do-Not-Rent Override' if is_dnr else 'Dirty-Room Check-In Override'} ({r['entity_ref']})",
+                    "detail": (f"Guest check-in override on {r['entity_ref']}. " + (f"Note: {reason}" if reason else "")).strip(),
+                    "actor": r["actor_email"] or "Staff",
+                    "amount": 0.0,
+                    "timestamp": r["created_at"].isoformat() if r["created_at"] else "",
+                }
+            )
+    except Exception:
+        await session.rollback()
+        await set_tenant_rls_context(session, ctx.organization_id)
+
+    # 4. Checked-Out Guests With Unsettled Balance
+    try:
+        unpaid_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT f.code AS folio_code, f.guest_name, r.code AS res_code, r.room_number,
+                           f.balance_amount AS balance, r.checked_out_at
+                    FROM bil.folios f
+                    JOIN res.reservations r ON r.code = f.reservation_id AND r.organization_id = f.organization_id
+                    WHERE f.organization_id = :org AND f.property_id = :pid
+                      AND r.booking_status = 'Checked Out'
+                      AND f.balance_amount > 0.01
+                    ORDER BY f.balance_amount DESC
+                    LIMIT 10
+                    """
+                ),
+                {"org": ctx.organization_id, "pid": prop_id},
+            )
+        ).mappings().all()
+        for r in unpaid_rows:
+            bal = float(r["balance"] or 0)
+            alerts.append(
+                {
+                    "type": "unpaid_checkout",
+                    "severity": "high",
+                    "title": f"Checked Out With Unpaid Balance ({curr} {bal:,.2f})",
+                    "detail": f"{r['res_code']} · {r['room_number']} ({r['guest_name']}) checked out with {curr} {bal:,.2f} open on {r['folio_code']}.",
+                    "actor": "Front Desk",
+                    "amount": bal,
+                    "timestamp": r["checked_out_at"].isoformat() if r["checked_out_at"] else "",
+                }
+            )
+    except Exception:
+        await session.rollback()
+        await set_tenant_rls_context(session, ctx.organization_id)
+
+    # 5. Zero-Rate or Heavy-Discount Active Stays (>30% off room type base rate)
+    try:
+        disc_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT r.code, r.room_number, r.guest_name, r.nightly_rate, rt.base_rate, r.created_at
+                    FROM res.reservations r
+                    LEFT JOIN prop.room_types rt ON rt.id = r.room_type_id
+                    WHERE r.organization_id = :org AND r.property_id = :pid
+                      AND r.booking_status IN ('Confirmed', 'Checked In')
+                      AND (r.nightly_rate <= 0 OR (rt.base_rate IS NOT NULL AND rt.base_rate > 0 AND r.nightly_rate < rt.base_rate * 0.70))
+                    ORDER BY r.created_at DESC
+                    LIMIT 10
+                    """
+                ),
+                {"org": ctx.organization_id, "pid": prop_id},
+            )
+        ).mappings().all()
+        for r in disc_rows:
+            nr = float(r["nightly_rate"] or 0)
+            br = float(r["base_rate"] or 0)
+            alerts.append(
+                {
+                    "type": "heavy_discount",
+                    "severity": "high" if nr <= 0 else "medium",
+                    "title": f"{'Complimentary / Zero-Rate Stay' if nr <= 0 else 'Heavy Rate Discount'} ({r['code']})",
+                    "detail": f"{r['room_number']} ({r['guest_name']}): booked at {curr} {nr:,.2f}/nt" + (f" vs base {curr} {br:,.2f}/nt." if br > 0 else "."),
+                    "actor": "Reservations",
+                    "amount": max(0.0, br - nr),
+                    "timestamp": r["created_at"].isoformat() if r["created_at"] else "",
+                }
+            )
+    except Exception:
+        await session.rollback()
+        await set_tenant_rls_context(session, ctx.organization_id)
+
+    high_count = sum(1 for a in alerts if a["severity"] == "high")
+    total_at_risk = round(sum(float(a.get("amount") or 0) for a in alerts), 2)
+    status_level = "alert" if high_count > 0 else ("attention" if len(alerts) > 0 else "clear")
+    return {
+        "propertyName": prop["name"],
+        "currencyCode": curr,
+        "days": days,
+        "status": status_level,
+        "totalAlerts": len(alerts),
+        "highSeverityCount": high_count,
+        "totalAtRisk": total_at_risk,
+        "alerts": alerts[:25],
+    }
+
+
+@app.get("/api/v1/analytics/rescue-opportunities")
+async def empty_room_rescue_opportunities(
+    days: int = Query(default=14, ge=3, le=30),
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("analytics:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Scan upcoming dates for low-occupancy gaps and generate 1-click Rescue Deal suggestions."""
+    prop = await _resolve_property(session, ctx, property_id)
+    prop_id = str(prop["id"])
+    curr = prop["currency_code"] or "USD"
+    bdate = prop["business_date"] or date.today()
+    start_d = bdate + timedelta(days=1)
+    end_d = bdate + timedelta(days=days)
+
+    rm_info = (
+        await session.execute(
+            text(
+                """
+                SELECT COUNT(*) AS total_rooms,
+                       COALESCE(AVG(COALESCE(r.base_rate_override, rt.base_rate, 100)), 100) AS avg_rate
+                FROM prop.rooms r
+                LEFT JOIN prop.room_types rt ON rt.id = r.room_type_id
+                WHERE r.organization_id = :org AND r.property_id = :pid
+                  AND r.is_active = TRUE AND r.occupancy != 'Out of Order'
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().first()
+
+    total_rooms = int(rm_info["total_rooms"] or 0) if rm_info else 0
+    avg_rate = round(float(rm_info["avg_rate"] or 100.0), 2) if rm_info else 100.0
+    if total_rooms == 0:
+        return {
+            "propertyName": prop["name"],
+            "propertySlug": prop["slug"],
+            "currencyCode": curr,
+            "totalSellableRooms": 0,
+            "avgNightlyRate": avg_rate,
+            "opportunities": [],
+        }
+
+    booked_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT check_in_date, check_out_date, room_number
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid
+                  AND booking_status NOT IN ('Cancelled', 'No-Show')
+                  AND check_in_date < :ed AND check_out_date > :sd
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "sd": start_d, "ed": end_d + timedelta(days=1)},
+        )
+    ).mappings().all()
+
+    block_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT start_date, end_date, room_number
+                FROM prop.room_blocks
+                WHERE organization_id = :org AND property_id = :pid
+                  AND is_active = TRUE
+                  AND start_date < :ed AND end_date > :sd
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "sd": start_d, "ed": end_d + timedelta(days=1)},
+        )
+    ).mappings().all()
+
+    day_stats: list[dict] = []
+    cur = start_d
+    while cur <= end_d:
+        used_rooms = set()
+        for b in booked_rows:
+            if b["check_in_date"] <= cur < b["check_out_date"]:
+                used_rooms.add(b["room_number"])
+        for blk in block_rows:
+            if blk["start_date"] <= cur < blk["end_date"]:
+                used_rooms.add(blk["room_number"])
+        occ = round((len(used_rooms) / total_rooms) * 100.0, 1)
+        empty = max(0, total_rooms - len(used_rooms))
+        day_stats.append({"date": cur, "occPct": occ, "emptyRooms": empty})
+        cur += timedelta(days=1)
+
+    # Group consecutive weak nights (<40% occupancy) into max 3 actionable rescue windows
+    opportunities: list[dict] = []
+    run: list[dict] = []
+    for ds in day_stats + [{"date": None, "occPct": 100.0, "emptyRooms": 0}]:
+        if ds["date"] is not None and ds["occPct"] < 40.0 and ds["emptyRooms"] > 0:
+            run.append(ds)
+        else:
+            if run:
+                # Take up to 4 nights per rescue offer
+                chunk = run[:4]
+                s_dt = chunk[0]["date"]
+                e_dt = chunk[-1]["date"]
+                avg_occ = round(sum(x["occPct"] for x in chunk) / len(chunk), 1)
+                empty_rn = sum(x["emptyRooms"] for x in chunk)
+                lost_rev = round(empty_rn * avg_rate, 2)
+                disc = 20 if avg_occ < 20 else 15
+                code = f"RESCUE{s_dt.strftime('%d%b').upper()}{disc}"
+                opportunities.append(
+                    {
+                        "startDate": s_dt.isoformat(),
+                        "endDate": e_dt.isoformat(),
+                        "nights": len(chunk),
+                        "avgOccupancyPct": avg_occ,
+                        "emptyRoomNights": empty_rn,
+                        "estimatedLostRevenue": lost_rev,
+                        "suggestedDiscountPct": disc,
+                        "suggestedPromoCode": code,
+                    }
+                )
+            run = []
+
+    opportunities.sort(key=lambda o: o["estimatedLostRevenue"], reverse=True)
+    return {
+        "propertyName": prop["name"],
+        "propertySlug": prop["slug"],
+        "currencyCode": curr,
+        "totalSellableRooms": total_rooms,
+        "avgNightlyRate": avg_rate,
+        "opportunities": opportunities[:3],
+    }

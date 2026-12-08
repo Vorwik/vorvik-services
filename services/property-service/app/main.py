@@ -80,6 +80,10 @@ async def init_property_schema() -> None:
                 booking_enabled      BOOLEAN NOT NULL DEFAULT TRUE,
                 onboarding_completed BOOLEAN NOT NULL DEFAULT FALSE,
                 ota_commission_pct   NUMERIC(5,2) NOT NULL DEFAULT 18.00,
+                owner_phone          VARCHAR(40) NOT NULL DEFAULT '',
+                google_review_url    TEXT NOT NULL DEFAULT '',
+                map_url              TEXT NOT NULL DEFAULT '',
+                returning_promo_code VARCHAR(40) NOT NULL DEFAULT '',
                 created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 UNIQUE (organization_id, slug)
             )
@@ -98,6 +102,10 @@ async def init_property_schema() -> None:
                 ADD COLUMN IF NOT EXISTS booking_enabled BOOLEAN NOT NULL DEFAULT TRUE,
                 ADD COLUMN IF NOT EXISTS onboarding_completed BOOLEAN NOT NULL DEFAULT FALSE,
                 ADD COLUMN IF NOT EXISTS ota_commission_pct NUMERIC(5,2) NOT NULL DEFAULT 18.00,
+                ADD COLUMN IF NOT EXISTS owner_phone VARCHAR(40) NOT NULL DEFAULT '',
+                ADD COLUMN IF NOT EXISTS google_review_url TEXT NOT NULL DEFAULT '',
+                ADD COLUMN IF NOT EXISTS map_url TEXT NOT NULL DEFAULT '',
+                ADD COLUMN IF NOT EXISTS returning_promo_code VARCHAR(40) NOT NULL DEFAULT '',
                 ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             """,
             """
@@ -388,6 +396,10 @@ class UpdateSettingsRequest(BaseModel):
     bookingEnabled: bool | None = None
     onboardingCompleted: bool | None = None
     otaCommissionPct: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("45"))
+    ownerPhone: str | None = Field(default=None, max_length=40)
+    googleReviewUrl: str | None = Field(default=None, max_length=500)
+    mapUrl: str | None = Field(default=None, max_length=500)
+    returningPromoCode: str | None = Field(default=None, max_length=40)
 
 
 class RoomTypeCreateRequest(BaseModel):
@@ -503,7 +515,11 @@ async def list_properties(
                        timezone, check_in_time, check_out_time, currency, currency_code, tax_mode,
                        vat_rate, tax_rate_pct, service_charge_pct, city_tax, business_date,
                        channel_sync, auto_assign_hk, booking_enabled, onboarding_completed,
-                       COALESCE(ota_commission_pct, 18.00) AS ota_commission_pct
+                       COALESCE(ota_commission_pct, 18.00) AS ota_commission_pct,
+                       COALESCE(owner_phone, '') AS owner_phone,
+                       COALESCE(google_review_url, '') AS google_review_url,
+                       COALESCE(map_url, '') AS map_url,
+                       COALESCE(returning_promo_code, '') AS returning_promo_code
                 FROM prop.properties
                 WHERE organization_id = :org_id
                 ORDER BY created_at ASC, rooms_count DESC
@@ -543,6 +559,10 @@ async def list_properties(
             "bookingEnabled": bool(r["booking_enabled"]),
             "onboardingCompleted": bool(r["onboarding_completed"]),
             "otaCommissionPct": float(r["ota_commission_pct"] if r["ota_commission_pct"] is not None else 18.0),
+            "ownerPhone": r["owner_phone"] or "",
+            "googleReviewUrl": r["google_review_url"] or "",
+            "mapUrl": r["map_url"] or "",
+            "returningPromoCode": r["returning_promo_code"] or "",
         }
         for r in rows
         if has_wildcard or str(r["id"]) in allowed
@@ -685,7 +705,11 @@ async def update_property_settings(
                     auto_assign_hk = :hk,
                     booking_enabled = COALESCE(:bk, booking_enabled),
                     onboarding_completed = COALESCE(:onb, onboarding_completed),
-                    ota_commission_pct = COALESCE(:ota_pct, ota_commission_pct)
+                    ota_commission_pct = COALESCE(:ota_pct, ota_commission_pct),
+                    owner_phone = COALESCE(:owner_phone, owner_phone),
+                    google_review_url = COALESCE(:review_url, google_review_url),
+                    map_url = COALESCE(:map_url, map_url),
+                    returning_promo_code = COALESCE(:ret_promo, returning_promo_code)
                 WHERE organization_id = :org_id AND (slug = :slug OR CAST(id AS text) = :slug)
                 RETURNING id, slug
                 """
@@ -712,6 +736,10 @@ async def update_property_settings(
                 "bk": body.bookingEnabled,
                 "onb": body.onboardingCompleted,
                 "ota_pct": body.otaCommissionPct,
+                "owner_phone": body.ownerPhone.strip() if body.ownerPhone is not None else None,
+                "review_url": body.googleReviewUrl.strip() if body.googleReviewUrl is not None else None,
+                "map_url": body.mapUrl.strip() if body.mapUrl is not None else None,
+                "ret_promo": body.returningPromoCode.strip().upper() if body.returningPromoCode is not None else None,
                 "org_id": ctx.organization_id,
                 "slug": slug,
             },

@@ -28,6 +28,7 @@ from vorvik_shared.ical import ICalBlockEvent, build_room_ical_feed, parse_ical_
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase2_schema import ensure_phase2_schema
 from vorvik_shared.phase5_schema import ensure_phase5_schema
+from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.pricing import PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
@@ -570,6 +571,7 @@ async def list_reservations(
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
+    await ensure_phase7_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop = await _resolve_property(session, ctx, property_id)
     prop_id = str(prop["id"])
@@ -582,7 +584,9 @@ async def list_reservations(
                        check_in_date, check_out_date, dates_short, dates_full, nights,
                        nightly_rate, tax_amount, paid_amount, total_amount, discount_amount,
                        promo_code, channel, payment_status, booking_status, overview_status,
-                       special_requests, guest_id_type, guest_id_number, guest_nationality
+                       special_requests, guest_id_type, guest_id_number, guest_nationality,
+                       checkin_token, COALESCE(pre_checkin_completed, FALSE) AS pre_checkin_completed,
+                       COALESCE(guest_eta, '') AS guest_eta, COALESCE(vehicle_plate, '') AS vehicle_plate
                 FROM res.reservations
                 WHERE organization_id = :org_id AND property_id = :pid
                 ORDER BY created_at DESC
@@ -619,6 +623,10 @@ async def list_reservations(
             "guestIdType": r["guest_id_type"] or "",
             "guestIdNumber": r["guest_id_number"] or "",
             "guestNationality": r["guest_nationality"] or "",
+            "checkinToken": r["checkin_token"] or "",
+            "preCheckinCompleted": bool(r["pre_checkin_completed"]),
+            "guestEta": r["guest_eta"] or "",
+            "vehiclePlate": r["vehicle_plate"] or "",
         }
         for r in rows
     ]
@@ -2774,3 +2782,262 @@ async def ota_channel_webhook(
     )
     await session.commit()
     return {"received": True, "action": "blocked", "externalUid": ext_uid, "roomNumber": payload.roomNumber}
+
+
+# ---------------------------------------------------------------------------
+# Phase 7 Sprint C: Pre-Arrival Self Check-In (/checkin/[token]) & Stay Receipt (/stay/[token])
+# ---------------------------------------------------------------------------
+class PublicPreCheckinSubmit(BaseModel):
+    guestIdType: str = Field(default="Passport", min_length=2, max_length=32)
+    guestIdNumber: str = Field(min_length=3, max_length=80)
+    guestNationality: str = Field(min_length=2, max_length=80)
+    guestAddress: str = Field(default="", max_length=300)
+    guestEta: str = Field(default="", max_length=32)
+    vehiclePlate: str = Field(default="", max_length=40)
+    specialRequests: str = Field(default="", max_length=500)
+    guestSignature: str = Field(min_length=2, max_length=160)
+
+
+@app.post("/api/v1/reservations/{code}/checkin-link")
+async def generate_reservation_checkin_link(
+    code: str,
+    ctx: TenantContext = Depends(require_permission("reservations:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Mint or return the unguessable guest Pre-Arrival Check-In & Post-Stay Receipt token."""
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT id, code, checkin_token, COALESCE(pre_checkin_completed, FALSE) AS pre_checkin_completed
+                FROM res.reservations
+                WHERE organization_id = :org AND code = :code
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+
+    token = row["checkin_token"]
+    if not token:
+        token = secrets.token_urlsafe(24)
+        await session.execute(
+            text("UPDATE res.reservations SET checkin_token = :tok WHERE id = :id"),
+            {"tok": token, "id": str(row["id"])},
+        )
+        await session.commit()
+
+    return {
+        "reservationCode": row["code"],
+        "checkinToken": token,
+        "checkinUrl": f"https://vorwik.com/checkin/{token}",
+        "stayUrl": f"https://vorwik.com/stay/{token}",
+        "preCheckinCompleted": bool(row["pre_checkin_completed"]),
+    }
+
+
+@app.get("/api/v1/public/checkin/{token}")
+async def public_get_pre_checkin(
+    token: str,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Public pre-arrival registration view (never returns already-stored passport numbers)."""
+    await ensure_phase7_schema(session)
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT r.code, r.guest_name, r.room_type, r.room_number,
+                       r.check_in_date, r.check_out_date, r.nights, r.guests_label,
+                       r.booking_status, COALESCE(r.pre_checkin_completed, FALSE) AS pre_checkin_completed,
+                       COALESCE(r.guest_eta, '') AS guest_eta,
+                       COALESCE(r.special_requests, '') AS special_requests,
+                       p.name AS property_name, p.city, p.country, p.check_in_time, p.check_out_time,
+                       COALESCE(p.map_url, '') AS map_url
+                FROM res.reservations r
+                JOIN prop.properties p ON p.id = r.property_id
+                WHERE r.checkin_token = :tok
+                """
+            ),
+            {"tok": token},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Check-in link is invalid or expired")
+    if row["booking_status"] in ("Cancelled", "No-Show"):
+        raise HTTPException(status_code=410, detail="This reservation is no longer active")
+    return {
+        "reservationCode": row["code"],
+        "guestName": row["guest_name"],
+        "roomType": row["room_type"],
+        "checkInDate": row["check_in_date"].isoformat() if row["check_in_date"] else "",
+        "checkOutDate": row["check_out_date"].isoformat() if row["check_out_date"] else "",
+        "nights": int(row["nights"] or 1),
+        "guestsLabel": row["guests_label"] or "2 Adults",
+        "bookingStatus": row["booking_status"],
+        "preCheckinCompleted": bool(row["pre_checkin_completed"]),
+        "guestEta": row["guest_eta"] or "",
+        "specialRequests": row["special_requests"] or "",
+        "propertyName": row["property_name"],
+        "city": row["city"] or "",
+        "country": row["country"] or "",
+        "checkInTime": row["check_in_time"] or "15:00",
+        "checkOutTime": row["check_out_time"] or "11:00",
+        "mapUrl": row["map_url"] or "",
+    }
+
+
+@app.post("/api/v1/public/checkin/{token}")
+async def public_submit_pre_checkin(
+    token: str,
+    body: PublicPreCheckinSubmit,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Public pre-arrival check-in submission (writes legal ID, nationality, ETA & signature)."""
+    await ensure_phase7_schema(session)
+    allowed = await check_rate_limit(f"rl:precheckin:{_client_ip(request)}", max_requests=20, window_seconds=60)
+    if not allowed:
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait a minute.")
+
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT id, organization_id, property_id, code, booking_status
+                FROM res.reservations
+                WHERE checkin_token = :tok
+                """
+            ),
+            {"tok": token},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Check-in link is invalid or expired")
+    if row["booking_status"] in ("Cancelled", "No-Show", "Checked Out"):
+        raise HTTPException(status_code=409, detail="Pre-arrival check-in is closed for this reservation")
+
+    org_id = str(row["organization_id"])
+    await set_tenant_rls_context(session, org_id)
+
+    await session.execute(
+        text(
+            """
+            UPDATE res.reservations
+            SET guest_id_type = :idt,
+                guest_id_number = :idn,
+                guest_nationality = :nat,
+                guest_address = :addr,
+                guest_eta = :eta,
+                vehicle_plate = :veh,
+                special_requests = CASE WHEN :req != '' THEN :req ELSE special_requests END,
+                guest_signature = :sig,
+                pre_checkin_completed = TRUE,
+                pre_checkin_at = NOW()
+            WHERE id = :id
+            """
+        ),
+        {
+            "idt": body.guestIdType.strip(),
+            "idn": body.guestIdNumber.strip(),
+            "nat": body.guestNationality.strip(),
+            "addr": body.guestAddress.strip(),
+            "eta": body.guestEta.strip(),
+            "veh": body.vehiclePlate.strip().upper(),
+            "req": body.specialRequests.strip(),
+            "sig": body.guestSignature.strip(),
+            "id": str(row["id"]),
+        },
+    )
+    if body.guestEta.strip():
+        try:
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        """
+                        UPDATE ops.front_desk_items
+                        SET eta_or_time = :eta
+                        WHERE organization_id = :org AND code = :code
+                        """
+                    ),
+                    {"eta": f"ETA {body.guestEta.strip()}", "org": org_id, "code": row["code"]},
+                )
+        except Exception:
+            pass
+
+    await record_audit_log(
+        session,
+        organization_id=org_id,
+        actor_id=None,
+        actor_email="guest-self-checkin",
+        actor_role="Guest",
+        property_id=str(row["property_id"]),
+        action="reservation.pre_checkin_completed",
+        entity_ref=row["code"],
+        metadata={"idType": body.guestIdType.strip(), "nationality": body.guestNationality.strip(), "eta": body.guestEta.strip()},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {
+        "status": "completed",
+        "reservationCode": row["code"],
+        "preCheckinCompleted": True,
+        "message": "Pre-arrival check-in completed. Present your ID briefly at reception for 5-second key handover.",
+    }
+
+
+@app.get("/api/v1/public/stay/{token}")
+async def public_get_stay_receipt_and_review(
+    token: str,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Public post-checkout digital stay receipt + 5-Star Google Review Booster + Returning Guest Promo."""
+    await ensure_phase7_schema(session)
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT r.code, r.guest_name, r.room_type, r.room_number,
+                       r.check_in_date, r.check_out_date, r.nights,
+                       COALESCE(NULLIF(r.total_amount, 0), r.nightly_rate * r.nights + r.tax_amount) AS total_amount,
+                       r.paid_amount, r.booking_status,
+                       p.slug AS property_slug, p.name AS property_name, p.city, p.country,
+                       p.currency_code, COALESCE(p.google_review_url, '') AS google_review_url,
+                       COALESCE(p.map_url, '') AS map_url,
+                       COALESCE(p.returning_promo_code, '') AS returning_promo_code
+                FROM res.reservations r
+                JOIN prop.properties p ON p.id = r.property_id
+                WHERE r.checkin_token = :tok
+                """
+            ),
+            {"tok": token},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Stay summary link not found")
+    return {
+        "reservationCode": row["code"],
+        "guestName": row["guest_name"],
+        "roomType": row["room_type"],
+        "roomNumber": row["room_number"],
+        "checkInDate": row["check_in_date"].isoformat() if row["check_in_date"] else "",
+        "checkOutDate": row["check_out_date"].isoformat() if row["check_out_date"] else "",
+        "nights": int(row["nights"] or 1),
+        "totalAmount": round(float(row["total_amount"] or 0), 2),
+        "paidAmount": round(float(row["paid_amount"] or 0), 2),
+        "currencyCode": row["currency_code"] or "USD",
+        "bookingStatus": row["booking_status"],
+        "propertySlug": row["property_slug"],
+        "propertyName": row["property_name"],
+        "city": row["city"] or "",
+        "country": row["country"] or "",
+        "googleReviewUrl": row["google_review_url"] or "",
+        "mapUrl": row["map_url"] or "",
+        "returningPromoCode": row["returning_promo_code"] or "",
+        "rebookUrl": f"https://vorwik.com/book/{row['property_slug']}"
+        + (f"?promo={row['returning_promo_code']}" if row["returning_promo_code"] else ""),
+    }

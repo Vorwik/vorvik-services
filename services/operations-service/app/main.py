@@ -15,14 +15,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.audit import record_audit_log
-from vorvik_shared.cache import cache_delete_prefix
+from vorvik_shared.cache import cache_delete_prefix, check_rate_limit
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import to_money, write_outbox_event
-from vorvik_shared.entitlements import require_feature
+from vorvik_shared.entitlements import get_org_entitlements, require_feature
 from vorvik_shared.events import claim_event_once, run_event_consumer
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase2_schema import ensure_phase2_schema
 from vorvik_shared.phase3_schema import ensure_phase3_schema
+from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
 logger = logging.getLogger("vorvik.operations")
@@ -287,6 +288,7 @@ async def list_front_desk(
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
+    await ensure_phase7_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop_id = await _resolve_property_id(session, ctx, property_id)
     rows = (
@@ -302,6 +304,8 @@ async def list_front_desk(
                        f.eta_or_time, f.balance, f.queue,
                        res.email, res.phone, res.check_in_date, res.check_out_date,
                        res.guest_id_type, res.guest_id_number, res.guest_nationality, res.guest_address,
+                       res.checkin_token, COALESCE(res.pre_checkin_completed, FALSE) AS pre_checkin_completed,
+                       COALESCE(res.guest_eta, '') AS guest_eta, COALESCE(res.vehicle_plate, '') AS vehicle_plate,
                        COALESCE(g.vip_flag, FALSE) AS vip_flag,
                        COALESCE(g.do_not_rent, FALSE) AS do_not_rent,
                        COALESCE(g.dnr_reason, '') AS dnr_reason
@@ -338,6 +342,10 @@ async def list_front_desk(
             "guestIdNumber": r["guest_id_number"] or "",
             "guestNationality": r["guest_nationality"] or "",
             "guestAddress": r["guest_address"] or "",
+            "checkinToken": r["checkin_token"] or "",
+            "preCheckinCompleted": bool(r["pre_checkin_completed"]),
+            "guestEta": r["guest_eta"] or "",
+            "vehiclePlate": r["vehicle_plate"] or "",
             "vipFlag": bool(r["vip_flag"]),
             "doNotRent": bool(r["do_not_rent"]),
             "dnrReason": r["dnr_reason"] or "",
@@ -1963,4 +1971,558 @@ async def close_cash_shift(
         "cashCollected": float(shift["cash_collected"]),
         "cardPosCollected": float(shift["card_pos_collected"]),
         "bankTransferCollected": float(shift["bank_transfer_collected"]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 7 Sprint D: In-Room QR Digital Concierge & Upsell Menu
+# ---------------------------------------------------------------------------
+class ConciergeItemCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=140)
+    description: str = Field(default="", max_length=400)
+    category: str = Field(default="upsell")  # upsell | housekeeping | front_desk | transport
+    price: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+
+
+class PublicConciergeRequestCreate(BaseModel):
+    guestLastName: str = Field(min_length=2, max_length=80)
+    itemId: str
+    quantity: int = Field(default=1, ge=1, le=20)
+    notes: str = Field(default="", max_length=400)
+
+
+class ConciergeRequestAction(BaseModel):
+    status: str = Field(default="Completed")  # In Progress | Completed | Declined
+    postToFolio: bool = Field(default=False)
+
+
+async def _ensure_default_concierge_items(session: AsyncSession, org_id: str, prop_id: str) -> None:
+    cnt = int(
+        (
+            await session.execute(
+                text(
+                    "SELECT COUNT(*) FROM ops.concierge_items "
+                    "WHERE organization_id = :org AND property_id = :pid"
+                ),
+                {"org": org_id, "pid": prop_id},
+            )
+        ).scalar()
+        or 0
+    )
+    if cnt > 0:
+        return
+    defaults = [
+        ("Late Check-Out (2:00 PM)", "Relax longer in your room subject to availability.", "upsell", Decimal("25.00"), 1),
+        ("Breakfast in Room", "Freshly prepared morning breakfast delivered to your door.", "upsell", Decimal("18.00"), 2),
+        ("Airport Transfer / Private Car", "Chauffeur pickup or local tuk-tuk arranged by reception.", "transport", Decimal("35.00"), 3),
+        ("Extra Towels & Pillows", "Complimentary fresh bath towels or extra pillows.", "housekeeping", Decimal("0.00"), 4),
+        ("Room Cleaning / Fresh Linen", "Request immediate housekeeping service.", "housekeeping", Decimal("0.00"), 5),
+        ("Laundry Pickup", "Same-day wash & press pickup from your room.", "upsell", Decimal("12.00"), 6),
+    ]
+    for name, desc, cat, price, order in defaults:
+        await session.execute(
+            text(
+                """
+                INSERT INTO ops.concierge_items (
+                    organization_id, property_id, name, description, category, price, is_active, sort_order
+                )
+                VALUES (:org, :pid, :nm, :desc, :cat, :pr, TRUE, :ord)
+                """
+            ),
+            {"org": org_id, "pid": prop_id, "nm": name, "desc": desc, "cat": cat, "pr": price, "ord": order},
+        )
+    await session.commit()
+
+
+@app.get("/api/v1/concierge/menu")
+async def list_concierge_menu(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+    await _ensure_default_concierge_items(session, ctx.organization_id, prop_id)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, name, description, category, price, is_active, sort_order
+                FROM ops.concierge_items
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                ORDER BY sort_order ASC, created_at ASC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    return [
+        {
+            "id": str(r["id"]),
+            "name": r["name"],
+            "description": r["description"] or "",
+            "category": r["category"],
+            "price": float(r["price"] or 0),
+            "isActive": bool(r["is_active"]),
+        }
+        for r in rows
+    ]
+
+
+@app.post("/api/v1/concierge/menu", status_code=status.HTTP_201_CREATED)
+async def create_concierge_item(
+    body: ConciergeItemCreate,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("property:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "qr_concierge")
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+    item_id = str(uuid4())
+    await session.execute(
+        text(
+            """
+            INSERT INTO ops.concierge_items (
+                id, organization_id, property_id, name, description, category, price, is_active, sort_order
+            )
+            VALUES (:id, :org, :pid, :nm, :desc, :cat, :pr, TRUE, 20)
+            """
+        ),
+        {
+            "id": item_id,
+            "org": ctx.organization_id,
+            "pid": prop_id,
+            "nm": body.name.strip(),
+            "desc": body.description.strip(),
+            "cat": body.category.strip().lower(),
+            "pr": to_money(body.price),
+        },
+    )
+    await session.commit()
+    return {
+        "id": item_id,
+        "name": body.name.strip(),
+        "description": body.description.strip(),
+        "category": body.category.strip().lower(),
+        "price": float(to_money(body.price)),
+        "isActive": True,
+    }
+
+
+@app.delete("/api/v1/concierge/menu/{item_id}")
+async def delete_concierge_item(
+    item_id: str,
+    ctx: TenantContext = Depends(require_permission("property:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await session.execute(
+        text("UPDATE ops.concierge_items SET is_active = FALSE WHERE id = :id AND organization_id = :org"),
+        {"id": item_id, "org": ctx.organization_id},
+    )
+    await session.commit()
+    return {"deleted": True, "id": item_id}
+
+
+@app.get("/api/v1/concierge/requests")
+async def list_concierge_requests(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, reservation_code, room_number, guest_name, item_name, category,
+                       quantity, unit_price, total_price, notes, status, posted_to_folio,
+                       handled_by, created_at
+                FROM ops.concierge_requests
+                WHERE organization_id = :org AND property_id = :pid
+                ORDER BY CASE WHEN status = 'Pending' THEN 0 WHEN status = 'In Progress' THEN 1 ELSE 2 END,
+                         created_at DESC
+                LIMIT 50
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    return [
+        {
+            "id": str(r["id"]),
+            "reservationCode": r["reservation_code"] or "",
+            "roomNumber": r["room_number"],
+            "guestName": r["guest_name"],
+            "itemName": r["item_name"],
+            "category": r["category"],
+            "quantity": int(r["quantity"] or 1),
+            "unitPrice": float(r["unit_price"] or 0),
+            "totalPrice": float(r["total_price"] or 0),
+            "notes": r["notes"] or "",
+            "status": r["status"],
+            "postedToFolio": bool(r["posted_to_folio"]),
+            "handledBy": r["handled_by"] or "",
+            "createdAt": r["created_at"].isoformat() if r["created_at"] else "",
+        }
+        for r in rows
+    ]
+
+
+@app.post("/api/v1/concierge/requests/{req_id}/action")
+async def action_concierge_request(
+    req_id: str,
+    body: ConciergeRequestAction,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("operations:front_desk")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Accept/Complete/Decline a guest QR request and optionally post paid upsell to Folio Window 2."""
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    req_row = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, reservation_code, room_number, guest_name,
+                       item_name, quantity, total_price, status, posted_to_folio
+                FROM ops.concierge_requests
+                WHERE id = :id AND organization_id = :org
+                """
+            ),
+            {"id": req_id, "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not req_row:
+        raise HTTPException(status_code=404, detail="Concierge request not found")
+
+    posted_now = bool(req_row["posted_to_folio"])
+    folio_code: str | None = None
+    total_amt = to_money(req_row["total_price"] or 0)
+
+    if body.postToFolio and not posted_now and total_amt > Decimal("0") and req_row["reservation_code"]:
+        folio = (
+            await session.execute(
+                text(
+                    """
+                    SELECT id, code, currency
+                    FROM bil.folios
+                    WHERE organization_id = :org AND reservation_id = :rc
+                    ORDER BY created_at DESC LIMIT 1
+                    """
+                ),
+                {"org": ctx.organization_id, "rc": req_row["reservation_code"]},
+            )
+        ).mappings().first()
+        if folio:
+            folio_id = str(folio["id"])
+            folio_code = folio["code"]
+            label = f"QR Concierge: {req_row['item_name']}" + (f" x{req_row['quantity']}" if int(req_row["quantity"] or 1) > 1 else "")
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO bil.folio_items (
+                        id, organization_id, folio_id, label, amount, currency,
+                        is_credit, window_no, category, charge_date, tax_amount, posted_by
+                    )
+                    VALUES (
+                        :id, :org, :fid, :lbl, :amt, :cur,
+                        FALSE, 2, 'upsell', CURRENT_DATE, 0, :by
+                    )
+                    """
+                ),
+                {
+                    "id": str(uuid4()),
+                    "org": ctx.organization_id,
+                    "fid": folio_id,
+                    "lbl": label,
+                    "amt": total_amt,
+                    "cur": folio["currency"] or "USD",
+                    "by": ctx.email,
+                },
+            )
+            # Recalculate folio totals cleanly
+            sums = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT
+                            COALESCE(SUM(amount) FILTER (WHERE is_credit = FALSE AND is_voided = FALSE), 0) AS charges,
+                            COALESCE(SUM(amount) FILTER (WHERE is_credit = TRUE AND is_voided = FALSE), 0) AS credits
+                        FROM bil.folio_items
+                        WHERE folio_id = :fid
+                        """
+                    ),
+                    {"fid": folio_id},
+                )
+            ).mappings().first()
+            tot_c = to_money(sums["charges"] or 0)
+            tot_cr = to_money(sums["credits"] or 0)
+            bal = max(Decimal("0.00"), tot_c - tot_cr)
+            f_status = "Settled" if bal <= Decimal("0.00") else ("Partial" if tot_cr > Decimal("0.00") else "Open")
+            await session.execute(
+                text("UPDATE bil.folios SET total_amount = :tot, balance_amount = :bal, status = :st WHERE id = :fid"),
+                {"tot": tot_c, "bal": bal, "st": f_status, "fid": folio_id},
+            )
+            await session.execute(
+                text("UPDATE ops.front_desk_items SET balance = :bal WHERE organization_id = :org AND code = :rc"),
+                {"bal": bal, "org": ctx.organization_id, "rc": req_row["reservation_code"]},
+            )
+            posted_now = True
+
+    await session.execute(
+        text(
+            """
+            UPDATE ops.concierge_requests
+            SET status = :st, posted_to_folio = :pf, handled_by = :by, updated_at = NOW()
+            WHERE id = :id
+            """
+        ),
+        {"st": body.status, "pf": posted_now, "by": ctx.email, "id": req_id},
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(req_row["property_id"]),
+        action="concierge.request_updated",
+        entity_ref=req_row["room_number"],
+        metadata={"item": req_row["item_name"], "status": body.status, "postedToFolio": posted_now, "folioCode": folio_code},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"id": req_id, "status": body.status, "postedToFolio": posted_now, "folioCode": folio_code}
+
+
+@app.get("/api/v1/public/room-menu/{slug}/{room_number}")
+async def public_get_room_concierge_menu(
+    slug: str,
+    room_number: str,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Public In-Room QR Digital Concierge landing payload (no login required)."""
+    await ensure_phase7_schema(session)
+    prop = (
+        await session.execute(
+            text(
+                """
+                SELECT id, organization_id, slug, name, city, country, currency_code, check_out_time
+                FROM prop.properties
+                WHERE slug = :slug
+                LIMIT 1
+                """
+            ),
+            {"slug": slug},
+        )
+    ).mappings().first()
+    if not prop:
+        raise HTTPException(status_code=404, detail="Property not found")
+
+    org_id = str(prop["organization_id"])
+    prop_id = str(prop["id"])
+    ent = await get_org_entitlements(session, org_id)
+    if ent["status"] == "Suspended" or not ent["features"].get("qr_concierge", False):
+        raise HTTPException(status_code=402, detail="In-Room QR Concierge is not enabled on this property's plan.")
+
+    await set_tenant_rls_context(session, org_id)
+    await _ensure_default_concierge_items(session, org_id, prop_id)
+    await set_tenant_rls_context(session, org_id)
+
+    items = (
+        await session.execute(
+            text(
+                """
+                SELECT id, name, description, category, price
+                FROM ops.concierge_items
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                ORDER BY sort_order ASC, created_at ASC
+                """
+            ),
+            {"org": org_id, "pid": prop_id},
+        )
+    ).mappings().all()
+
+    return {
+        "propertyName": prop["name"],
+        "propertySlug": prop["slug"],
+        "city": prop["city"] or "",
+        "country": prop["country"] or "",
+        "currencyCode": prop["currency_code"] or "USD",
+        "checkOutTime": prop["check_out_time"] or "11:00",
+        "roomNumber": room_number,
+        "items": [
+            {
+                "id": str(i["id"]),
+                "name": i["name"],
+                "description": i["description"] or "",
+                "category": i["category"],
+                "price": float(i["price"] or 0),
+            }
+            for i in items
+        ],
+    }
+
+
+@app.post("/api/v1/public/room-menu/{slug}/{room_number}/request", status_code=status.HTTP_201_CREATED)
+async def public_submit_room_concierge_request(
+    slug: str,
+    room_number: str,
+    body: PublicConciergeRequestCreate,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Verified In-Room QR guest request (checks active Checked-In stay + guest last name to prevent spoofing)."""
+    await ensure_phase7_schema(session)
+    allowed = await check_rate_limit(f"rl:qrmenu:{_client_ip(request)}", max_requests=25, window_seconds=60)
+    if not allowed:
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait a moment.")
+
+    prop = (
+        await session.execute(
+            text("SELECT id, organization_id, slug, name, currency_code FROM prop.properties WHERE slug = :slug LIMIT 1"),
+            {"slug": slug},
+        )
+    ).mappings().first()
+    if not prop:
+        raise HTTPException(status_code=404, detail="Property not found")
+
+    org_id = str(prop["organization_id"])
+    prop_id = str(prop["id"])
+    await set_tenant_rls_context(session, org_id)
+
+    # Verify an active Checked-In stay exists in this room AND guest last name matches
+    norm_rm = room_number.strip().lower()
+    active_stay = (
+        await session.execute(
+            text(
+                """
+                SELECT id, code, guest_name, room_number
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid
+                  AND booking_status = 'Checked In'
+                  AND (LOWER(room_number) = :rm OR LOWER(REPLACE(room_number, ' ', '')) = LOWER(REPLACE(:rm, ' ', '')))
+                ORDER BY checked_in_at DESC NULLS LAST, created_at DESC
+                LIMIT 1
+                """
+            ),
+            {"org": org_id, "pid": prop_id, "rm": norm_rm},
+        )
+    ).mappings().first()
+    if not active_stay:
+        raise HTTPException(
+            status_code=403,
+            detail="This room does not currently have an active checked-in stay. Please contact Reception.",
+        )
+
+    entered_last = body.guestLastName.strip().lower()
+    guest_tokens = [t.lower() for t in (active_stay["guest_name"] or "").replace(",", " ").split() if t]
+    if not guest_tokens or (entered_last not in guest_tokens and entered_last not in (active_stay["guest_name"] or "").lower()):
+        raise HTTPException(
+            status_code=403,
+            detail="Guest last name does not match the registered occupant of this room.",
+        )
+
+    item = (
+        await session.execute(
+            text(
+                """
+                SELECT id, name, category, price
+                FROM ops.concierge_items
+                WHERE id = :iid AND organization_id = :org AND property_id = :pid AND is_active = TRUE
+                """
+            ),
+            {"iid": body.itemId, "org": org_id, "pid": prop_id},
+        )
+    ).mappings().first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Menu item not found")
+
+    unit_price = to_money(item["price"] or 0)
+    total_price = to_money(unit_price * body.quantity)
+    req_id = str(uuid4())
+    await session.execute(
+        text(
+            """
+            INSERT INTO ops.concierge_requests (
+                id, organization_id, property_id, reservation_id, reservation_code,
+                room_number, guest_name, item_id, item_name, category,
+                quantity, unit_price, total_price, notes, status
+            )
+            VALUES (
+                :id, :org, :pid, :rid, :rc,
+                :rm, :gn, :iid, :inm, :cat,
+                :qty, :up, :tp, :notes, 'Pending'
+            )
+            """
+        ),
+        {
+            "id": req_id,
+            "org": org_id,
+            "pid": prop_id,
+            "rid": str(active_stay["id"]),
+            "rc": active_stay["code"],
+            "rm": active_stay["room_number"],
+            "gn": active_stay["guest_name"],
+            "iid": str(item["id"]),
+            "inm": item["name"],
+            "cat": item["category"],
+            "qty": body.quantity,
+            "up": unit_price,
+            "tp": total_price,
+            "notes": body.notes.strip(),
+        },
+    )
+
+    # Auto-queue Housekeeping task if category == 'housekeeping'
+    hk_code: str | None = None
+    if item["category"] == "housekeeping":
+        try:
+            async with session.begin_nested():
+                seq = (await session.execute(text("SELECT nextval('ops.housekeeping_code_seq')"))).scalar()
+                hk_code = f"HK-{seq}"
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO ops.housekeeping_tasks (
+                            organization_id, property_id, code, room, task_type, subtitle,
+                            priority, assigned_staff, status, queue
+                        )
+                        VALUES (
+                            :org, :pid, :code, :rm, :tt, :sub,
+                            'High', NULL, 'Dirty', 'cleaning'
+                        )
+                        """
+                    ),
+                    {
+                        "org": org_id,
+                        "pid": prop_id,
+                        "code": hk_code,
+                        "rm": active_stay["room_number"],
+                        "tt": f"QR Guest: {item['name']}",
+                        "sub": f"{active_stay['guest_name']} · {body.notes.strip() or 'Requested via in-room QR'}",
+                    },
+                )
+        except Exception:
+            hk_code = None
+
+    await session.commit()
+    return {
+        "id": req_id,
+        "status": "Pending",
+        "roomNumber": active_stay["room_number"],
+        "itemName": item["name"],
+        "quantity": body.quantity,
+        "totalPrice": float(total_price),
+        "currencyCode": prop["currency_code"] or "USD",
+        "autoHousekeepingTask": hk_code,
+        "message": f"Request sent to {prop['name']} team! Our staff will attend to {active_stay['room_number']} shortly.",
     }
