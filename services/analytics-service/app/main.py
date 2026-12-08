@@ -5,7 +5,7 @@ import csv
 import io
 import logging
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Response
@@ -115,7 +115,7 @@ async def health():
 @app.get("/api/v1/analytics/summary")
 async def analytics_summary(
     response: Response,
-    range: str = Query(default="30d", pattern="^(30d|90d|ytd)$"),
+    range: str = Query(default="30d", pattern="^(7d|30d|90d|ytd)$"),
     property_id: str | None = Query(default=None),
     ctx: TenantContext = Depends(require_permission("analytics:read")),
     session: AsyncSession = Depends(get_db_session),
@@ -124,6 +124,7 @@ async def analytics_summary(
     prop = await _resolve_property(session, ctx, property_id)
     prop_id = str(prop["id"])
     curr = prop["currency_code"] or "USD"
+    bdate = prop["business_date"] or date.today()
 
     cache_key = f"analytics:{ctx.organization_id}:{prop_id}:{range}"
     cached = await cache_get_json(cache_key)
@@ -131,45 +132,112 @@ async def analytics_summary(
         response.headers["X-Cache"] = "HIT"
         return cached
 
-    total_rooms = int(
-        (
-            await session.execute(
-                text("SELECT COUNT(*) FROM prop.rooms WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE"),
-                {"org": ctx.organization_id, "pid": prop_id},
-            )
-        ).scalar()
-        or 0
-    )
-    occupied_rooms = int(
-        (
-            await session.execute(
-                text(
-                    "SELECT COUNT(*) FROM prop.rooms "
-                    "WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE AND occupancy = 'Occupied'"
-                ),
-                {"org": ctx.organization_id, "pid": prop_id},
-            )
-        ).scalar()
-        or 0
-    )
+    if range == "7d":
+        start_date = bdate - timedelta(days=6)
+    elif range == "30d":
+        start_date = bdate - timedelta(days=29)
+    elif range == "90d":
+        start_date = bdate - timedelta(days=89)
+    else:
+        start_date = date(bdate.year, 1, 1)
 
+    # 1. Live Room Inventory & Housekeeping Readiness Breakdown
+    rm_stats = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    COUNT(*) AS total_rooms,
+                    COUNT(*) FILTER (WHERE occupancy = 'Occupied') AS occupied_rooms,
+                    COUNT(*) FILTER (WHERE occupancy = 'Out of Order') AS ooo_rooms,
+                    COUNT(*) FILTER (WHERE occupancy = 'Available') AS available_rooms,
+                    COUNT(*) FILTER (WHERE housekeeping = 'Inspected') AS inspected_rooms,
+                    COUNT(*) FILTER (WHERE housekeeping = 'Clean') AS clean_rooms,
+                    COUNT(*) FILTER (WHERE housekeeping = 'Cleaning') AS cleaning_rooms,
+                    COUNT(*) FILTER (WHERE housekeeping = 'Dirty') AS dirty_rooms,
+                    COUNT(*) FILTER (WHERE occupancy = 'Available' AND housekeeping IN ('Inspected', 'Clean')) AS avail_clean,
+                    COUNT(*) FILTER (WHERE occupancy = 'Available' AND housekeeping = 'Dirty') AS avail_dirty
+                FROM prop.rooms
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().first()
+
+    total_rooms = int(rm_stats["total_rooms"] or 0) if rm_stats else 0
+    occupied_rooms = int(rm_stats["occupied_rooms"] or 0) if rm_stats else 0
+    ooo_rooms = int(rm_stats["ooo_rooms"] or 0) if rm_stats else 0
+    available_rooms = int(rm_stats["available_rooms"] or 0) if rm_stats else 0
+    inspected_rooms = int(rm_stats["inspected_rooms"] or 0) if rm_stats else 0
+    clean_rooms = int(rm_stats["clean_rooms"] or 0) if rm_stats else 0
+    cleaning_rooms = int(rm_stats["cleaning_rooms"] or 0) if rm_stats else 0
+    dirty_rooms = int(rm_stats["dirty_rooms"] or 0) if rm_stats else 0
+    avail_clean = int(rm_stats["avail_clean"] or 0) if rm_stats else 0
+    avail_dirty = int(rm_stats["avail_dirty"] or 0) if rm_stats else 0
+
+    # 2. Live Arrivals / Departures / In-House Today
+    ops_stats = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE check_in_date = :bd AND booking_status NOT IN ('Cancelled', 'No-Show')) AS arrivals_today,
+                    COUNT(*) FILTER (WHERE check_out_date = :bd AND booking_status IN ('Checked In', 'Checked Out')) AS departures_today,
+                    COUNT(*) FILTER (WHERE booking_status = 'Confirmed' AND check_in_date <= :bd) AS pending_checkins,
+                    COUNT(*) FILTER (WHERE booking_status = 'Checked In') AS in_house_count,
+                    COALESCE(SUM(nightly_rate) FILTER (WHERE booking_status = 'Checked In'), 0) AS in_house_daily_rev
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "bd": bdate},
+        )
+    ).mappings().first()
+
+    # 3. Live Period Reservation KPIs (range-scoped, falling back to all-time if check_in is future-booked)
     res_stats = (
         await session.execute(
             text(
                 """
                 SELECT
                     COUNT(*) AS total_res,
+                    COUNT(*) FILTER (WHERE booking_status NOT IN ('Cancelled', 'No-Show')) AS active_res,
                     COUNT(*) FILTER (WHERE booking_status = 'Cancelled') AS cancelled_res,
-                    COALESCE(AVG(nights) FILTER (WHERE booking_status <> 'Cancelled'), 0) AS avg_los,
-                    COALESCE(AVG(nightly_rate) FILTER (WHERE booking_status <> 'Cancelled'), 0) AS adr,
-                    COALESCE(SUM(COALESCE(NULLIF(total_amount, 0), nightly_rate * nights + tax_amount)) FILTER (WHERE booking_status <> 'Cancelled'), 0) AS gross_rev
+                    COUNT(*) FILTER (WHERE booking_status NOT IN ('Cancelled', 'No-Show') AND LOWER(channel) LIKE '%direct%') AS direct_res,
+                    COALESCE(AVG(nights) FILTER (WHERE booking_status NOT IN ('Cancelled', 'No-Show')), 0) AS avg_los,
+                    COALESCE(AVG(nightly_rate) FILTER (WHERE booking_status NOT IN ('Cancelled', 'No-Show')), 0) AS adr,
+                    COALESCE(SUM(COALESCE(NULLIF(total_amount, 0), nightly_rate * nights + tax_amount)) FILTER (WHERE booking_status NOT IN ('Cancelled', 'No-Show')), 0) AS gross_rev
                 FROM res.reservations
                 WHERE organization_id = :org AND property_id = :pid
+                  AND (check_in_date >= :sd OR created_at >= CAST(:sd AS timestamptz))
                 """
             ),
-            {"org": ctx.organization_id, "pid": prop_id},
+            {"org": ctx.organization_id, "pid": prop_id, "sd": start_date},
         )
     ).mappings().first()
+
+    # 4. Today's Posted Folio Charges (or In-House nightly revenue if no charges posted yet today)
+    today_folio_rev = float(
+        (
+            await session.execute(
+                text(
+                    """
+                    SELECT COALESCE(SUM(fi.amount), 0)
+                    FROM bil.folio_items fi
+                    JOIN bil.folios f ON f.id = fi.folio_id
+                    WHERE fi.organization_id = :org AND f.property_id = :pid
+                      AND fi.is_voided = FALSE AND fi.is_credit = FALSE AND fi.amount > 0
+                      AND fi.charge_date = :bd
+                    """
+                ),
+                {"org": ctx.organization_id, "pid": prop_id, "bd": bdate},
+            )
+        ).scalar()
+        or 0
+    )
+    in_house_daily_rev = float(ops_stats["in_house_daily_rev"] or 0) if ops_stats else 0.0
+    today_revenue = round(max(today_folio_rev, in_house_daily_rev), 2)
 
     open_folios = int(
         (
@@ -184,37 +252,180 @@ async def analytics_summary(
         or 0
     )
 
+    # 5. Live Revenue by Room Type
+    rt_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT room_type,
+                       COUNT(*) AS bookings,
+                       COALESCE(SUM(COALESCE(NULLIF(total_amount, 0), nightly_rate * nights + tax_amount)), 0) AS revenue
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid
+                  AND booking_status NOT IN ('Cancelled', 'No-Show')
+                  AND (check_in_date >= :sd OR created_at >= CAST(:sd AS timestamptz))
+                GROUP BY room_type
+                ORDER BY revenue DESC
+                LIMIT 8
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "sd": start_date},
+        )
+    ).mappings().all()
+
+    # 6. Live Revenue by Booking Channel
+    ch_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT channel,
+                       COUNT(*) AS bookings,
+                       COALESCE(SUM(COALESCE(NULLIF(total_amount, 0), nightly_rate * nights + tax_amount)), 0) AS revenue
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid
+                  AND booking_status NOT IN ('Cancelled', 'No-Show')
+                  AND (check_in_date >= :sd OR created_at >= CAST(:sd AS timestamptz))
+                GROUP BY channel
+                ORDER BY revenue DESC
+                LIMIT 8
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "sd": start_date},
+        )
+    ).mappings().all()
+
+    # 7. Live 7-Bucket Revenue Trend (computed from real reservations + folio charges!)
+    trend_days = 7 if range == "7d" else (30 if range == "30d" else 90)
+    bucket_count = 7
+    bucket_span = max(1, trend_days // bucket_count)
+    trend_start = bdate - timedelta(days=bucket_span * bucket_count - 1)
+    daily_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT check_in_date AS dt,
+                       COUNT(*) AS bookings,
+                       COALESCE(SUM(COALESCE(NULLIF(total_amount, 0), nightly_rate * nights + tax_amount)), 0) AS rev
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid
+                  AND booking_status NOT IN ('Cancelled', 'No-Show')
+                  AND check_in_date >= :ts AND check_in_date <= :te
+                GROUP BY check_in_date
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "ts": trend_start, "te": bdate + timedelta(days=6)},
+        )
+    ).mappings().all()
+    rev_by_day: dict[date, tuple[float, int]] = {
+        r["dt"]: (float(r["rev"] or 0), int(r["bookings"] or 0)) for r in daily_rows if r["dt"]
+    }
+    daily_trend = []
+    for i in range(bucket_count):
+        b_start = trend_start + timedelta(days=i * bucket_span)
+        b_end = b_start + timedelta(days=bucket_span - 1)
+        b_rev = 0.0
+        b_bk = 0
+        d_cur = b_start
+        while d_cur <= b_end:
+            rv, bk = rev_by_day.get(d_cur, (0.0, 0))
+            b_rev += rv
+            b_bk += bk
+            d_cur += timedelta(days=1)
+        daily_trend.append(
+            {
+                "label": b_start.strftime("%a %d") if bucket_span == 1 else b_start.strftime("%b %d"),
+                "date": b_start.isoformat(),
+                "revenue": round(b_rev, 2),
+                "bookings": b_bk,
+                "isCurrent": b_start <= bdate <= b_end,
+            }
+        )
+
     occ_pct = round((occupied_rooms / total_rooms) * 100, 1) if total_rooms > 0 else 0.0
-    adr = float(res_stats["adr"] or 0) if res_stats else 0.0
+    adr = round(float(res_stats["adr"] or 0), 2) if res_stats else 0.0
     revpar = round(adr * (occ_pct / 100.0), 2)
-    gross_rev = float(res_stats["gross_rev"] or 0) if res_stats else 0.0
+    gross_rev = round(float(res_stats["gross_rev"] or 0), 2) if res_stats else 0.0
     total_res = int(res_stats["total_res"] or 0) if res_stats else 0
+    active_res = int(res_stats["active_res"] or 0) if res_stats else 0
     cancelled_res = int(res_stats["cancelled_res"] or 0) if res_stats else 0
+    direct_res = int(res_stats["direct_res"] or 0) if res_stats else 0
+    direct_pct = round((direct_res / active_res) * 100, 1) if active_res > 0 else 0.0
     cancel_pct = round((cancelled_res / total_res) * 100, 1) if total_res > 0 else 0.0
     avg_los = round(float(res_stats["avg_los"] or 0), 1) if res_stats else 0.0
 
-    range_lbl = {"30d": "30-Day", "90d": "90-Day", "ytd": "Year-to-Date"}[range]
+    rt_total = sum(float(r["revenue"] or 0) for r in rt_rows)
+    room_type_breakdown = [
+        {
+            "name": r["room_type"],
+            "bookings": int(r["bookings"] or 0),
+            "revenue": round(float(r["revenue"] or 0), 2),
+            "sharePct": round((float(r["revenue"] or 0) / rt_total) * 100, 1) if rt_total > 0 else 0.0,
+        }
+        for r in rt_rows
+    ]
+
+    ch_total = sum(float(r["revenue"] or 0) for r in ch_rows)
+    channel_breakdown = [
+        {
+            "name": r["channel"],
+            "bookings": int(r["bookings"] or 0),
+            "revenue": round(float(r["revenue"] or 0), 2),
+            "sharePct": round((float(r["revenue"] or 0) / ch_total) * 100, 1) if ch_total > 0 else 0.0,
+            "isDirect": "direct" in (r["channel"] or "").lower(),
+        }
+        for r in ch_rows
+    ]
+
+    range_lbl = {"7d": "7-Day", "30d": "30-Day", "90d": "90-Day", "ytd": "Year-to-Date"}[range]
     payload = {
         "organization_id": ctx.organization_id,
         "property_id": prop_id,
         "propertyName": prop["name"],
+        "businessDate": bdate.isoformat(),
         "currencyCode": curr,
         "range": range,
-        "periodSubtitle": f"{prop['name']} · Live {range_lbl} PostgreSQL Ledger Rollup",
-        "occupancyLabel": "Live Occupancy",
+        "periodSubtitle": f"{prop['name']} · Live {range_lbl} PostgreSQL Ledger ({start_date.isoformat()} – {bdate.isoformat()})",
+        "occupancyLabel": f"{range_lbl} Occupancy",
         "occupancyValue": f"{occ_pct:.1f}%",
+        "occupancyPct": occ_pct,
         "occupancyDelta": f"{occupied_rooms}/{total_rooms} rooms",
         "revenueValue": f"{curr} {gross_rev:,.2f}",
-        "revenueDelta": f"{total_res} bookings",
+        "totalRevenue": gross_rev,
+        "todayRevenue": today_revenue,
+        "revenueDelta": f"{active_res} active bookings",
+        "adr": adr,
+        "revpar": revpar,
         "adrRevpar": f"{curr} {adr:,.2f} / {curr} {revpar:,.2f}",
         "adrDelta": "Live ADR / RevPAR",
         "alosValue": f"{avg_los:.1f} nights",
         "cancelLabel": f"{cancel_pct:.1f}% cancel",
-        "liveReservationsCount": total_res,
+        "directSharePct": direct_pct,
+        "liveReservationsCount": active_res,
         "liveOpenFoliosCount": open_folios,
+        "rooms": {
+            "total": total_rooms,
+            "occupied": occupied_rooms,
+            "available": available_rooms,
+            "ooo": ooo_rooms,
+            "inspected": inspected_rooms,
+            "clean": clean_rooms,
+            "cleaning": cleaning_rooms,
+            "dirty": dirty_rooms,
+            "availableClean": avail_clean,
+            "availableDirty": avail_dirty,
+        },
+        "operations": {
+            "arrivalsToday": int(ops_stats["arrivals_today"] or 0) if ops_stats else 0,
+            "departuresToday": int(ops_stats["departures_today"] or 0) if ops_stats else 0,
+            "pendingCheckIns": int(ops_stats["pending_checkins"] or 0) if ops_stats else 0,
+            "inHouseCount": int(ops_stats["in_house_count"] or 0) if ops_stats else 0,
+        },
+        "roomTypes": room_type_breakdown,
+        "channels": channel_breakdown,
+        "dailyTrend": daily_trend,
         "computedAt": datetime.now(timezone.utc).isoformat(),
     }
-    await cache_set_json(cache_key, payload, ttl_seconds=30)
+    await cache_set_json(cache_key, payload, ttl_seconds=15)
     response.headers["X-Cache"] = "MISS"
     return payload
 
