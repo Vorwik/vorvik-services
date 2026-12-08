@@ -1938,6 +1938,7 @@ async def get_property_website(
     """Fetch boutique hotel website content, uploaded photos, room photos, and featured reviews."""
     await ensure_phase7_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "hotel_website")
     row = (
         await session.execute(
             text(
@@ -2021,6 +2022,7 @@ async def update_property_website(
     """Save & publish boutique hotel website (photos, room photos, story, theme, amenities, reviews)."""
     await ensure_phase7_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "hotel_website")
     theme = body.theme.strip().lower()
     if theme not in ("emerald", "coastal", "terracotta", "charcoal"):
         theme = "emerald"

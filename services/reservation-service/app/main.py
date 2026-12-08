@@ -22,7 +22,7 @@ from vorvik_shared.cache import cache_delete_prefix, cache_get_json, cache_set_j
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import validate_reservation_transition, write_outbox_event
 from vorvik_shared.email import send_booking_confirmation_email
-from vorvik_shared.entitlements import require_feature
+from vorvik_shared.entitlements import get_org_entitlements, require_feature
 from vorvik_shared.events import trigger_outbox_relay
 from vorvik_shared.ical import ICalBlockEvent, build_room_ical_feed, parse_ical_events, validate_ical_import_url
 from vorvik_shared.observability import setup_observability
@@ -1429,6 +1429,10 @@ async def public_hotel_profile(
     prop_id = str(prop["id"])
     org_id = str(prop["organization_id"])
     await set_tenant_rls_context(session, org_id)
+    ent = await get_org_entitlements(session, org_id)
+    is_suspended = ent.get("status") == "Suspended"
+    direct_booking_ok = (not is_suspended) and bool(ent["features"].get("direct_booking", False))
+    website_ok = (not is_suspended) and bool(ent["features"].get("hotel_website", False))
 
     rt_rows = (
         await session.execute(
@@ -1445,7 +1449,7 @@ async def public_hotel_profile(
         )
     ).mappings().all()
 
-    reviews_list = list(prop.get("website_reviews") or [])
+    reviews_list = list(prop.get("website_reviews") or []) if website_ok else []
     review_count = len(reviews_list)
     avg_rating = (
         round(sum(float(r.get("rating", 5)) for r in reviews_list if isinstance(r, dict)) / review_count, 1)
@@ -1466,19 +1470,20 @@ async def public_hotel_profile(
         "taxMode": prop["tax_mode"] or "exclusive",
         "taxRatePct": float(prop["tax_rate_pct"] or 0),
         "serviceChargePct": float(prop["service_charge_pct"] or 0),
-        "bookingEnabled": bool(prop["booking_enabled"]),
+        "bookingEnabled": bool(prop["booking_enabled"]) and direct_booking_ok,
+        "websiteEnabled": website_ok,
         "roomsCount": int(prop["rooms_count"] or 0),
-        "tagline": prop.get("website_tagline") or "",
-        "about": prop.get("website_about") or "",
-        "theme": prop.get("website_theme") or "emerald",
-        "amenities": list(prop.get("website_amenities") or []),
-        "instagram": prop.get("website_instagram") or "",
-        "contactEmail": prop.get("website_email") or "",
+        "tagline": (prop.get("website_tagline") or "") if website_ok else "",
+        "about": (prop.get("website_about") or "") if website_ok else "",
+        "theme": (prop.get("website_theme") or "emerald") if website_ok else "emerald",
+        "amenities": list(prop.get("website_amenities") or []) if website_ok else [],
+        "instagram": (prop.get("website_instagram") or "") if website_ok else "",
+        "contactEmail": (prop.get("website_email") or "") if website_ok else "",
         "whatsappPhone": prop.get("owner_phone") or "",
         "mapUrl": prop.get("map_url") or "",
         "googleReviewUrl": prop.get("google_review_url") or "",
-        "heroImage": prop.get("website_hero_image") or "",
-        "gallery": list(prop.get("website_gallery") or []),
+        "heroImage": (prop.get("website_hero_image") or "") if website_ok else "",
+        "gallery": list(prop.get("website_gallery") or []) if website_ok else [],
         "reviews": reviews_list,
         "reviewCount": review_count,
         "avgRating": avg_rating,
@@ -1494,7 +1499,7 @@ async def public_hotel_profile(
                 "bedConfig": rt["bed_config"] or "Queen Bed",
                 "sizeSqm": int(rt["size_sqm"] or 26),
                 "amenities": list(rt["amenities"] or []),
-                "imageUrl": rt["image_url"] or "",
+                "imageUrl": (rt["image_url"] or "") if website_ok else "",
             }
             for rt in rt_rows
         ],

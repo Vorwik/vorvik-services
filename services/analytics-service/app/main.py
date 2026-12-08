@@ -985,6 +985,7 @@ async def empty_room_rescue_opportunities(
 ):
     """Scan upcoming dates for low-occupancy gaps and generate 1-click Rescue Deal suggestions."""
     prop = await _resolve_property(session, ctx, property_id)
+    await require_feature(session, ctx.organization_id, "rate_plans_promos")
     prop_id = str(prop["id"])
     curr = prop["currency_code"] or "USD"
     bdate = prop["business_date"] or date.today()

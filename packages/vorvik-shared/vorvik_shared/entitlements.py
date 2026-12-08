@@ -26,6 +26,7 @@ FEATURE_LABELS: dict[str, str] = {
     "owner_watchdog": "Owner Anti-Theft & Cash Leakage Watchdog",
     "qr_concierge": "In-Room QR Digital Concierge & Upsell Menu",
     "expenses_payroll": "Staff Payroll, Utility Bills & Live Hotel P&L",
+    "hotel_website": "Personal Boutique Hotel Website, Photo Gallery & Reviews",
 }
 
 DEFAULT_STARTER_FEATURES: dict[str, bool] = {k: False for k in FEATURE_LABELS}
@@ -34,10 +35,12 @@ DEFAULT_FULL_FEATURES: dict[str, bool] = {k: True for k in FEATURE_LABELS}
 
 async def invalidate_org_entitlements(organization_id: str) -> None:
     await cache_delete(f"entitlements:{organization_id}")
+    await cache_delete_prefix("pub:hotel:")
 
 
 async def invalidate_all_entitlements() -> None:
     await cache_delete_prefix("entitlements:")
+    await cache_delete_prefix("pub:hotel:")
 
 
 async def get_org_entitlements(session: AsyncSession, organization_id: str) -> dict[str, Any]:
@@ -52,6 +55,7 @@ async def get_org_entitlements(session: AsyncSession, organization_id: str) -> d
             "status": "Active",
             "trialExpired": False,
             "trialEndsAt": None,
+            "trialDaysLeft": None,
             "currentPeriodEnd": None,
             "monthlyPriceUsd": 0.0,
             "maxProperties": 999,
@@ -122,6 +126,10 @@ async def get_org_entitlements(session: AsyncSession, organization_id: str) -> d
         custom_staff = sub["custom_max_staff"]
 
     trial_expired = bool(status_val == "Trial" and trial_ends is not None and trial_ends < now)
+    trial_days_left: int | None = None
+    if status_val == "Trial" and trial_ends is not None:
+        delta_secs = (trial_ends - now).total_seconds()
+        trial_days_left = max(0, int((delta_secs + 86399) // 86400)) if delta_secs > 0 else 0
     effective_code = "starter" if trial_expired else pkg_code
 
     pkg = (
@@ -146,6 +154,7 @@ async def get_org_entitlements(session: AsyncSession, organization_id: str) -> d
             "status": status_val,
             "trialExpired": trial_expired,
             "trialEndsAt": trial_ends.isoformat() if trial_ends else None,
+            "trialDaysLeft": trial_days_left,
             "currentPeriodEnd": period_end.isoformat() if period_end else None,
             "monthlyPriceUsd": float(custom_price) if custom_price is not None else 0.0,
             "maxProperties": int(custom_props or 1),
@@ -165,6 +174,7 @@ async def get_org_entitlements(session: AsyncSession, organization_id: str) -> d
             "status": status_val,
             "trialExpired": trial_expired,
             "trialEndsAt": trial_ends.isoformat() if trial_ends else None,
+            "trialDaysLeft": trial_days_left,
             "currentPeriodEnd": period_end.isoformat() if period_end else None,
             "monthlyPriceUsd": float(custom_price if custom_price is not None else pkg["monthly_price_usd"]),
             "maxProperties": int(custom_props if custom_props is not None else pkg["max_properties"]),

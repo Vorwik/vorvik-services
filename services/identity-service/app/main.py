@@ -518,6 +518,7 @@ async def signup_hotel(
     )
 
     await session.commit()
+    entitlements = await get_org_entitlements(session, org_id)
 
     access_token = create_access_token(
         user_id=user_id,
@@ -539,6 +540,7 @@ async def signup_hotel(
             organization_id=org_id,
             property_ids=["*"],
         ),
+        "entitlements": entitlements,
         "property": {
             "id": prop_id,
             "slug": slug,
@@ -1363,7 +1365,10 @@ async def list_public_packages(session: AsyncSession = Depends(get_db_session)):
                 "maxProperties": int(r["max_properties"]),
                 "maxRooms": int(r["max_rooms"]),
                 "maxStaff": int(r["max_staff"]),
-                "features": dict(r["features"] or {}),
+                "features": {
+                    k: bool((r["features"] or {}).get(k, r["code"] in ("pro", "enterprise")))
+                    for k in FEATURE_LABELS
+                },
             }
             for r in rows
         ],
@@ -1750,7 +1755,10 @@ async def superadmin_list_packages(
                 "maxProperties": int(r["max_properties"]),
                 "maxRooms": int(r["max_rooms"]),
                 "maxStaff": int(r["max_staff"]),
-                "features": {k: bool((r["features"] or {}).get(k, False)) for k in FEATURE_LABELS},
+                "features": {
+                    k: bool((r["features"] or {}).get(k, r["code"] in ("pro", "enterprise")))
+                    for k in FEATURE_LABELS
+                },
                 "isPublic": bool(r["is_public"]),
                 "sortOrder": int(r["sort_order"]),
                 "updatedAt": r["updated_at"].isoformat() if r["updated_at"] else None,
