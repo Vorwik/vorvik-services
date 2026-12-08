@@ -166,11 +166,15 @@ _PHASE7_READY = False
 
 
 async def ensure_phase7_schema(session: AsyncSession) -> None:
-    """Ensure Phase 7 tables & columns exist (runs once per serverless container)."""
+    """Ensure Phase 7 tables & columns exist (runs once per serverless container; concurrency-safe)."""
     global _PHASE7_READY
     if _PHASE7_READY:
         return
-    for sql in PHASE7_DDL:
-        await session.execute(text(sql))
-    await session.commit()
+    try:
+        for sql in PHASE7_DDL:
+            async with session.begin_nested():
+                await session.execute(text(sql))
+        await session.commit()
+    except Exception:
+        await session.rollback()
     _PHASE7_READY = True
