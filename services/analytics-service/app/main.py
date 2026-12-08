@@ -115,7 +115,7 @@ async def health():
 @app.get("/api/v1/analytics/summary")
 async def analytics_summary(
     response: Response,
-    range: str = Query(default="30d", pattern="^(7d|30d|90d|ytd)$"),
+    range_key: str = Query(default="30d", alias="range", pattern="^(7d|30d|90d|ytd)$"),
     property_id: str | None = Query(default=None),
     ctx: TenantContext = Depends(require_permission("analytics:read")),
     session: AsyncSession = Depends(get_db_session),
@@ -126,17 +126,17 @@ async def analytics_summary(
     curr = prop["currency_code"] or "USD"
     bdate = prop["business_date"] or date.today()
 
-    cache_key = f"analytics:{ctx.organization_id}:{prop_id}:{range}"
+    cache_key = f"analytics:{ctx.organization_id}:{prop_id}:{range_key}"
     cached = await cache_get_json(cache_key)
     if cached is not None:
         response.headers["X-Cache"] = "HIT"
         return cached
 
-    if range == "7d":
+    if range_key == "7d":
         start_date = bdate - timedelta(days=6)
-    elif range == "30d":
+    elif range_key == "30d":
         start_date = bdate - timedelta(days=29)
-    elif range == "90d":
+    elif range_key == "90d":
         start_date = bdate - timedelta(days=89)
     else:
         start_date = date(bdate.year, 1, 1)
@@ -295,7 +295,7 @@ async def analytics_summary(
     ).mappings().all()
 
     # 7. Live 7-Bucket Revenue Trend (computed from real reservations + folio charges!)
-    trend_days = 7 if range == "7d" else (30 if range == "30d" else 90)
+    trend_days = 7 if range_key == "7d" else (30 if range_key == "30d" else 90)
     bucket_count = 7
     bucket_span = max(1, trend_days // bucket_count)
     trend_start = bdate - timedelta(days=bucket_span * bucket_count - 1)
@@ -376,14 +376,14 @@ async def analytics_summary(
         for r in ch_rows
     ]
 
-    range_lbl = {"7d": "7-Day", "30d": "30-Day", "90d": "90-Day", "ytd": "Year-to-Date"}[range]
+    range_lbl = {"7d": "7-Day", "30d": "30-Day", "90d": "90-Day", "ytd": "Year-to-Date"}[range_key]
     payload = {
         "organization_id": ctx.organization_id,
         "property_id": prop_id,
         "propertyName": prop["name"],
         "businessDate": bdate.isoformat(),
         "currencyCode": curr,
-        "range": range,
+        "range": range_key,
         "periodSubtitle": f"{prop['name']} · Live {range_lbl} PostgreSQL Ledger ({start_date.isoformat()} – {bdate.isoformat()})",
         "occupancyLabel": f"{range_lbl} Occupancy",
         "occupancyValue": f"{occ_pct:.1f}%",
