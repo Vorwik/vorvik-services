@@ -7,7 +7,7 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -1459,6 +1459,7 @@ async def create_expense(
         elif body.category.lower() == "water":
             unit_lbl = "m3"
 
+    paid_at_val = datetime.now(timezone.utc) if st_val == "Paid" else None
     await session.execute(
         text(
             """
@@ -1470,7 +1471,7 @@ async def create_expense(
             VALUES (
                 :id, :org, :pid, :code, :cat, :ven, :desc,
                 :bm, :bd, :dd, :amt, :cur, :mu, :ul,
-                :st, :pm, :ref, CASE WHEN :st = 'Paid' THEN NOW() ELSE NULL END, :by
+                :st, :pm, :ref, :paid_at, :by
             )
             """
         ),
@@ -1492,6 +1493,7 @@ async def create_expense(
             "st": st_val,
             "pm": body.paymentMethod.strip(),
             "ref": body.referenceNo.strip(),
+            "paid_at": paid_at_val,
             "by": ctx.email,
         },
     )
