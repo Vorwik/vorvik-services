@@ -2304,6 +2304,7 @@ async def list_channel_connections(
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "ota_ical_sync")
     prop = await _resolve_property(session, ctx, property_id)
     rows = (
         await session.execute(

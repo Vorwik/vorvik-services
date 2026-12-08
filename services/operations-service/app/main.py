@@ -2043,6 +2043,7 @@ async def list_concierge_menu(
 ):
     await ensure_phase7_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "qr_concierge")
     prop_id = await _resolve_property_id(session, ctx, property_id)
     await _ensure_default_concierge_items(session, ctx.organization_id, prop_id)
     await set_tenant_rls_context(session, ctx.organization_id)
@@ -2122,6 +2123,7 @@ async def delete_concierge_item(
 ):
     await ensure_phase7_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "qr_concierge")
     await session.execute(
         text("UPDATE ops.concierge_items SET is_active = FALSE WHERE id = :id AND organization_id = :org"),
         {"id": item_id, "org": ctx.organization_id},
@@ -2138,6 +2140,7 @@ async def list_concierge_requests(
 ):
     await ensure_phase7_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "qr_concierge")
     prop_id = await _resolve_property_id(session, ctx, property_id)
     rows = (
         await session.execute(
@@ -2188,6 +2191,7 @@ async def action_concierge_request(
     """Accept/Complete/Decline a guest QR request and optionally post paid upsell to Folio Window 2."""
     await ensure_phase7_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "qr_concierge")
     req_row = (
         await session.execute(
             text(
@@ -2398,6 +2402,7 @@ async def public_submit_room_concierge_request(
 
     org_id = str(prop["organization_id"])
     prop_id = str(prop["id"])
+    await require_feature(session, org_id, "qr_concierge")
     await set_tenant_rls_context(session, org_id)
 
     # Verify an active Checked-In stay exists in this room AND guest last name matches
