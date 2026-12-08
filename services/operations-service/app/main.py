@@ -2405,7 +2405,7 @@ async def public_submit_room_concierge_request(
         await session.execute(
             text(
                 """
-                SELECT id, code, guest_name, room_number
+                SELECT id, code, guest_name, room_number, room_type
                 FROM res.reservations
                 WHERE organization_id = :org AND property_id = :pid
                   AND booking_status = 'Checked In'
@@ -2493,11 +2493,11 @@ async def public_submit_room_concierge_request(
                     text(
                         """
                         INSERT INTO ops.housekeeping_tasks (
-                            organization_id, property_id, code, room, task_type, subtitle,
-                            priority, assigned_staff, status, queue
+                            organization_id, property_id, code, room, room_type, task_type, subtitle,
+                            priority, assigned_staff, status, category
                         )
                         VALUES (
-                            :org, :pid, :code, :rm, :tt, :sub,
+                            :org, :pid, :code, :rm, :rt, :tt, :sub,
                             'High', NULL, 'Dirty', 'cleaning'
                         )
                         """
@@ -2507,6 +2507,7 @@ async def public_submit_room_concierge_request(
                         "pid": prop_id,
                         "code": hk_code,
                         "rm": active_stay["room_number"],
+                        "rt": active_stay["room_type"] or "Standard Room",
                         "tt": f"QR Guest: {item['name']}",
                         "sub": f"{active_stay['guest_name']} · {body.notes.strip() or 'Requested via in-room QR'}",
                     },

@@ -317,7 +317,7 @@ def main() -> int:
     )
     st_fol, folios = http_req(f"{API}/folios", token=tok, prop_id=prop_uuid)
     f0 = folios[0] if isinstance(folios, list) and folios else {}
-    w2_items = [i for i in f0.get("items", []) if i.get("windowNo") == 2 and "QR Concierge" in (i.get("label") or "")]
+    w2_items = [i for i in f0.get("charges", []) if i.get("windowNo") == 2 and "QR Concierge" in (i.get("label") or "")]
     gate(
         "Gate 9: Guest QR Upsell -> Auto-HK Task + Approve & Post to Folio Window 2",
         st_up == 201
