@@ -1344,6 +1344,7 @@ async def night_audit_preview(
 ):
     """Pre-flight checklist before closing the hotel business date."""
     await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "night_audit")
     prop_id = await _resolve_property_id(session, ctx, property_id)
 
     prop = (
