@@ -2748,6 +2748,7 @@ async def public_submit_room_concierge_request(
         if partner:
             job_id = str(uuid4())
             pickup_code = f"{secrets.randbelow(9000) + 1000}"
+            magic_token = secrets.token_urlsafe(24)
             guest_price = to_money(
                 partner["default_guest_price"] if float(partner["default_guest_price"] or 0) > 0 else total_price
             )
@@ -2809,7 +2810,7 @@ async def public_submit_room_concierge_request(
                         partner_id, partner_name, partner_phone, vehicle_plate, partner_photo,
                         service_category, item_name, pickup_code, pickup_details,
                         guest_price, partner_cost, hotel_margin, currency,
-                        status, folio_id, folio_code, folio_item_id
+                        status, folio_id, folio_code, folio_item_id, magic_token
                     )
                     VALUES (
                         :id, :org, :pid, :rid, :rc,
@@ -2817,7 +2818,7 @@ async def public_submit_room_concierge_request(
                         :part_id, :pname, :pphone, :plate, :photo,
                         :cat, :inm, :code, :det,
                         :gp, :pc, :hm, :cur,
-                        'requested', :fid, :fcode, :fiid
+                        'requested', :fid, :fcode, :fiid, :mtok
                     )
                     """
                 ),
@@ -2847,6 +2848,7 @@ async def public_submit_room_concierge_request(
                     "fid": folio_id_val,
                     "fcode": folio_code_val,
                     "fiid": folio_item_id_val,
+                    "mtok": magic_token,
                 },
             )
             await cache_set_json(f"partner_job:sla:{job_id}", {"active": True}, ttl_seconds=600)
@@ -2857,6 +2859,8 @@ async def public_submit_room_concierge_request(
                 "vehiclePlate": partner["vehicle_plate"] or "",
                 "serviceCategory": partner["service_category"] or p_cat,
                 "pickupCode": pickup_code,
+                "magicToken": magic_token,
+                "driverLink": f"https://vorwik.com/driver/{magic_token}",
                 "guestPrice": float(guest_price),
                 "currencyCode": curr,
                 "status": "requested",
@@ -3111,6 +3115,7 @@ async def list_partner_jobs(
                        partner_phone, vehicle_plate, partner_photo, service_category, item_name,
                        pickup_code, pickup_details, guest_price, partner_cost, hotel_margin,
                        currency, status, folio_code, payout_settled, guest_rating, guest_feedback,
+                       COALESCE(magic_token, '') AS magic_token,
                        handled_by, relayed_at, confirmed_at, completed_at, created_at
                 FROM ops.partner_jobs
                 WHERE organization_id = :org AND property_id = :pid
@@ -3176,6 +3181,8 @@ async def list_partner_jobs(
                 "currencyCode": r["currency"] or "USD",
                 "status": st_val,
                 "folioCode": r["folio_code"] or "",
+                "magicToken": r["magic_token"] or "",
+                "driverLink": f"https://vorwik.com/driver/{r['magic_token']}" if r["magic_token"] else "",
                 "payoutSettled": bool(r["payout_settled"]),
                 "guestRating": r["guest_rating"],
                 "guestFeedback": r["guest_feedback"] or "",
@@ -3255,13 +3262,14 @@ async def transition_partner_job(
             raise HTTPException(status_code=404, detail="No alternate active partner available for reassignment")
 
         new_code = f"{secrets.randbelow(9000) + 1000}"
+        new_magic = secrets.token_urlsafe(24)
         await session.execute(
             text(
                 """
                 UPDATE ops.partner_jobs
                 SET partner_id = :pid, partner_name = :pn, partner_phone = :ph,
                     vehicle_plate = :pl, partner_photo = :img, pickup_code = :code,
-                    status = 'requested', handled_by = :by, updated_at = NOW()
+                    magic_token = :mtok, status = 'requested', handled_by = :by, updated_at = NOW()
                 WHERE id = :id
                 """
             ),
@@ -3272,6 +3280,7 @@ async def transition_partner_job(
                 "pl": new_p["vehicle_plate"] or "",
                 "img": new_p["photo_data_url"] or "",
                 "code": new_code,
+                "mtok": new_magic,
                 "by": ctx.email,
                 "id": job_id,
             },
@@ -3283,7 +3292,14 @@ async def transition_partner_job(
             )
         await cache_set_json(f"partner_job:sla:{job_id}", {"active": True}, ttl_seconds=600)
         await session.commit()
-        return {"id": job_id, "status": "requested", "partnerName": new_p["name"], "pickupCode": new_code}
+        return {
+            "id": job_id,
+            "status": "requested",
+            "partnerName": new_p["name"],
+            "pickupCode": new_code,
+            "magicToken": new_magic,
+            "driverLink": f"https://vorwik.com/driver/{new_magic}",
+        }
 
     # Ensure folio item exists on confirm/done if guestPrice > 0
     if action in ("confirmed", "done") and not folio_item_id_val and float(job["guest_price"] or 0) > 0 and job["reservation_code"]:
@@ -3719,3 +3735,165 @@ async def register_staff_push_token(
     )
     await session.commit()
     return {"registered": True}
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 Partner Rail: Zero-Login Signed Driver Magic Link
+# ---------------------------------------------------------------------------
+class DriverMagicRespondRequest(BaseModel):
+    action: str  # accept | done
+
+
+@app.get("/api/v1/public/driver-job/{magic_token}")
+async def public_get_driver_magic_job(
+    magic_token: str,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Zero-login driver job view (only shows safe pickup details & 4-digit code; zero guest PII)."""
+    await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
+
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT j.id, j.room_number, j.guest_name, j.partner_name, j.vehicle_plate,
+                       j.service_category, j.item_name, j.pickup_code, j.pickup_details,
+                       j.status, j.created_at,
+                       p.name AS hotel_name, COALESCE(p.city, '') AS hotel_city,
+                       COALESCE(p.map_url, '') AS hotel_map_url
+                FROM ops.partner_jobs j
+                JOIN prop.properties p ON p.id = j.property_id
+                WHERE j.magic_token = :tok
+                LIMIT 1
+                """
+            ),
+            {"tok": magic_token.strip()},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Job link is invalid or expired")
+    if row["status"] == "cancelled":
+        raise HTTPException(status_code=410, detail="This job was cancelled by the hotel")
+
+    return {
+        "id": str(row["id"]),
+        "hotelName": row["hotel_name"],
+        "hotelCity": row["hotel_city"],
+        "hotelMapUrl": row["hotel_map_url"],
+        "roomNumber": row["room_number"],
+        "guestName": row["guest_name"],
+        "partnerName": row["partner_name"],
+        "vehiclePlate": row["vehicle_plate"] or "",
+        "serviceCategory": row["service_category"],
+        "itemName": row["item_name"],
+        "pickupCode": row["pickup_code"],
+        "pickupDetails": row["pickup_details"] or "",
+        "status": row["status"],
+        "createdAt": row["created_at"].isoformat() if row["created_at"] else "",
+    }
+
+
+@app.post("/api/v1/public/driver-job/{magic_token}/respond")
+async def public_driver_magic_respond(
+    magic_token: str,
+    body: DriverMagicRespondRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Zero-login driver 1-tap Accept / Mark Completed endpoint (syncs Front Desk & Folio W2)."""
+    await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
+    rl = await check_rate_limit(f"rl:driver:{_client_ip(request)}", limit=30, window_seconds=60)
+    if not rl.allowed:
+        raise HTTPException(status_code=429, detail="Too many requests.")
+
+    act = body.action.strip().lower()
+    if act not in ("accept", "done"):
+        raise HTTPException(status_code=422, detail="action must be 'accept' or 'done'")
+
+    job = (
+        await session.execute(
+            text(
+                """
+                SELECT id, organization_id, property_id, reservation_code, room_number,
+                       partner_name, item_name, pickup_code, guest_price, currency,
+                       status, folio_id, folio_code, folio_item_id
+                FROM ops.partner_jobs
+                WHERE magic_token = :tok
+                LIMIT 1
+                """
+            ),
+            {"tok": magic_token.strip()},
+        )
+    ).mappings().first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job link is invalid or expired")
+    if job["status"] == "cancelled":
+        raise HTTPException(status_code=410, detail="This job was cancelled by the hotel")
+    if job["status"] == "done" and act == "accept":
+        raise HTTPException(status_code=409, detail="Job is already completed")
+
+    org_id = str(job["organization_id"])
+    prop_id = str(job["property_id"])
+    job_id = str(job["id"])
+    await set_tenant_rls_context(session, org_id)
+
+    folio_id_val = str(job["folio_id"]) if job["folio_id"] else None
+    folio_item_id_val = str(job["folio_item_id"]) if job["folio_item_id"] else None
+
+    if act == "accept":
+        await session.execute(
+            text(
+                """
+                UPDATE ops.partner_jobs
+                SET status = 'confirmed',
+                    confirmed_at = COALESCE(confirmed_at, NOW()),
+                    handled_by = COALESCE(NULLIF(handled_by, ''), 'Partner Magic Link'),
+                    updated_at = NOW()
+                WHERE id = :id
+                """
+            ),
+            {"id": job_id},
+        )
+        new_status = "confirmed"
+        audit_act = "partner_job.driver_accepted"
+    else:
+        if folio_item_id_val:
+            await session.execute(
+                text("UPDATE bil.folio_items SET label = :lbl WHERE id = :fiid"),
+                {"lbl": f"{job['item_name']} · {job['partner_name']} (Code {job['pickup_code']})", "fiid": folio_item_id_val},
+            )
+            if folio_id_val:
+                await _recalculate_folio_totals(session, org_id, folio_id_val, job["reservation_code"])
+        await session.execute(
+            text(
+                """
+                UPDATE ops.partner_jobs
+                SET status = 'done',
+                    confirmed_at = COALESCE(confirmed_at, NOW()),
+                    completed_at = COALESCE(completed_at, NOW()),
+                    handled_by = COALESCE(NULLIF(handled_by, ''), 'Partner Magic Link'),
+                    updated_at = NOW()
+                WHERE id = :id
+                """
+            ),
+            {"id": job_id},
+        )
+        new_status = "done"
+        audit_act = "partner_job.driver_completed"
+
+    await record_audit_log(
+        session,
+        organization_id=org_id,
+        actor_id=None,
+        actor_email=f"partner:{job['partner_name']}",
+        actor_role="Partner",
+        property_id=prop_id,
+        action=audit_act,
+        entity_ref=job["pickup_code"],
+        metadata={"partner": job["partner_name"], "room": job["room_number"], "item": job["item_name"]},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"id": job_id, "status": new_status, "pickupCode": job["pickup_code"]}
