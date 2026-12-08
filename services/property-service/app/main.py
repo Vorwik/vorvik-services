@@ -79,6 +79,7 @@ async def init_property_schema() -> None:
                 auto_assign_hk       BOOLEAN NOT NULL DEFAULT TRUE,
                 booking_enabled      BOOLEAN NOT NULL DEFAULT TRUE,
                 onboarding_completed BOOLEAN NOT NULL DEFAULT FALSE,
+                ota_commission_pct   NUMERIC(5,2) NOT NULL DEFAULT 18.00,
                 created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 UNIQUE (organization_id, slug)
             )
@@ -96,6 +97,7 @@ async def init_property_schema() -> None:
                 ADD COLUMN IF NOT EXISTS business_date DATE NOT NULL DEFAULT CURRENT_DATE,
                 ADD COLUMN IF NOT EXISTS booking_enabled BOOLEAN NOT NULL DEFAULT TRUE,
                 ADD COLUMN IF NOT EXISTS onboarding_completed BOOLEAN NOT NULL DEFAULT FALSE,
+                ADD COLUMN IF NOT EXISTS ota_commission_pct NUMERIC(5,2) NOT NULL DEFAULT 18.00,
                 ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             """,
             """
@@ -385,6 +387,7 @@ class UpdateSettingsRequest(BaseModel):
     autoAssignHk: bool = True
     bookingEnabled: bool | None = None
     onboardingCompleted: bool | None = None
+    otaCommissionPct: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("45"))
 
 
 class RoomTypeCreateRequest(BaseModel):
@@ -499,7 +502,8 @@ async def list_properties(
                 SELECT id, slug, name, legal_name, tax_id, address, rooms_count, city, country,
                        timezone, check_in_time, check_out_time, currency, currency_code, tax_mode,
                        vat_rate, tax_rate_pct, service_charge_pct, city_tax, business_date,
-                       channel_sync, auto_assign_hk, booking_enabled, onboarding_completed
+                       channel_sync, auto_assign_hk, booking_enabled, onboarding_completed,
+                       COALESCE(ota_commission_pct, 18.00) AS ota_commission_pct
                 FROM prop.properties
                 WHERE organization_id = :org_id
                 ORDER BY created_at ASC, rooms_count DESC
@@ -538,6 +542,7 @@ async def list_properties(
             "autoAssignHk": bool(r["auto_assign_hk"]),
             "bookingEnabled": bool(r["booking_enabled"]),
             "onboardingCompleted": bool(r["onboarding_completed"]),
+            "otaCommissionPct": float(r["ota_commission_pct"] if r["ota_commission_pct"] is not None else 18.0),
         }
         for r in rows
         if has_wildcard or str(r["id"]) in allowed
@@ -679,7 +684,8 @@ async def update_property_settings(
                     channel_sync = :sync,
                     auto_assign_hk = :hk,
                     booking_enabled = COALESCE(:bk, booking_enabled),
-                    onboarding_completed = COALESCE(:onb, onboarding_completed)
+                    onboarding_completed = COALESCE(:onb, onboarding_completed),
+                    ota_commission_pct = COALESCE(:ota_pct, ota_commission_pct)
                 WHERE organization_id = :org_id AND (slug = :slug OR CAST(id AS text) = :slug)
                 RETURNING id, slug
                 """
@@ -705,6 +711,7 @@ async def update_property_settings(
                 "hk": body.autoAssignHk,
                 "bk": body.bookingEnabled,
                 "onb": body.onboardingCompleted,
+                "ota_pct": body.otaCommissionPct,
                 "org_id": ctx.organization_id,
                 "slug": slug,
             },
@@ -727,6 +734,7 @@ async def update_property_settings(
     )
     await session.commit()
     await cache_delete_prefix(f"properties:{ctx.organization_id}")
+    await cache_delete_prefix(f"analytics:{ctx.organization_id}:")
     await cache_delete_prefix(f"pub:hotel:{res['slug']}")
     return {"status": "updated", "slug": res["slug"], "uuid": str(res["id"])}
 

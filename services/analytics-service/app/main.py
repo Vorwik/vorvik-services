@@ -62,19 +62,41 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="VORWIK Commercial Analytics & Accountant Exports Service", version="2.0.0", lifespan=lifespan)
 setup_observability(app, "analytics-service")
 
+_OTA_COL_READY = False
+
+
+async def _ensure_ota_commission_column(session: AsyncSession) -> None:
+    global _OTA_COL_READY
+    if _OTA_COL_READY:
+        return
+    try:
+        await session.execute(
+            text(
+                "ALTER TABLE prop.properties "
+                "ADD COLUMN IF NOT EXISTS ota_commission_pct NUMERIC(5,2) NOT NULL DEFAULT 18.00"
+            )
+        )
+        await session.commit()
+    except Exception:
+        await session.rollback()
+    _OTA_COL_READY = True
+
 
 async def _resolve_property(
     session: AsyncSession,
     ctx: TenantContext,
     requested_property_id: str | None = None,
 ) -> dict:
+    await _ensure_ota_commission_column(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
     candidate = requested_property_id or ctx.active_property_id
     if candidate:
         row = (
             await session.execute(
                 text(
                     """
-                    SELECT id, slug, name, currency_code, business_date
+                    SELECT id, slug, name, currency_code, business_date,
+                           COALESCE(ota_commission_pct, 18.00) AS ota_commission_pct
                     FROM prop.properties
                     WHERE organization_id = :org AND (CAST(id AS text) = :cand OR slug = :cand)
                     """
@@ -91,7 +113,8 @@ async def _resolve_property(
         await session.execute(
             text(
                 """
-                SELECT id, slug, name, currency_code, business_date
+                SELECT id, slug, name, currency_code, business_date,
+                       COALESCE(ota_commission_pct, 18.00) AS ota_commission_pct
                 FROM prop.properties
                 WHERE organization_id = :org
                 ORDER BY created_at ASC, rooms_count DESC
@@ -376,6 +399,52 @@ async def analytics_summary(
         for r in ch_rows
     ]
 
+    # 8. Live OTA Commission Savings Counter (YTD & Selected Period Direct Revenue × Property OTA Rate)
+    ytd_start = date(bdate.year, 1, 1)
+    ota_pct = float(prop.get("ota_commission_pct") if prop.get("ota_commission_pct") is not None else 18.0)
+    direct_clause = (
+        "LOWER(COALESCE(channel, 'direct')) NOT LIKE '%booking.com%' "
+        "AND LOWER(COALESCE(channel, 'direct')) NOT LIKE '%airbnb%' "
+        "AND LOWER(COALESCE(channel, 'direct')) NOT LIKE '%expedia%' "
+        "AND LOWER(COALESCE(channel, 'direct')) NOT LIKE '%agoda%' "
+        "AND LOWER(COALESCE(channel, 'direct')) NOT LIKE '%vrbo%' "
+        "AND LOWER(COALESCE(channel, 'direct')) NOT LIKE '%trip.com%' "
+        "AND LOWER(COALESCE(channel, 'direct')) NOT LIKE '%hotels.com%' "
+        "AND LOWER(COALESCE(channel, 'direct')) NOT LIKE '%ota%'"
+    )
+    savings_row = (
+        await session.execute(
+            text(
+                f"""
+                SELECT
+                    COUNT(*) FILTER (WHERE (check_in_date >= :ytd OR DATE(created_at) >= :ytd) AND ({direct_clause})) AS ytd_direct_bookings,
+                    COALESCE(SUM(COALESCE(NULLIF(total_amount, 0), nightly_rate * nights + tax_amount))
+                        FILTER (WHERE (check_in_date >= :ytd OR DATE(created_at) >= :ytd) AND ({direct_clause})), 0) AS ytd_direct_rev,
+                    COALESCE(SUM(COALESCE(NULLIF(total_amount, 0), nightly_rate * nights + tax_amount))
+                        FILTER (WHERE (check_in_date >= :ytd OR DATE(created_at) >= :ytd) AND NOT ({direct_clause})), 0) AS ytd_ota_rev,
+                    COUNT(*) FILTER (WHERE (check_in_date >= :sd OR DATE(created_at) >= :sd) AND ({direct_clause})) AS period_direct_bookings,
+                    COALESCE(SUM(COALESCE(NULLIF(total_amount, 0), nightly_rate * nights + tax_amount))
+                        FILTER (WHERE (check_in_date >= :sd OR DATE(created_at) >= :sd) AND ({direct_clause})), 0) AS period_direct_rev
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid
+                  AND booking_status NOT IN ('Cancelled', 'No-Show')
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "ytd": ytd_start, "sd": start_date},
+        )
+    ).mappings().first()
+
+    ytd_direct_bookings = int(savings_row["ytd_direct_bookings"] or 0) if savings_row else 0
+    ytd_direct_rev = round(float(savings_row["ytd_direct_rev"] or 0), 2) if savings_row else 0.0
+    ytd_ota_rev = round(float(savings_row["ytd_ota_rev"] or 0), 2) if savings_row else 0.0
+    period_direct_bookings = int(savings_row["period_direct_bookings"] or 0) if savings_row else 0
+    period_direct_rev = round(float(savings_row["period_direct_rev"] or 0), 2) if savings_row else 0.0
+    ytd_commission_saved = round(ytd_direct_rev * (ota_pct / 100.0), 2)
+    period_commission_saved = round(period_direct_rev * (ota_pct / 100.0), 2)
+    ytd_ota_commission_paid = round(ytd_ota_rev * (ota_pct / 100.0), 2)
+    ytd_total_rev = ytd_direct_rev + ytd_ota_rev
+    ytd_direct_share_pct = round((ytd_direct_rev / ytd_total_rev) * 100.0, 1) if ytd_total_rev > 0 else 0.0
+
     range_lbl = {"7d": "7-Day", "30d": "30-Day", "90d": "90-Day", "ytd": "Year-to-Date"}[range_key]
     payload = {
         "organization_id": ctx.organization_id,
@@ -423,6 +492,20 @@ async def analytics_summary(
         "roomTypes": room_type_breakdown,
         "channels": channel_breakdown,
         "dailyTrend": daily_trend,
+        "otaSavings": {
+            "year": bdate.year,
+            "otaCommissionPct": ota_pct,
+            "ytdDirectBookings": ytd_direct_bookings,
+            "ytdDirectRevenue": ytd_direct_rev,
+            "ytdCommissionSaved": ytd_commission_saved,
+            "ytdOtaRevenue": ytd_ota_rev,
+            "ytdOtaCommissionPaidEst": ytd_ota_commission_paid,
+            "ytdDirectSharePct": ytd_direct_share_pct,
+            "periodDirectBookings": period_direct_bookings,
+            "periodDirectRevenue": period_direct_rev,
+            "periodCommissionSaved": period_commission_saved,
+            "propertySlug": prop["slug"],
+        },
         "computedAt": datetime.now(timezone.utc).isoformat(),
     }
     await cache_set_json(cache_key, payload, ttl_seconds=15)
