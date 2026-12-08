@@ -93,6 +93,7 @@
     { "source": "/api/v1/partners", "destination": "/api/operations.py" },
     { "source": "/api/v1/partner-jobs/:path*", "destination": "/api/operations.py" },
     { "source": "/api/v1/partner-jobs", "destination": "/api/operations.py" },
+    { "source": "/api/v1/push-tokens", "destination": "/api/operations.py" },
 
     { "source": "/api/v1/analytics/:path*", "destination": "/api/analytics.py" },
     { "source": "/api/v1/exports/:path*", "destination": "/api/analytics.py" },

@@ -109,6 +109,27 @@ PHASE8_DDL: tuple[str, ...] = (
         USING (organization_id = NULLIF(current_setting('app.current_org_id', true), '')::uuid)
         WITH CHECK (organization_id = NULLIF(current_setting('app.current_org_id', true), '')::uuid)
     """,
+    """
+    CREATE TABLE IF NOT EXISTS ops.device_push_tokens (
+        id              UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        organization_id UUID NOT NULL,
+        property_id     UUID NOT NULL REFERENCES prop.properties(id) ON DELETE CASCADE,
+        user_id         UUID NOT NULL,
+        role            VARCHAR(32) NOT NULL DEFAULT '',
+        expo_push_token VARCHAR(255) NOT NULL,
+        platform        VARCHAR(24) NOT NULL DEFAULT 'mobile',
+        is_active       BOOLEAN NOT NULL DEFAULT TRUE,
+        updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (user_id, expo_push_token)
+    )
+    """,
+    "ALTER TABLE ops.device_push_tokens ENABLE ROW LEVEL SECURITY",
+    "DROP POLICY IF EXISTS tenant_rls_ops_device_push_tokens ON ops.device_push_tokens",
+    """
+    CREATE POLICY tenant_rls_ops_device_push_tokens ON ops.device_push_tokens
+        USING (organization_id = NULLIF(current_setting('app.current_org_id', true), '')::uuid)
+        WITH CHECK (organization_id = NULLIF(current_setting('app.current_org_id', true), '')::uuid)
+    """,
 )
 
 _PHASE8_READY = False

@@ -9,6 +9,8 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID, uuid4
 
+import httpx
+
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -2036,6 +2038,59 @@ class PublicPartnerJobRateRequest(BaseModel):
     feedback: str = Field(default="", max_length=400)
 
 
+class PushTokenRegisterRequest(BaseModel):
+    expoPushToken: str = Field(min_length=10, max_length=255)
+    platform: str = Field(default="mobile", max_length=24)
+
+
+class SettlePayoutRequest(BaseModel):
+    paymentMethod: str = Field(default="Cash / Bank Transfer", max_length=48)
+    referenceNo: str = Field(default="", max_length=120)
+    notes: str = Field(default="", max_length=400)
+
+
+async def _send_expo_push_to_property(
+    session: AsyncSession,
+    org_id: str,
+    prop_id: str,
+    title: str,
+    body_text: str,
+    payload_data: dict | None = None,
+) -> None:
+    """Best-effort free Expo Push Notification dispatch to registered staff devices ($0/mo)."""
+    try:
+        rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT DISTINCT expo_push_token
+                    FROM ops.device_push_tokens
+                    WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                    LIMIT 25
+                    """
+                ),
+                {"org": org_id, "pid": prop_id},
+            )
+        ).all()
+        tokens = [r[0] for r in rows if r[0] and str(r[0]).startswith("ExponentPushToken[")]
+        if not tokens:
+            return
+        messages = [
+            {
+                "to": tok,
+                "sound": "default",
+                "title": title,
+                "body": body_text,
+                "data": payload_data or {},
+            }
+            for tok in tokens
+        ]
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            await client.post("https://exp.host/--/api/v2/push/send", json=messages)
+    except Exception as exc:
+        logger.debug("Expo push skipped: %s", exc)
+
+
 PARTNER_TERMS_COPY = (
     "Arranged with our hotel's trusted local partner. "
     "For your safety, verify the driver's name, plate, and 4-digit pickup code before boarding. "
@@ -2810,6 +2865,24 @@ async def public_submit_room_concierge_request(
             }
 
     await session.commit()
+    if partner_job_payload:
+        await _send_expo_push_to_property(
+            session,
+            org_id,
+            prop_id,
+            f"Partner Pickup · {active_stay['room_number']}",
+            f"{active_stay['guest_name']} requested {item['name']} (Partner: {partner_job_payload['partnerName']}, Code {partner_job_payload['pickupCode']}).",
+            {"type": "partner_job", "jobId": partner_job_payload["id"]},
+        )
+    else:
+        await _send_expo_push_to_property(
+            session,
+            org_id,
+            prop_id,
+            f"QR Concierge · {active_stay['room_number']}",
+            f"{active_stay['guest_name']} requested {item['name']}.",
+            {"type": "concierge_request", "requestId": req_id},
+        )
     return {
         "id": req_id,
         "status": "Pending",
@@ -3373,3 +3446,276 @@ async def public_rate_partner_job(
 
     await session.commit()
     return {"rated": True, "jobId": job_id, "rating": body.rating, "partnerRatingAvg": new_avg}
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Partner Rail: Weekly Payout Sheet -> P&L + Free Expo Staff Push
+# ---------------------------------------------------------------------------
+@app.get("/api/v1/partners/payout-summary")
+async def get_partners_payout_summary(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("audit:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Aggregate completed, unsettled partner jobs per partner for 1-click WhatsApp payout & P&L settlement."""
+    await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "qr_concierge")
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+
+    prop = (
+        await session.execute(
+            text("SELECT name, currency_code FROM prop.properties WHERE id = :pid"),
+            {"pid": prop_id},
+        )
+    ).mappings().first()
+    curr = (prop["currency_code"] if prop else None) or "USD"
+
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT j.id, j.partner_id, j.partner_name, j.partner_phone, j.service_category,
+                       j.item_name, j.room_number, j.guest_name, j.pickup_code,
+                       j.guest_price, j.partner_cost, j.hotel_margin, j.completed_at, j.created_at
+                FROM ops.partner_jobs j
+                WHERE j.organization_id = :org AND j.property_id = :pid
+                  AND j.status = 'done' AND j.payout_settled = FALSE
+                ORDER BY j.partner_name ASC, j.completed_at DESC NULLS LAST, j.created_at DESC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+
+    grouped: dict[str, dict] = {}
+    for r in rows:
+        pid = str(r["partner_id"] or r["partner_name"])
+        if pid not in grouped:
+            grouped[pid] = {
+                "partnerId": str(r["partner_id"]) if r["partner_id"] else "",
+                "partnerName": r["partner_name"] or "Partner",
+                "partnerPhone": r["partner_phone"] or "",
+                "serviceCategory": r["service_category"],
+                "currencyCode": curr,
+                "jobCount": 0,
+                "totalGuestPaid": 0.0,
+                "totalPartnerOwed": 0.0,
+                "totalHotelMargin": 0.0,
+                "jobs": [],
+            }
+        g = grouped[pid]
+        gp = float(r["guest_price"] or 0)
+        pc = float(r["partner_cost"] or 0)
+        hm = float(r["hotel_margin"] or 0)
+        g["jobCount"] += 1
+        g["totalGuestPaid"] = round(g["totalGuestPaid"] + gp, 2)
+        g["totalPartnerOwed"] = round(g["totalPartnerOwed"] + pc, 2)
+        g["totalHotelMargin"] = round(g["totalHotelMargin"] + hm, 2)
+        g["jobs"].append(
+            {
+                "id": str(r["id"]),
+                "itemName": r["item_name"],
+                "roomNumber": r["room_number"],
+                "guestName": r["guest_name"],
+                "pickupCode": r["pickup_code"],
+                "guestPrice": gp,
+                "partnerCost": pc,
+                "hotelMargin": hm,
+                "completedAt": (r["completed_at"] or r["created_at"]).isoformat() if (r["completed_at"] or r["created_at"]) else "",
+            }
+        )
+
+    partners_out = []
+    for g in grouped.values():
+        amt_str = f"{curr} {g['totalPartnerOwed']:,.0f}"
+        g["whatsappSummaryText"] = (
+            f"Weekly Payout — {prop['name'] if prop else 'Hotel'}\n"
+            f"Hi {g['partnerName']}, you completed {g['jobCount']} job{'s' if g['jobCount'] == 1 else ''} "
+            f"for a total payout of {amt_str}. Please confirm once received!"
+        )
+        partners_out.append(g)
+
+    return {
+        "currencyCode": curr,
+        "totalPartnersPending": len(partners_out),
+        "totalPartnerOwed": round(sum(p["totalPartnerOwed"] for p in partners_out), 2),
+        "totalHotelMargin": round(sum(p["totalHotelMargin"] for p in partners_out), 2),
+        "partners": partners_out,
+    }
+
+
+@app.post("/api/v1/partners/{partner_id}/settle-payout")
+async def settle_partner_payout(
+    partner_id: str,
+    body: SettlePayoutRequest,
+    request: Request,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("billing:refund")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Settle all completed unpaid jobs for a partner and auto-post a Paid expense into Hotel P&L (bil.expenses)."""
+    await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "qr_concierge")
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+
+    prop = (
+        await session.execute(
+            text("SELECT currency_code FROM prop.properties WHERE id = :pid"),
+            {"pid": prop_id},
+        )
+    ).mappings().first()
+    curr = (prop["currency_code"] if prop else None) or "USD"
+
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, partner_name, partner_cost, hotel_margin
+                FROM ops.partner_jobs
+                WHERE organization_id = :org AND property_id = :pid
+                  AND partner_id = :part_id
+                  AND status = 'done' AND payout_settled = FALSE
+                FOR UPDATE
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "part_id": partner_id},
+        )
+    ).mappings().all()
+
+    if not rows:
+        return {
+            "settledCount": 0,
+            "totalPartnerPaid": 0.0,
+            "totalHotelMargin": 0.0,
+            "expenseCode": None,
+            "message": "No unsettled completed jobs found for this partner.",
+        }
+
+    job_ids = [str(r["id"]) for r in rows]
+    partner_name = rows[0]["partner_name"] or "Trusted Partner"
+    total_owed = to_money(sum(Decimal(str(r["partner_cost"] or 0)) for r in rows))
+    total_margin = to_money(sum(Decimal(str(r["hotel_margin"] or 0)) for r in rows))
+
+    bdate = date.today()
+    bmonth = bdate.strftime("%Y-%m")
+    exp_id = str(uuid4())
+    exp_code = f"EXP-{bmonth.replace('-', '')}-{exp_id[:4].upper()}"
+    batch_ref = f"PAYOUT-{bdate.strftime('%Y%m%d')}-{exp_id[:4].upper()}"
+
+    await session.execute(
+        text(
+            """
+            UPDATE ops.partner_jobs
+            SET payout_settled = TRUE, payout_batch_ref = :bref, settled_at = NOW(), updated_at = NOW()
+            WHERE id = ANY(CAST(:jids AS uuid[])) AND organization_id = :org
+            """
+        ),
+        {"bref": batch_ref, "jids": job_ids, "org": ctx.organization_id},
+    )
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO bil.expenses (
+                id, organization_id, property_id, code, category, vendor, description,
+                bill_month, bill_date, amount, currency, status, payment_method,
+                reference_no, paid_at, recorded_by
+            )
+            VALUES (
+                :id, :org, :pid, :code, 'Partner Payouts', :ven, :desc,
+                :bm, :bd, :amt, :cur, 'Paid', :pm,
+                :ref, NOW(), :by
+            )
+            """
+        ),
+        {
+            "id": exp_id,
+            "org": ctx.organization_id,
+            "pid": prop_id,
+            "code": exp_code,
+            "ven": partner_name,
+            "desc": f"Weekly Partner Payout ({len(job_ids)} job(s) · Batch {batch_ref})"
+            + (f" · {body.notes.strip()}" if body.notes.strip() else ""),
+            "bm": bmonth,
+            "bd": bdate,
+            "amt": total_owed,
+            "cur": curr,
+            "pm": body.paymentMethod.strip() or "Cash / Bank Transfer",
+            "ref": body.referenceNo.strip() or batch_ref,
+            "by": ctx.email,
+        },
+    )
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="partner.payout_settled",
+        entity_ref=batch_ref,
+        metadata={
+            "partnerId": partner_id,
+            "partnerName": partner_name,
+            "jobs": len(job_ids),
+            "paidAmount": float(total_owed),
+            "hotelMargin": float(total_margin),
+            "expenseCode": exp_code,
+        },
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    await cache_delete_prefix(f"analytics:{ctx.organization_id}:")
+    return {
+        "settledCount": len(job_ids),
+        "batchRef": batch_ref,
+        "expenseCode": exp_code,
+        "totalPartnerPaid": float(total_owed),
+        "totalHotelMargin": float(total_margin),
+        "currencyCode": curr,
+    }
+
+
+@app.post("/api/v1/push-tokens", status_code=status.HTTP_201_CREATED)
+async def register_staff_push_token(
+    body: PushTokenRegisterRequest,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Register a staff device's Expo Push Token for free real-time partner & concierge alerts."""
+    await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO ops.device_push_tokens (
+                organization_id, property_id, user_id, role, expo_push_token, platform, is_active, updated_at
+            )
+            VALUES (:org, :pid, :uid, :role, :tok, :plat, TRUE, NOW())
+            ON CONFLICT (user_id, expo_push_token) DO UPDATE SET
+                property_id = EXCLUDED.property_id,
+                role = EXCLUDED.role,
+                is_active = TRUE,
+                updated_at = NOW()
+            """
+        ),
+        {
+            "org": ctx.organization_id,
+            "pid": prop_id,
+            "uid": ctx.user_id,
+            "role": ctx.role,
+            "tok": body.expoPushToken.strip(),
+            "plat": body.platform.strip().lower()[:24],
+        },
+    )
+    await session.commit()
+    return {"registered": True}

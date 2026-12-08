@@ -1267,6 +1267,7 @@ EXPENSE_CATEGORIES: tuple[str, ...] = (
     "Housekeeping Supplies",
     "Maintenance & Repairs",
     "Marketing & OTA",
+    "Partner Payouts",
     "Rent & Lease",
     "Taxes & Licenses",
     "Other",
