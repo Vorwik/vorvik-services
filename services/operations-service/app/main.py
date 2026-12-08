@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 from contextlib import asynccontextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -15,7 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.audit import record_audit_log
-from vorvik_shared.cache import cache_delete_prefix, check_rate_limit
+from vorvik_shared.cache import cache_delete_prefix, cache_get_json, cache_set_json, check_rate_limit
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import to_money, write_outbox_event
 from vorvik_shared.entitlements import get_org_entitlements, require_feature
@@ -24,6 +25,7 @@ from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase2_schema import ensure_phase2_schema
 from vorvik_shared.phase3_schema import ensure_phase3_schema
 from vorvik_shared.phase7_schema import ensure_phase7_schema
+from vorvik_shared.phase8_schema import ensure_phase8_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
 logger = logging.getLogger("vorvik.operations")
@@ -1983,6 +1985,8 @@ class ConciergeItemCreate(BaseModel):
     description: str = Field(default="", max_length=400)
     category: str = Field(default="upsell")  # upsell | housekeeping | front_desk | transport
     price: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    requiresPartner: bool = Field(default=False)
+    partnerCategory: str = Field(default="", max_length=32)
 
 
 class PublicConciergeRequestCreate(BaseModel):
@@ -1990,11 +1994,147 @@ class PublicConciergeRequestCreate(BaseModel):
     itemId: str
     quantity: int = Field(default=1, ge=1, le=20)
     notes: str = Field(default="", max_length=400)
+    termsAccepted: bool = Field(default=True)
 
 
 class ConciergeRequestAction(BaseModel):
     status: str = Field(default="Completed")  # In Progress | Completed | Declined
     postToFolio: bool = Field(default=False)
+
+
+class PartnerCreateRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=140)
+    serviceCategory: str = Field(default="transfer", max_length=32)  # transfer | tour | laundry | wellness | other
+    whatsappPhone: str = Field(min_length=6, max_length=40)
+    vehiclePlate: str = Field(default="", max_length=40)
+    photoDataUrl: str = Field(default="", max_length=500_000)
+    defaultGuestPrice: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    partnerPayoutCost: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    notes: str = Field(default="", max_length=400)
+
+
+class PartnerUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=140)
+    serviceCategory: str | None = Field(default=None, max_length=32)
+    whatsappPhone: str | None = Field(default=None, min_length=6, max_length=40)
+    vehiclePlate: str | None = Field(default=None, max_length=40)
+    photoDataUrl: str | None = Field(default=None, max_length=500_000)
+    defaultGuestPrice: Decimal | None = Field(default=None, ge=Decimal("0"))
+    partnerPayoutCost: Decimal | None = Field(default=None, ge=Decimal("0"))
+    notes: str | None = Field(default=None, max_length=400)
+    isActive: bool | None = None
+
+
+class PartnerJobTransitionRequest(BaseModel):
+    action: str  # relayed | confirmed | done | cancelled | reassign
+    partnerId: str | None = None
+    notes: str = Field(default="", max_length=400)
+
+
+class PublicPartnerJobRateRequest(BaseModel):
+    rating: int = Field(ge=1, le=5)
+    feedback: str = Field(default="", max_length=400)
+
+
+PARTNER_TERMS_COPY = (
+    "Arranged with our hotel's trusted local partner. "
+    "For your safety, verify the driver's name, plate, and 4-digit pickup code before boarding. "
+    "Charges post directly to your hotel folio."
+)
+
+
+def _normalize_partner_category(raw: str, item_cat: str = "") -> str:
+    val = (raw or "").strip().lower()
+    if val in ("transfer", "tour", "laundry", "wellness", "other"):
+        return val
+    if (item_cat or "").strip().lower() == "transport":
+        return "transfer"
+    return "other"
+
+
+async def _recalculate_folio_totals(session: AsyncSession, org_id: str, folio_id: str, res_code: str = "") -> Decimal:
+    sums = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    COALESCE(SUM(amount) FILTER (WHERE is_credit = FALSE AND is_voided = FALSE), 0) AS charges,
+                    COALESCE(SUM(amount) FILTER (WHERE is_credit = TRUE AND is_voided = FALSE), 0) AS credits
+                FROM bil.folio_items
+                WHERE folio_id = :fid
+                """
+            ),
+            {"fid": folio_id},
+        )
+    ).mappings().first()
+    tot_c = to_money(sums["charges"] or 0)
+    tot_cr = to_money(sums["credits"] or 0)
+    bal = max(Decimal("0.00"), tot_c - tot_cr)
+    f_status = "Settled" if bal <= Decimal("0.00") else ("Partial" if tot_cr > Decimal("0.00") else "Open")
+    await session.execute(
+        text("UPDATE bil.folios SET total_amount = :tot, balance_amount = :bal, status = :st WHERE id = :fid"),
+        {"tot": tot_c, "bal": bal, "st": f_status, "fid": folio_id},
+    )
+    if res_code:
+        await session.execute(
+            text("UPDATE ops.front_desk_items SET balance = :bal WHERE organization_id = :org AND code = :rc"),
+            {"bal": bal, "org": org_id, "rc": res_code},
+        )
+    return bal
+
+
+async def _pick_best_partner(
+    session: AsyncSession,
+    org_id: str,
+    prop_id: str,
+    service_category: str,
+    exclude_partner_id: str | None = None,
+) -> dict | None:
+    params: dict = {"org": org_id, "pid": prop_id, "cat": service_category}
+    excl_sql = ""
+    if exclude_partner_id:
+        excl_sql = "AND CAST(id AS text) <> :excl"
+        params["excl"] = exclude_partner_id
+    row = (
+        await session.execute(
+            text(
+                f"""
+                SELECT id, name, service_category, whatsapp_phone, vehicle_plate, photo_data_url,
+                       default_guest_price, partner_payout_cost, rating_avg, rating_count, sort_priority
+                FROM ops.partners
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                  AND service_category = :cat {excl_sql}
+                ORDER BY sort_priority DESC, rating_avg DESC, created_at ASC
+                LIMIT 1
+                """
+            ),
+            params,
+        )
+    ).mappings().first()
+    if not row and service_category != "other":
+        # Fallback: check any active partner in property if exact category wasn't found
+        params2: dict = {"org": org_id, "pid": prop_id}
+        excl2 = ""
+        if exclude_partner_id:
+            excl2 = "AND CAST(id AS text) <> :excl"
+            params2["excl"] = exclude_partner_id
+        row = (
+            await session.execute(
+                text(
+                    f"""
+                    SELECT id, name, service_category, whatsapp_phone, vehicle_plate, photo_data_url,
+                           default_guest_price, partner_payout_cost, rating_avg, rating_count, sort_priority
+                    FROM ops.partners
+                    WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE {excl2}
+                    ORDER BY CASE WHEN service_category = 'transfer' THEN 0 ELSE 1 END,
+                             sort_priority DESC, rating_avg DESC, created_at ASC
+                    LIMIT 1
+                    """
+                ),
+                params2,
+            )
+        ).mappings().first()
+    return dict(row) if row else None
 
 
 async def _ensure_default_concierge_items(session: AsyncSession, org_id: str, prop_id: str) -> None:
@@ -2042,6 +2182,7 @@ async def list_concierge_menu(
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     await require_feature(session, ctx.organization_id, "qr_concierge")
     prop_id = await _resolve_property_id(session, ctx, property_id)
@@ -2051,7 +2192,9 @@ async def list_concierge_menu(
         await session.execute(
             text(
                 """
-                SELECT id, name, description, category, price, is_active, sort_order
+                SELECT id, name, description, category, price, is_active, sort_order,
+                       COALESCE(requires_partner, FALSE) AS requires_partner,
+                       COALESCE(partner_category, '') AS partner_category
                 FROM ops.concierge_items
                 WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
                 ORDER BY sort_order ASC, created_at ASC
@@ -2068,6 +2211,8 @@ async def list_concierge_menu(
             "category": r["category"],
             "price": float(r["price"] or 0),
             "isActive": bool(r["is_active"]),
+            "requiresPartner": bool(r["requires_partner"]),
+            "partnerCategory": r["partner_category"] or "",
         }
         for r in rows
     ]
@@ -2081,17 +2226,22 @@ async def create_concierge_item(
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     await require_feature(session, ctx.organization_id, "qr_concierge")
     prop_id = await _resolve_property_id(session, ctx, property_id)
     item_id = str(uuid4())
+    cat_val = body.category.strip().lower()
+    req_partner = bool(body.requiresPartner or cat_val == "transport")
+    p_cat = _normalize_partner_category(body.partnerCategory, cat_val) if req_partner else ""
     await session.execute(
         text(
             """
             INSERT INTO ops.concierge_items (
-                id, organization_id, property_id, name, description, category, price, is_active, sort_order
+                id, organization_id, property_id, name, description, category, price,
+                requires_partner, partner_category, is_active, sort_order
             )
-            VALUES (:id, :org, :pid, :nm, :desc, :cat, :pr, TRUE, 20)
+            VALUES (:id, :org, :pid, :nm, :desc, :cat, :pr, :rp, :pcat, TRUE, 20)
             """
         ),
         {
@@ -2100,8 +2250,10 @@ async def create_concierge_item(
             "pid": prop_id,
             "nm": body.name.strip(),
             "desc": body.description.strip(),
-            "cat": body.category.strip().lower(),
+            "cat": cat_val,
             "pr": to_money(body.price),
+            "rp": req_partner,
+            "pcat": p_cat,
         },
     )
     await session.commit()
@@ -2109,8 +2261,10 @@ async def create_concierge_item(
         "id": item_id,
         "name": body.name.strip(),
         "description": body.description.strip(),
-        "category": body.category.strip().lower(),
+        "category": cat_val,
         "price": float(to_money(body.price)),
+        "requiresPartner": req_partner,
+        "partnerCategory": p_cat,
         "isActive": True,
     }
 
@@ -2316,6 +2470,7 @@ async def public_get_room_concierge_menu(
 ):
     """Public In-Room QR Digital Concierge landing payload (no login required)."""
     await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
     prop = (
         await session.execute(
             text(
@@ -2346,7 +2501,9 @@ async def public_get_room_concierge_menu(
         await session.execute(
             text(
                 """
-                SELECT id, name, description, category, price
+                SELECT id, name, description, category, price,
+                       COALESCE(requires_partner, FALSE) AS requires_partner,
+                       COALESCE(partner_category, '') AS partner_category
                 FROM ops.concierge_items
                 WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
                 ORDER BY sort_order ASC, created_at ASC
@@ -2364,6 +2521,7 @@ async def public_get_room_concierge_menu(
         "currencyCode": prop["currency_code"] or "USD",
         "checkOutTime": prop["check_out_time"] or "11:00",
         "roomNumber": room_number,
+        "partnerTerms": PARTNER_TERMS_COPY,
         "items": [
             {
                 "id": str(i["id"]),
@@ -2371,6 +2529,8 @@ async def public_get_room_concierge_menu(
                 "description": i["description"] or "",
                 "category": i["category"],
                 "price": float(i["price"] or 0),
+                "requiresPartner": bool(i["requires_partner"] or i["category"] == "transport"),
+                "partnerCategory": i["partner_category"] or ("transfer" if i["category"] == "transport" else ""),
             }
             for i in items
         ],
@@ -2387,6 +2547,7 @@ async def public_submit_room_concierge_request(
 ):
     """Verified In-Room QR guest request (checks active Checked-In stay + guest last name to prevent spoofing)."""
     await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
     rl = await check_rate_limit(f"rl:qrmenu:{_client_ip(request)}", limit=25, window_seconds=60)
     if not rl.allowed:
         raise HTTPException(status_code=429, detail="Too many requests. Please wait a moment.")
@@ -2441,7 +2602,9 @@ async def public_submit_room_concierge_request(
         await session.execute(
             text(
                 """
-                SELECT id, name, category, price
+                SELECT id, name, category, price,
+                       COALESCE(requires_partner, FALSE) AS requires_partner,
+                       COALESCE(partner_category, '') AS partner_category
                 FROM ops.concierge_items
                 WHERE id = :iid AND organization_id = :org AND property_id = :pid AND is_active = TRUE
                 """
@@ -2521,6 +2684,131 @@ async def public_submit_room_concierge_request(
         except Exception:
             hk_code = None
 
+    # Auto-create Trusted Partner Job if item requires_partner (or transport) and an active partner exists
+    partner_job_payload: dict | None = None
+    is_partner_item = bool(item["requires_partner"] or item["category"] == "transport")
+    if is_partner_item:
+        p_cat = _normalize_partner_category(item["partner_category"], item["category"])
+        partner = await _pick_best_partner(session, org_id, prop_id, p_cat)
+        if partner:
+            job_id = str(uuid4())
+            pickup_code = f"{secrets.randbelow(9000) + 1000}"
+            guest_price = to_money(
+                partner["default_guest_price"] if float(partner["default_guest_price"] or 0) > 0 else total_price
+            )
+            partner_cost = to_money(partner["partner_payout_cost"] or 0)
+            hotel_margin = to_money(guest_price - partner_cost)
+            curr = prop["currency_code"] or "USD"
+
+            folio_id_val: str | None = None
+            folio_code_val = ""
+            folio_item_id_val: str | None = None
+            if guest_price > Decimal("0") and active_stay["code"]:
+                folio = (
+                    await session.execute(
+                        text(
+                            """
+                            SELECT id, code, currency
+                            FROM bil.folios
+                            WHERE organization_id = :org AND reservation_id = :rc
+                            ORDER BY created_at DESC LIMIT 1
+                            """
+                        ),
+                        {"org": org_id, "rc": active_stay["code"]},
+                    )
+                ).mappings().first()
+                if folio:
+                    folio_id_val = str(folio["id"])
+                    folio_code_val = folio["code"]
+                    folio_item_id_val = str(uuid4())
+                    await session.execute(
+                        text(
+                            """
+                            INSERT INTO bil.folio_items (
+                                id, organization_id, folio_id, label, amount, currency,
+                                is_credit, window_no, category, charge_date, tax_amount, posted_by
+                            )
+                            VALUES (
+                                :id, :org, :fid, :lbl, :amt, :cur,
+                                FALSE, 2, 'partner_service', CURRENT_DATE, 0, 'QR Partner Rail'
+                            )
+                            """
+                        ),
+                        {
+                            "id": folio_item_id_val,
+                            "org": org_id,
+                            "fid": folio_id_val,
+                            "lbl": f"[Pending] {item['name']} · {partner['name']} (Code {pickup_code})",
+                            "amt": guest_price,
+                            "cur": folio["currency"] or curr,
+                        },
+                    )
+                    await _recalculate_folio_totals(session, org_id, folio_id_val, active_stay["code"])
+
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO ops.partner_jobs (
+                        id, organization_id, property_id, reservation_id, reservation_code,
+                        room_number, guest_name, concierge_request_id, concierge_item_id,
+                        partner_id, partner_name, partner_phone, vehicle_plate, partner_photo,
+                        service_category, item_name, pickup_code, pickup_details,
+                        guest_price, partner_cost, hotel_margin, currency,
+                        status, folio_id, folio_code, folio_item_id
+                    )
+                    VALUES (
+                        :id, :org, :pid, :rid, :rc,
+                        :rm, :gn, :crid, :ciid,
+                        :part_id, :pname, :pphone, :plate, :photo,
+                        :cat, :inm, :code, :det,
+                        :gp, :pc, :hm, :cur,
+                        'requested', :fid, :fcode, :fiid
+                    )
+                    """
+                ),
+                {
+                    "id": job_id,
+                    "org": org_id,
+                    "pid": prop_id,
+                    "rid": str(active_stay["id"]),
+                    "rc": active_stay["code"],
+                    "rm": active_stay["room_number"],
+                    "gn": active_stay["guest_name"],
+                    "crid": req_id,
+                    "ciid": str(item["id"]),
+                    "part_id": str(partner["id"]),
+                    "pname": partner["name"],
+                    "pphone": partner["whatsapp_phone"],
+                    "plate": partner["vehicle_plate"] or "",
+                    "photo": partner["photo_data_url"] or "",
+                    "cat": partner["service_category"] or p_cat,
+                    "inm": item["name"],
+                    "code": pickup_code,
+                    "det": body.notes.strip(),
+                    "gp": guest_price,
+                    "pc": partner_cost,
+                    "hm": hotel_margin,
+                    "cur": curr,
+                    "fid": folio_id_val,
+                    "fcode": folio_code_val,
+                    "fiid": folio_item_id_val,
+                },
+            )
+            await cache_set_json(f"partner_job:sla:{job_id}", {"active": True}, ttl_seconds=600)
+            partner_job_payload = {
+                "id": job_id,
+                "partnerName": partner["name"],
+                "partnerPhoto": partner["photo_data_url"] or "",
+                "vehiclePlate": partner["vehicle_plate"] or "",
+                "serviceCategory": partner["service_category"] or p_cat,
+                "pickupCode": pickup_code,
+                "guestPrice": float(guest_price),
+                "currencyCode": curr,
+                "status": "requested",
+                "folioCode": folio_code_val,
+                "terms": PARTNER_TERMS_COPY,
+            }
+
     await session.commit()
     return {
         "id": req_id,
@@ -2528,8 +2816,560 @@ async def public_submit_room_concierge_request(
         "roomNumber": active_stay["room_number"],
         "itemName": item["name"],
         "quantity": body.quantity,
-        "totalPrice": float(total_price),
+        "totalPrice": float(partner_job_payload["guestPrice"] if partner_job_payload else total_price),
         "currencyCode": prop["currency_code"] or "USD",
         "autoHousekeepingTask": hk_code,
-        "message": f"Request sent to {prop['name']} team! Our staff will attend to {active_stay['room_number']} shortly.",
+        "partnerJob": partner_job_payload,
+        "message": (
+            f"Confirmed with {partner_job_payload['partnerName']}! Show pickup code {partner_job_payload['pickupCode']}."
+            if partner_job_payload
+            else f"Request sent to {prop['name']} team! Our staff will attend to {active_stay['room_number']} shortly."
+        ),
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 8: Local Partner Rail v2 (Trusted Partners, WhatsApp Relay, 10m SLA & Rating)
+# ---------------------------------------------------------------------------
+def _serialize_partner(r: dict) -> dict:
+    gp = float(r["default_guest_price"] or 0)
+    pc = float(r["partner_payout_cost"] or 0)
+    return {
+        "id": str(r["id"]),
+        "name": r["name"],
+        "serviceCategory": r["service_category"],
+        "whatsappPhone": r["whatsapp_phone"],
+        "vehiclePlate": r["vehicle_plate"] or "",
+        "photoDataUrl": r["photo_data_url"] or "",
+        "defaultGuestPrice": gp,
+        "partnerPayoutCost": pc,
+        "hotelMargin": round(gp - pc, 2),
+        "notes": r["notes"] or "",
+        "ratingAvg": float(r["rating_avg"] or 5.0),
+        "ratingCount": int(r["rating_count"] or 0),
+        "sortPriority": int(r["sort_priority"] or 100),
+        "isActive": bool(r["is_active"]),
+    }
+
+
+@app.get("/api/v1/partners")
+async def list_partners(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "qr_concierge")
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, name, service_category, whatsapp_phone, vehicle_plate, photo_data_url,
+                       default_guest_price, partner_payout_cost, notes, rating_avg, rating_count,
+                       sort_priority, is_active
+                FROM ops.partners
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                ORDER BY sort_priority DESC, rating_avg DESC, created_at ASC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    return [_serialize_partner(dict(r)) for r in rows]
+
+
+@app.post("/api/v1/partners", status_code=status.HTTP_201_CREATED)
+async def create_partner(
+    body: PartnerCreateRequest,
+    request: Request,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("property:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "qr_concierge")
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+
+    cat = _normalize_partner_category(body.serviceCategory)
+    pid = str(uuid4())
+    row = (
+        await session.execute(
+            text(
+                """
+                INSERT INTO ops.partners (
+                    id, organization_id, property_id, name, service_category, whatsapp_phone,
+                    vehicle_plate, photo_data_url, default_guest_price, partner_payout_cost, notes
+                )
+                VALUES (:id, :org, :pid, :nm, :cat, :ph, :pl, :img, :gp, :pc, :nt)
+                RETURNING id, name, service_category, whatsapp_phone, vehicle_plate, photo_data_url,
+                          default_guest_price, partner_payout_cost, notes, rating_avg, rating_count,
+                          sort_priority, is_active
+                """
+            ),
+            {
+                "id": pid,
+                "org": ctx.organization_id,
+                "pid": prop_id,
+                "nm": body.name.strip(),
+                "cat": cat,
+                "ph": body.whatsappPhone.strip(),
+                "pl": body.vehiclePlate.strip().upper(),
+                "img": body.photoDataUrl.strip(),
+                "gp": to_money(body.defaultGuestPrice),
+                "pc": to_money(body.partnerPayoutCost),
+                "nt": body.notes.strip(),
+            },
+        )
+    ).mappings().first()
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="partner.created",
+        entity_ref=body.name.strip(),
+        metadata={"category": cat, "guestPrice": float(body.defaultGuestPrice), "payoutCost": float(body.partnerPayoutCost)},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return _serialize_partner(dict(row))
+
+
+@app.patch("/api/v1/partners/{partner_id}")
+async def update_partner(
+    partner_id: str,
+    body: PartnerUpdateRequest,
+    ctx: TenantContext = Depends(require_permission("property:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "qr_concierge")
+
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE ops.partners
+                SET name = COALESCE(:nm, name),
+                    service_category = COALESCE(:cat, service_category),
+                    whatsapp_phone = COALESCE(:ph, whatsapp_phone),
+                    vehicle_plate = COALESCE(:pl, vehicle_plate),
+                    photo_data_url = COALESCE(:img, photo_data_url),
+                    default_guest_price = COALESCE(:gp, default_guest_price),
+                    partner_payout_cost = COALESCE(:pc, partner_payout_cost),
+                    notes = COALESCE(:nt, notes),
+                    is_active = COALESCE(:act, is_active),
+                    updated_at = NOW()
+                WHERE id = :id AND organization_id = :org
+                RETURNING id, name, service_category, whatsapp_phone, vehicle_plate, photo_data_url,
+                          default_guest_price, partner_payout_cost, notes, rating_avg, rating_count,
+                          sort_priority, is_active
+                """
+            ),
+            {
+                "nm": body.name.strip() if body.name is not None else None,
+                "cat": _normalize_partner_category(body.serviceCategory) if body.serviceCategory is not None else None,
+                "ph": body.whatsappPhone.strip() if body.whatsappPhone is not None else None,
+                "pl": body.vehiclePlate.strip().upper() if body.vehiclePlate is not None else None,
+                "img": body.photoDataUrl.strip() if body.photoDataUrl is not None else None,
+                "gp": to_money(body.defaultGuestPrice) if body.defaultGuestPrice is not None else None,
+                "pc": to_money(body.partnerPayoutCost) if body.partnerPayoutCost is not None else None,
+                "nt": body.notes.strip() if body.notes is not None else None,
+                "act": body.isActive,
+                "id": partner_id,
+                "org": ctx.organization_id,
+            },
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Partner not found")
+    await session.commit()
+    return _serialize_partner(dict(row))
+
+
+@app.delete("/api/v1/partners/{partner_id}")
+async def delete_partner(
+    partner_id: str,
+    ctx: TenantContext = Depends(require_permission("property:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "qr_concierge")
+    res = (
+        await session.execute(
+            text("UPDATE ops.partners SET is_active = FALSE, updated_at = NOW() WHERE id = :id AND organization_id = :org RETURNING id"),
+            {"id": partner_id, "org": ctx.organization_id},
+        )
+    ).first()
+    if not res:
+        raise HTTPException(status_code=404, detail="Partner not found")
+    await session.commit()
+    return {"deleted": True, "id": partner_id}
+
+
+@app.get("/api/v1/partner-jobs")
+async def list_partner_jobs(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "qr_concierge")
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, reservation_code, room_number, guest_name, partner_id, partner_name,
+                       partner_phone, vehicle_plate, partner_photo, service_category, item_name,
+                       pickup_code, pickup_details, guest_price, partner_cost, hotel_margin,
+                       currency, status, folio_code, payout_settled, guest_rating, guest_feedback,
+                       handled_by, relayed_at, confirmed_at, completed_at, created_at
+                FROM ops.partner_jobs
+                WHERE organization_id = :org AND property_id = :pid
+                ORDER BY CASE status
+                           WHEN 'requested' THEN 0
+                           WHEN 'relayed' THEN 1
+                           WHEN 'confirmed' THEN 2
+                           WHEN 'done' THEN 3
+                           ELSE 4
+                         END,
+                         created_at DESC
+                LIMIT 60
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+
+    now = datetime.now(timezone.utc)
+    result = []
+    for r in rows:
+        jid = str(r["id"])
+        st_val = r["status"]
+        escalated = False
+        suggested_next: dict | None = None
+        if st_val in ("requested", "relayed"):
+            sla_cached = await cache_get_json(f"partner_job:sla:{jid}")
+            age_secs = (now - r["created_at"]).total_seconds() if r["created_at"] else 0
+            if sla_cached is None or age_secs >= 600:
+                escalated = True
+                nxt = await _pick_best_partner(
+                    session,
+                    ctx.organization_id,
+                    prop_id,
+                    r["service_category"],
+                    exclude_partner_id=str(r["partner_id"]) if r["partner_id"] else None,
+                )
+                if nxt:
+                    suggested_next = {
+                        "id": str(nxt["id"]),
+                        "name": nxt["name"],
+                        "whatsappPhone": nxt["whatsapp_phone"],
+                        "vehiclePlate": nxt["vehicle_plate"] or "",
+                    }
+        result.append(
+            {
+                "id": jid,
+                "reservationCode": r["reservation_code"] or "",
+                "roomNumber": r["room_number"] or "",
+                "guestName": r["guest_name"],
+                "partnerId": str(r["partner_id"]) if r["partner_id"] else None,
+                "partnerName": r["partner_name"] or "",
+                "partnerPhone": r["partner_phone"] or "",
+                "vehiclePlate": r["vehicle_plate"] or "",
+                "partnerPhoto": r["partner_photo"] or "",
+                "serviceCategory": r["service_category"],
+                "itemName": r["item_name"],
+                "pickupCode": r["pickup_code"],
+                "pickupDetails": r["pickup_details"] or "",
+                "guestPrice": float(r["guest_price"] or 0),
+                "partnerCost": float(r["partner_cost"] or 0),
+                "hotelMargin": float(r["hotel_margin"] or 0),
+                "currencyCode": r["currency"] or "USD",
+                "status": st_val,
+                "folioCode": r["folio_code"] or "",
+                "payoutSettled": bool(r["payout_settled"]),
+                "guestRating": r["guest_rating"],
+                "guestFeedback": r["guest_feedback"] or "",
+                "handledBy": r["handled_by"] or "",
+                "escalated": escalated,
+                "suggestedNextPartner": suggested_next,
+                "createdAt": r["created_at"].isoformat() if r["created_at"] else "",
+            }
+        )
+    return result
+
+
+@app.post("/api/v1/partner-jobs/{job_id}/transition")
+async def transition_partner_job(
+    job_id: str,
+    body: PartnerJobTransitionRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("operations:front_desk")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Move a partner job through requested -> relayed -> confirmed -> done/cancelled (or reassign)."""
+    await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "qr_concierge")
+
+    action = body.action.strip().lower()
+    if action not in ("relayed", "confirmed", "done", "cancelled", "reassign"):
+        raise HTTPException(status_code=422, detail="action must be relayed, confirmed, done, cancelled, or reassign")
+
+    job = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, reservation_code, room_number, guest_name,
+                       partner_id, partner_name, service_category, item_name, pickup_code,
+                       guest_price, currency, status, folio_id, folio_code, folio_item_id
+                FROM ops.partner_jobs
+                WHERE id = :id AND organization_id = :org
+                """
+            ),
+            {"id": job_id, "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Partner job not found")
+
+    prop_id = str(job["property_id"])
+    folio_id_val = str(job["folio_id"]) if job["folio_id"] else None
+    folio_item_id_val = str(job["folio_item_id"]) if job["folio_item_id"] else None
+
+    if action == "reassign":
+        new_p = None
+        if body.partnerId:
+            new_p = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id, name, service_category, whatsapp_phone, vehicle_plate, photo_data_url,
+                               default_guest_price, partner_payout_cost
+                        FROM ops.partners
+                        WHERE id = :pid AND organization_id = :org AND is_active = TRUE
+                        """
+                    ),
+                    {"pid": body.partnerId, "org": ctx.organization_id},
+                )
+            ).mappings().first()
+        else:
+            new_p = await _pick_best_partner(
+                session,
+                ctx.organization_id,
+                prop_id,
+                job["service_category"],
+                exclude_partner_id=str(job["partner_id"]) if job["partner_id"] else None,
+            )
+        if not new_p:
+            raise HTTPException(status_code=404, detail="No alternate active partner available for reassignment")
+
+        new_code = f"{secrets.randbelow(9000) + 1000}"
+        await session.execute(
+            text(
+                """
+                UPDATE ops.partner_jobs
+                SET partner_id = :pid, partner_name = :pn, partner_phone = :ph,
+                    vehicle_plate = :pl, partner_photo = :img, pickup_code = :code,
+                    status = 'requested', handled_by = :by, updated_at = NOW()
+                WHERE id = :id
+                """
+            ),
+            {
+                "pid": str(new_p["id"]),
+                "pn": new_p["name"],
+                "ph": new_p["whatsapp_phone"],
+                "pl": new_p["vehicle_plate"] or "",
+                "img": new_p["photo_data_url"] or "",
+                "code": new_code,
+                "by": ctx.email,
+                "id": job_id,
+            },
+        )
+        if folio_item_id_val:
+            await session.execute(
+                text("UPDATE bil.folio_items SET label = :lbl WHERE id = :fiid"),
+                {"lbl": f"[Pending] {job['item_name']} · {new_p['name']} (Code {new_code})", "fiid": folio_item_id_val},
+            )
+        await cache_set_json(f"partner_job:sla:{job_id}", {"active": True}, ttl_seconds=600)
+        await session.commit()
+        return {"id": job_id, "status": "requested", "partnerName": new_p["name"], "pickupCode": new_code}
+
+    # Ensure folio item exists on confirm/done if guestPrice > 0
+    if action in ("confirmed", "done") and not folio_item_id_val and float(job["guest_price"] or 0) > 0 and job["reservation_code"]:
+        folio = (
+            await session.execute(
+                text(
+                    "SELECT id, code, currency FROM bil.folios WHERE organization_id = :org AND reservation_id = :rc ORDER BY created_at DESC LIMIT 1"
+                ),
+                {"org": ctx.organization_id, "rc": job["reservation_code"]},
+            )
+        ).mappings().first()
+        if folio:
+            folio_id_val = str(folio["id"])
+            folio_item_id_val = str(uuid4())
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO bil.folio_items (
+                        id, organization_id, folio_id, label, amount, currency,
+                        is_credit, window_no, category, charge_date, tax_amount, posted_by
+                    )
+                    VALUES (:id, :org, :fid, :lbl, :amt, :cur, FALSE, 2, 'partner_service', CURRENT_DATE, 0, :by)
+                    """
+                ),
+                {
+                    "id": folio_item_id_val,
+                    "org": ctx.organization_id,
+                    "fid": folio_id_val,
+                    "lbl": f"{job['item_name']} · {job['partner_name']} (Code {job['pickup_code']})",
+                    "amt": to_money(job["guest_price"]),
+                    "cur": folio["currency"] or job["currency"] or "USD",
+                    "by": ctx.email,
+                },
+            )
+            await session.execute(
+                text("UPDATE ops.partner_jobs SET folio_id = :fid, folio_code = :fc, folio_item_id = :fiid WHERE id = :id"),
+                {"fid": folio_id_val, "fc": folio["code"], "fiid": folio_item_id_val, "id": job_id},
+            )
+            await _recalculate_folio_totals(session, ctx.organization_id, folio_id_val, job["reservation_code"])
+
+    if action == "done" and folio_item_id_val:
+        await session.execute(
+            text("UPDATE bil.folio_items SET label = :lbl WHERE id = :fiid"),
+            {"lbl": f"{job['item_name']} · {job['partner_name']} (Code {job['pickup_code']})", "fiid": folio_item_id_val},
+        )
+        if folio_id_val:
+            await _recalculate_folio_totals(session, ctx.organization_id, folio_id_val, job["reservation_code"])
+
+    if action == "cancelled" and folio_item_id_val:
+        await session.execute(
+            text("UPDATE bil.folio_items SET is_voided = TRUE, void_reason = 'Partner job cancelled' WHERE id = :fiid"),
+            {"fiid": folio_item_id_val},
+        )
+        if folio_id_val:
+            await _recalculate_folio_totals(session, ctx.organization_id, folio_id_val, job["reservation_code"])
+
+    ts_col = {
+        "relayed": "relayed_at = COALESCE(relayed_at, NOW())",
+        "confirmed": "confirmed_at = COALESCE(confirmed_at, NOW())",
+        "done": "completed_at = COALESCE(completed_at, NOW())",
+        "cancelled": "cancelled_at = COALESCE(cancelled_at, NOW())",
+    }[action]
+
+    await session.execute(
+        text(
+            f"""
+            UPDATE ops.partner_jobs
+            SET status = :st, handled_by = :by, {ts_col}, updated_at = NOW()
+            WHERE id = :id
+            """
+        ),
+        {"st": action, "by": ctx.email, "id": job_id},
+    )
+    if action == "relayed":
+        await cache_set_json(f"partner_job:sla:{job_id}", {"active": True}, ttl_seconds=600)
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action=f"partner_job.{action}",
+        entity_ref=job["pickup_code"],
+        metadata={"partner": job["partner_name"], "room": job["room_number"], "item": job["item_name"]},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"id": job_id, "status": action, "folioCode": job["folio_code"] or ""}
+
+
+@app.post("/api/v1/public/partner-jobs/{job_id}/rate")
+async def public_rate_partner_job(
+    job_id: str,
+    body: PublicPartnerJobRateRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """1-tap post-ride guest feedback; bad ratings automatically lower partner priority."""
+    await ensure_phase7_schema(session)
+    await ensure_phase8_schema(session)
+    rl = await check_rate_limit(f"rl:ratepartner:{_client_ip(request)}", limit=20, window_seconds=60)
+    if not rl.allowed:
+        raise HTTPException(status_code=429, detail="Too many rating requests.")
+
+    job = (
+        await session.execute(
+            text("SELECT id, organization_id, partner_id, status FROM ops.partner_jobs WHERE id = :id"),
+            {"id": job_id},
+        )
+    ).mappings().first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Partner job not found")
+
+    org_id = str(job["organization_id"])
+    await set_tenant_rls_context(session, org_id)
+
+    await session.execute(
+        text(
+            """
+            UPDATE ops.partner_jobs
+            SET guest_rating = :rt, guest_feedback = :fb, rated_at = NOW(), updated_at = NOW()
+            WHERE id = :id
+            """
+        ),
+        {"rt": body.rating, "fb": body.feedback.strip(), "id": job_id},
+    )
+
+    new_avg = float(body.rating)
+    if job["partner_id"]:
+        agg = (
+            await session.execute(
+                text(
+                    """
+                    SELECT COUNT(*) AS cnt, COALESCE(AVG(guest_rating), 5.0) AS avg_r
+                    FROM ops.partner_jobs
+                    WHERE partner_id = :pid AND guest_rating IS NOT NULL
+                    """
+                ),
+                {"pid": str(job["partner_id"])},
+            )
+        ).mappings().first()
+        cnt = int(agg["cnt"] or 1)
+        new_avg = round(float(agg["avg_r"] or body.rating), 2)
+        # Adjust sort_priority dynamically: 5* adds +10, <=2* drops -35 so low-rated drivers move down
+        delta = 10 if body.rating >= 5 else (0 if body.rating >= 3 else -35)
+        await session.execute(
+            text(
+                """
+                UPDATE ops.partners
+                SET rating_avg = :avg, rating_count = :cnt,
+                    sort_priority = GREATEST(0, LEAST(200, sort_priority + :delta)),
+                    updated_at = NOW()
+                WHERE id = :pid
+                """
+            ),
+            {"avg": Decimal(str(new_avg)), "cnt": cnt, "delta": delta, "pid": str(job["partner_id"])},
+        )
+
+    await session.commit()
+    return {"rated": True, "jobId": job_id, "rating": body.rating, "partnerRatingAvg": new_avg}

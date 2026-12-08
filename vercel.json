@@ -57,6 +57,7 @@
     { "source": "/api/v1/tape-chart/:path*", "destination": "/api/reservation.py" },
     { "source": "/api/v1/tape-chart", "destination": "/api/reservation.py" },
     { "source": "/api/v1/public/room-menu/:path*", "destination": "/api/operations.py" },
+    { "source": "/api/v1/public/partner-jobs/:path*", "destination": "/api/operations.py" },
     { "source": "/api/v1/public/:path*", "destination": "/api/reservation.py" },
     { "source": "/api/v1/ical/:path*", "destination": "/api/reservation.py" },
     { "source": "/api/v1/channels/:path*", "destination": "/api/reservation.py" },
@@ -88,6 +89,10 @@
     { "source": "/api/v1/shifts", "destination": "/api/operations.py" },
     { "source": "/api/v1/concierge/:path*", "destination": "/api/operations.py" },
     { "source": "/api/v1/concierge", "destination": "/api/operations.py" },
+    { "source": "/api/v1/partners/:path*", "destination": "/api/operations.py" },
+    { "source": "/api/v1/partners", "destination": "/api/operations.py" },
+    { "source": "/api/v1/partner-jobs/:path*", "destination": "/api/operations.py" },
+    { "source": "/api/v1/partner-jobs", "destination": "/api/operations.py" },
 
     { "source": "/api/v1/analytics/:path*", "destination": "/api/analytics.py" },
     { "source": "/api/v1/exports/:path*", "destination": "/api/analytics.py" },
