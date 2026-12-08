@@ -2382,8 +2382,8 @@ async def public_submit_room_concierge_request(
 ):
     """Verified In-Room QR guest request (checks active Checked-In stay + guest last name to prevent spoofing)."""
     await ensure_phase7_schema(session)
-    allowed = await check_rate_limit(f"rl:qrmenu:{_client_ip(request)}", max_requests=25, window_seconds=60)
-    if not allowed:
+    rl = await check_rate_limit(f"rl:qrmenu:{_client_ip(request)}", limit=25, window_seconds=60)
+    if not rl.allowed:
         raise HTTPException(status_code=429, detail="Too many requests. Please wait a moment.")
 
     prop = (

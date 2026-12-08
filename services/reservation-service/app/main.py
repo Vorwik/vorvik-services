@@ -2900,8 +2900,8 @@ async def public_submit_pre_checkin(
 ):
     """Public pre-arrival check-in submission (writes legal ID, nationality, ETA & signature)."""
     await ensure_phase7_schema(session)
-    allowed = await check_rate_limit(f"rl:precheckin:{_client_ip(request)}", max_requests=20, window_seconds=60)
-    if not allowed:
+    rl = await check_rate_limit(f"rl:precheckin:{_client_ip(request)}", limit=20, window_seconds=60)
+    if not rl.allowed:
         raise HTTPException(status_code=429, detail="Too many requests. Please wait a minute.")
 
     row = (
