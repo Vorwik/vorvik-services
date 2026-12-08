@@ -70,6 +70,11 @@
     { "source": "/api/v1/folios", "destination": "/api/billing.py" },
     { "source": "/api/v1/payments/:path*", "destination": "/api/billing.py" },
     { "source": "/api/v1/webhooks/payments", "destination": "/api/billing.py" },
+    { "source": "/api/v1/expenses/:path*", "destination": "/api/billing.py" },
+    { "source": "/api/v1/expenses", "destination": "/api/billing.py" },
+    { "source": "/api/v1/payroll/:path*", "destination": "/api/billing.py" },
+    { "source": "/api/v1/payroll", "destination": "/api/billing.py" },
+    { "source": "/api/v1/finance/:path*", "destination": "/api/billing.py" },
 
     { "source": "/api/v1/front-desk/:path*", "destination": "/api/operations.py" },
     { "source": "/api/v1/front-desk", "destination": "/api/operations.py" },

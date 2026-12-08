@@ -25,6 +25,7 @@ FEATURE_LABELS: dict[str, str] = {
     "audit_log": "Immutable Anti-Fraud Audit Trail",
     "owner_watchdog": "Owner Anti-Theft & Cash Leakage Watchdog",
     "qr_concierge": "In-Room QR Digital Concierge & Upsell Menu",
+    "expenses_payroll": "Staff Payroll, Utility Bills & Live Hotel P&L",
 }
 
 DEFAULT_STARTER_FEATURES: dict[str, bool] = {k: False for k in FEATURE_LABELS}

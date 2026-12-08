@@ -86,6 +86,80 @@ PHASE7_DDL: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_concierge_requests_org_prop
         ON ops.concierge_requests (organization_id, property_id, status, created_at DESC)
     """,
+    """
+    CREATE TABLE IF NOT EXISTS bil.expenses (
+        id              UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        organization_id UUID NOT NULL,
+        property_id     UUID NOT NULL,
+        code            VARCHAR(32) NOT NULL,
+        category        VARCHAR(48) NOT NULL,
+        vendor          VARCHAR(160) NOT NULL DEFAULT '',
+        description     TEXT NOT NULL DEFAULT '',
+        bill_month      VARCHAR(7) NOT NULL,
+        bill_date       DATE NOT NULL DEFAULT CURRENT_DATE,
+        due_date        DATE,
+        amount          NUMERIC(12,2) NOT NULL DEFAULT 0.00,
+        currency        VARCHAR(8) NOT NULL DEFAULT 'USD',
+        meter_units     NUMERIC(12,2),
+        unit_label      VARCHAR(16) NOT NULL DEFAULT '',
+        status          VARCHAR(16) NOT NULL DEFAULT 'Unpaid',
+        payment_method  VARCHAR(48) NOT NULL DEFAULT '',
+        reference_no    VARCHAR(120) NOT NULL DEFAULT '',
+        paid_at         TIMESTAMPTZ,
+        recorded_by     VARCHAR(160) NOT NULL DEFAULT '',
+        created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_bil_expenses_org_prop_month
+        ON bil.expenses (organization_id, property_id, bill_month DESC, created_at DESC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS bil.staff_payroll_profiles (
+        id                UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        organization_id   UUID NOT NULL,
+        property_id       UUID NOT NULL,
+        staff_user_id     UUID,
+        employee_name     VARCHAR(160) NOT NULL,
+        role_title        VARCHAR(80) NOT NULL DEFAULT 'Staff',
+        department        VARCHAR(64) NOT NULL DEFAULT 'Operations',
+        base_salary       NUMERIC(12,2) NOT NULL DEFAULT 0.00,
+        default_allowance NUMERIC(12,2) NOT NULL DEFAULT 0.00,
+        bank_details      VARCHAR(200) NOT NULL DEFAULT '',
+        is_active         BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS bil.payroll_runs (
+        id                   UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        organization_id      UUID NOT NULL,
+        property_id          UUID NOT NULL,
+        code                 VARCHAR(32) NOT NULL,
+        profile_id           UUID REFERENCES bil.staff_payroll_profiles(id) ON DELETE SET NULL,
+        employee_name        VARCHAR(160) NOT NULL,
+        role_title           VARCHAR(80) NOT NULL DEFAULT 'Staff',
+        department           VARCHAR(64) NOT NULL DEFAULT 'Operations',
+        pay_month            VARCHAR(7) NOT NULL,
+        base_salary          NUMERIC(12,2) NOT NULL DEFAULT 0.00,
+        overtime_bonus       NUMERIC(12,2) NOT NULL DEFAULT 0.00,
+        service_charge_share NUMERIC(12,2) NOT NULL DEFAULT 0.00,
+        deductions           NUMERIC(12,2) NOT NULL DEFAULT 0.00,
+        net_pay              NUMERIC(12,2) NOT NULL DEFAULT 0.00,
+        currency             VARCHAR(8) NOT NULL DEFAULT 'USD',
+        status               VARCHAR(16) NOT NULL DEFAULT 'Pending',
+        payment_method       VARCHAR(48) NOT NULL DEFAULT '',
+        reference_no         VARCHAR(120) NOT NULL DEFAULT '',
+        notes                TEXT NOT NULL DEFAULT '',
+        paid_at              TIMESTAMPTZ,
+        processed_by         VARCHAR(160) NOT NULL DEFAULT '',
+        created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_bil_payroll_runs_org_prop_month
+        ON bil.payroll_runs (organization_id, property_id, pay_month DESC, created_at DESC)
+    """,
 )
 
 _PHASE7_READY = False

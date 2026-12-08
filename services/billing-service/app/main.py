@@ -25,6 +25,7 @@ from vorvik_shared.events import claim_event_once, run_event_consumer, trigger_o
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.pdf import render_folio_invoice_pdf
 from vorvik_shared.phase3_schema import ensure_phase3_schema
+from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 from vorvik_shared.storage import download_bytes, generate_presigned_url, upload_bytes
 
@@ -1249,4 +1250,869 @@ async def email_folio_invoice(
         "window": window,
         "pdfBytes": len(pdf_bytes),
         "emailDelivery": delivery,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Operating Expenses, Utility Bills, Staff Payroll & Live Hotel P&L
+# (Structured for Future VORWIK Intelligence Layer)
+# ---------------------------------------------------------------------------
+EXPENSE_CATEGORIES: tuple[str, ...] = (
+    "Electricity",
+    "Water",
+    "Internet & Telecom",
+    "Gas & Fuel",
+    "Laundry & Linen",
+    "F&B Supplies",
+    "Housekeeping Supplies",
+    "Maintenance & Repairs",
+    "Marketing & OTA",
+    "Rent & Lease",
+    "Taxes & Licenses",
+    "Other",
+)
+
+
+class CreateExpenseRequest(BaseModel):
+    category: str = Field(min_length=2, max_length=48)
+    vendor: str = Field(default="", max_length=160)
+    description: str = Field(default="", max_length=500)
+    billMonth: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}$")
+    billDate: date | None = None
+    dueDate: date | None = None
+    amount: Decimal = Field(gt=Decimal("0"))
+    meterUnits: Decimal | None = Field(default=None, ge=Decimal("0"))
+    unitLabel: str = Field(default="", max_length=16)
+    status: str = Field(default="Unpaid")  # Unpaid | Paid
+    paymentMethod: str = Field(default="", max_length=48)
+    referenceNo: str = Field(default="", max_length=120)
+
+
+class PayItemRequest(BaseModel):
+    paymentMethod: str = Field(default="Bank Transfer", max_length=48)
+    referenceNo: str = Field(default="", max_length=120)
+
+
+class CreatePayrollProfileRequest(BaseModel):
+    employeeName: str = Field(min_length=2, max_length=160)
+    roleTitle: str = Field(default="Staff", max_length=80)
+    department: str = Field(default="Operations", max_length=64)
+    baseSalary: Decimal = Field(ge=Decimal("0"))
+    defaultAllowance: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    bankDetails: str = Field(default="", max_length=200)
+    staffUserId: str | None = None
+
+
+class GeneratePayrollRequest(BaseModel):
+    payMonth: str = Field(pattern=r"^\d{4}-\d{2}$")
+    serviceChargePool: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+
+
+class CreatePayrollRunRequest(BaseModel):
+    profileId: str | None = None
+    employeeName: str = Field(min_length=2, max_length=160)
+    roleTitle: str = Field(default="Staff", max_length=80)
+    department: str = Field(default="Operations", max_length=64)
+    payMonth: str = Field(pattern=r"^\d{4}-\d{2}$")
+    baseSalary: Decimal = Field(ge=Decimal("0"))
+    overtimeBonus: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    serviceChargeShare: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    deductions: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    notes: str = Field(default="", max_length=400)
+
+
+def _default_month() -> str:
+    return date.today().strftime("%Y-%m")
+
+
+def _month_bounds(ym: str) -> tuple[date, date]:
+    y, m = int(ym[:4]), int(ym[5:7])
+    start = date(y, m, 1)
+    if m == 12:
+        end = date(y + 1, 1, 1)
+    else:
+        end = date(y, m + 1, 1)
+    return start, end
+
+
+@app.get("/api/v1/expenses")
+async def list_expenses(
+    month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+    category: str | None = Query(default=None),
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("audit:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """List utility & operating bills for a property (restricted to Owner/Admin/Manager/Accountant)."""
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "expenses_payroll")
+    prop = await _resolve_property(session, ctx, property_id)
+    prop_id = str(prop["id"])
+    curr = prop["currency_code"] or "USD"
+
+    clauses = ["organization_id = :org", "property_id = :pid"]
+    params: dict = {"org": ctx.organization_id, "pid": prop_id}
+    if month:
+        clauses.append("bill_month = :m")
+        params["m"] = month
+    if category and category != "All":
+        clauses.append("category = :cat")
+        params["cat"] = category
+
+    rows = (
+        await session.execute(
+            text(
+                f"""
+                SELECT id, code, category, vendor, description, bill_month, bill_date, due_date,
+                       amount, currency, meter_units, unit_label, status, payment_method,
+                       reference_no, paid_at, recorded_by, created_at
+                FROM bil.expenses
+                WHERE {' AND '.join(clauses)}
+                ORDER BY bill_month DESC, bill_date DESC, created_at DESC
+                LIMIT 200
+                """
+            ),
+            params,
+        )
+    ).mappings().all()
+
+    today = date.today()
+    items = []
+    by_cat: dict[str, float] = {}
+    total_amt = 0.0
+    unpaid_amt = 0.0
+    overdue_cnt = 0
+    for r in rows:
+        amt = float(r["amount"] or 0)
+        total_amt += amt
+        by_cat[r["category"]] = round(by_cat.get(r["category"], 0.0) + amt, 2)
+        st = r["status"] or "Unpaid"
+        is_overdue = bool(st != "Paid" and r["due_date"] and r["due_date"] < today)
+        if st != "Paid":
+            unpaid_amt += amt
+        if is_overdue:
+            overdue_cnt += 1
+        items.append(
+            {
+                "id": str(r["id"]),
+                "code": r["code"],
+                "category": r["category"],
+                "vendor": r["vendor"] or "",
+                "description": r["description"] or "",
+                "billMonth": r["bill_month"],
+                "billDate": r["bill_date"].isoformat() if r["bill_date"] else "",
+                "dueDate": r["due_date"].isoformat() if r["due_date"] else None,
+                "amount": round(amt, 2),
+                "currency": r["currency"] or curr,
+                "meterUnits": float(r["meter_units"]) if r["meter_units"] is not None else None,
+                "unitLabel": r["unit_label"] or "",
+                "status": "Overdue" if is_overdue else st,
+                "paymentMethod": r["payment_method"] or "",
+                "referenceNo": r["reference_no"] or "",
+                "paidAt": r["paid_at"].isoformat() if r["paid_at"] else None,
+                "recordedBy": r["recorded_by"] or "",
+            }
+        )
+
+    return {
+        "currencyCode": curr,
+        "month": month or "all",
+        "categories": list(EXPENSE_CATEGORIES),
+        "totalAmount": round(total_amt, 2),
+        "unpaidAmount": round(unpaid_amt, 2),
+        "overdueCount": overdue_cnt,
+        "byCategory": [
+            {"category": k, "amount": v}
+            for k, v in sorted(by_cat.items(), key=lambda x: x[1], reverse=True)
+        ],
+        "items": items,
+    }
+
+
+@app.post("/api/v1/expenses", status_code=status.HTTP_201_CREATED)
+async def create_expense(
+    body: CreateExpenseRequest,
+    request: Request,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("billing:refund")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Log an electricity, water, internet, supplies, or operating bill."""
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "expenses_payroll")
+    prop = await _resolve_property(session, ctx, property_id)
+    prop_id = str(prop["id"])
+    curr = prop["currency_code"] or "USD"
+
+    bdate = body.billDate or date.today()
+    bmonth = body.billMonth or bdate.strftime("%Y-%m")
+    amt = to_money(body.amount)
+    exp_id = str(uuid4())
+    code = f"EXP-{bmonth.replace('-', '')}-{exp_id[:4].upper()}"
+    st_val = "Paid" if body.status.lower() == "paid" else "Unpaid"
+    unit_lbl = body.unitLabel.strip()
+    if not unit_lbl and body.meterUnits is not None:
+        if body.category.lower() == "electricity":
+            unit_lbl = "kWh"
+        elif body.category.lower() == "water":
+            unit_lbl = "m3"
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO bil.expenses (
+                id, organization_id, property_id, code, category, vendor, description,
+                bill_month, bill_date, due_date, amount, currency, meter_units, unit_label,
+                status, payment_method, reference_no, paid_at, recorded_by
+            )
+            VALUES (
+                :id, :org, :pid, :code, :cat, :ven, :desc,
+                :bm, :bd, :dd, :amt, :cur, :mu, :ul,
+                :st, :pm, :ref, CASE WHEN :st = 'Paid' THEN NOW() ELSE NULL END, :by
+            )
+            """
+        ),
+        {
+            "id": exp_id,
+            "org": ctx.organization_id,
+            "pid": prop_id,
+            "code": code,
+            "cat": body.category.strip(),
+            "ven": body.vendor.strip(),
+            "desc": body.description.strip(),
+            "bm": bmonth,
+            "bd": bdate,
+            "dd": body.dueDate,
+            "amt": amt,
+            "cur": curr,
+            "mu": body.meterUnits,
+            "ul": unit_lbl,
+            "st": st_val,
+            "pm": body.paymentMethod.strip(),
+            "ref": body.referenceNo.strip(),
+            "by": ctx.email,
+        },
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="expense.recorded",
+        entity_ref=code,
+        metadata={"category": body.category.strip(), "amount": float(amt), "month": bmonth, "status": st_val},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"id": exp_id, "code": code, "status": st_val, "amount": float(amt), "billMonth": bmonth}
+
+
+@app.post("/api/v1/expenses/{expense_id}/pay")
+async def mark_expense_paid(
+    expense_id: str,
+    body: PayItemRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("billing:refund")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE bil.expenses
+                SET status = 'Paid',
+                    payment_method = :pm,
+                    reference_no = :ref,
+                    paid_at = NOW()
+                WHERE id = :id AND organization_id = :org
+                RETURNING id, code, property_id, amount
+                """
+            ),
+            {"pm": body.paymentMethod.strip(), "ref": body.referenceNo.strip(), "id": expense_id, "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Expense bill not found")
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(row["property_id"]),
+        action="expense.paid",
+        entity_ref=row["code"],
+        metadata={"amount": float(row["amount"]), "paymentMethod": body.paymentMethod.strip()},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"id": str(row["id"]), "code": row["code"], "status": "Paid"}
+
+
+@app.delete("/api/v1/expenses/{expense_id}")
+async def delete_expense(
+    expense_id: str,
+    ctx: TenantContext = Depends(require_permission("billing:refund")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await session.execute(
+        text("DELETE FROM bil.expenses WHERE id = :id AND organization_id = :org"),
+        {"id": expense_id, "org": ctx.organization_id},
+    )
+    await session.commit()
+    return {"deleted": True, "id": expense_id}
+
+
+@app.get("/api/v1/payroll/profiles")
+async def list_payroll_profiles(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("audit:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "expenses_payroll")
+    prop = await _resolve_property(session, ctx, property_id)
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, employee_name, role_title, department, base_salary,
+                       default_allowance, bank_details, is_active, created_at
+                FROM bil.staff_payroll_profiles
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                ORDER BY department ASC, employee_name ASC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": str(prop["id"])},
+        )
+    ).mappings().all()
+    return [
+        {
+            "id": str(r["id"]),
+            "employeeName": r["employee_name"],
+            "roleTitle": r["role_title"],
+            "department": r["department"],
+            "baseSalary": float(r["base_salary"] or 0),
+            "defaultAllowance": float(r["default_allowance"] or 0),
+            "bankDetails": r["bank_details"] or "",
+            "isActive": bool(r["is_active"]),
+        }
+        for r in rows
+    ]
+
+
+@app.post("/api/v1/payroll/profiles", status_code=status.HTTP_201_CREATED)
+async def create_payroll_profile(
+    body: CreatePayrollProfileRequest,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("billing:refund")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "expenses_payroll")
+    prop = await _resolve_property(session, ctx, property_id)
+    pid = str(uuid4())
+    await session.execute(
+        text(
+            """
+            INSERT INTO bil.staff_payroll_profiles (
+                id, organization_id, property_id, staff_user_id, employee_name,
+                role_title, department, base_salary, default_allowance, bank_details, is_active
+            )
+            VALUES (:id, :org, :prop, :suid, :nm, :rt, :dept, :sal, :allw, :bank, TRUE)
+            """
+        ),
+        {
+            "id": pid,
+            "org": ctx.organization_id,
+            "prop": str(prop["id"]),
+            "suid": body.staffUserId,
+            "nm": body.employeeName.strip(),
+            "rt": body.roleTitle.strip(),
+            "dept": body.department.strip(),
+            "sal": to_money(body.baseSalary),
+            "allw": to_money(body.defaultAllowance),
+            "bank": body.bankDetails.strip(),
+        },
+    )
+    await session.commit()
+    return {
+        "id": pid,
+        "employeeName": body.employeeName.strip(),
+        "roleTitle": body.roleTitle.strip(),
+        "department": body.department.strip(),
+        "baseSalary": float(to_money(body.baseSalary)),
+        "defaultAllowance": float(to_money(body.defaultAllowance)),
+    }
+
+
+@app.delete("/api/v1/payroll/profiles/{profile_id}")
+async def delete_payroll_profile(
+    profile_id: str,
+    ctx: TenantContext = Depends(require_permission("billing:refund")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await session.execute(
+        text("UPDATE bil.staff_payroll_profiles SET is_active = FALSE WHERE id = :id AND organization_id = :org"),
+        {"id": profile_id, "org": ctx.organization_id},
+    )
+    await session.commit()
+    return {"deleted": True, "id": profile_id}
+
+
+@app.get("/api/v1/payroll/runs")
+async def list_payroll_runs(
+    month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("audit:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "expenses_payroll")
+    prop = await _resolve_property(session, ctx, property_id)
+    curr = prop["currency_code"] or "USD"
+    ym = month or _default_month()
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, code, profile_id, employee_name, role_title, department, pay_month,
+                       base_salary, overtime_bonus, service_charge_share, deductions, net_pay,
+                       currency, status, payment_method, reference_no, notes, paid_at, processed_by
+                FROM bil.payroll_runs
+                WHERE organization_id = :org AND property_id = :pid AND pay_month = :ym
+                ORDER BY department ASC, employee_name ASC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": str(prop["id"]), "ym": ym},
+        )
+    ).mappings().all()
+
+    total_net = sum(float(r["net_pay"] or 0) for r in rows)
+    paid_net = sum(float(r["net_pay"] or 0) for r in rows if r["status"] == "Paid")
+    return {
+        "currencyCode": curr,
+        "payMonth": ym,
+        "totalNetPay": round(total_net, 2),
+        "paidNetPay": round(paid_net, 2),
+        "pendingNetPay": round(max(0.0, total_net - paid_net), 2),
+        "items": [
+            {
+                "id": str(r["id"]),
+                "code": r["code"],
+                "profileId": str(r["profile_id"]) if r["profile_id"] else None,
+                "employeeName": r["employee_name"],
+                "roleTitle": r["role_title"],
+                "department": r["department"],
+                "payMonth": r["pay_month"],
+                "baseSalary": float(r["base_salary"] or 0),
+                "overtimeBonus": float(r["overtime_bonus"] or 0),
+                "serviceChargeShare": float(r["service_charge_share"] or 0),
+                "deductions": float(r["deductions"] or 0),
+                "netPay": float(r["net_pay"] or 0),
+                "currency": r["currency"] or curr,
+                "status": r["status"],
+                "paymentMethod": r["payment_method"] or "",
+                "referenceNo": r["reference_no"] or "",
+                "notes": r["notes"] or "",
+                "paidAt": r["paid_at"].isoformat() if r["paid_at"] else None,
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.post("/api/v1/payroll/runs/generate", status_code=status.HTTP_201_CREATED)
+async def generate_monthly_payroll(
+    body: GeneratePayrollRequest,
+    request: Request,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("billing:refund")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Idempotently generate monthly payroll slips for all active employees (splits optional service charge pool)."""
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "expenses_payroll")
+    prop = await _resolve_property(session, ctx, property_id)
+    prop_id = str(prop["id"])
+    curr = prop["currency_code"] or "USD"
+
+    profiles = (
+        await session.execute(
+            text(
+                """
+                SELECT id, employee_name, role_title, department, base_salary, default_allowance
+                FROM bil.staff_payroll_profiles
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                ORDER BY employee_name ASC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    if not profiles:
+        raise HTTPException(status_code=400, detail="Add at least one staff payroll profile first.")
+
+    existing_ids = {
+        str(r[0])
+        for r in (
+            await session.execute(
+                text(
+                    """
+                    SELECT profile_id FROM bil.payroll_runs
+                    WHERE organization_id = :org AND property_id = :pid
+                      AND pay_month = :ym AND profile_id IS NOT NULL
+                    """
+                ),
+                {"org": ctx.organization_id, "pid": prop_id, "ym": body.payMonth},
+            )
+        ).all()
+    }
+
+    per_head_sc = to_money(body.serviceChargePool / Decimal(len(profiles))) if body.serviceChargePool > 0 else Decimal("0.00")
+    created = 0
+    for p in profiles:
+        if str(p["id"]) in existing_ids:
+            continue
+        run_id = str(uuid4())
+        code = f"PAY-{body.payMonth.replace('-', '')}-{run_id[:4].upper()}"
+        base = to_money(p["base_salary"] or 0)
+        bonus = to_money(p["default_allowance"] or 0)
+        net = to_money(base + bonus + per_head_sc)
+        await session.execute(
+            text(
+                """
+                INSERT INTO bil.payroll_runs (
+                    id, organization_id, property_id, code, profile_id,
+                    employee_name, role_title, department, pay_month,
+                    base_salary, overtime_bonus, service_charge_share, deductions,
+                    net_pay, currency, status, processed_by
+                )
+                VALUES (
+                    :id, :org, :pid, :code, :prof,
+                    :nm, :rt, :dept, :ym,
+                    :base, :bonus, :sc, 0,
+                    :net, :cur, 'Pending', :by
+                )
+                """
+            ),
+            {
+                "id": run_id,
+                "org": ctx.organization_id,
+                "pid": prop_id,
+                "code": code,
+                "prof": str(p["id"]),
+                "nm": p["employee_name"],
+                "rt": p["role_title"],
+                "dept": p["department"],
+                "ym": body.payMonth,
+                "base": base,
+                "bonus": bonus,
+                "sc": per_head_sc,
+                "net": net,
+                "cur": curr,
+                "by": ctx.email,
+            },
+        )
+        created += 1
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="payroll.generated",
+        entity_ref=body.payMonth,
+        metadata={"createdSlips": created, "serviceChargePool": float(body.serviceChargePool)},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"payMonth": body.payMonth, "createdSlips": created, "perEmployeeServiceCharge": float(per_head_sc)}
+
+
+@app.post("/api/v1/payroll/runs", status_code=status.HTTP_201_CREATED)
+async def create_payroll_run(
+    body: CreatePayrollRunRequest,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("billing:refund")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "expenses_payroll")
+    prop = await _resolve_property(session, ctx, property_id)
+    curr = prop["currency_code"] or "USD"
+    run_id = str(uuid4())
+    code = f"PAY-{body.payMonth.replace('-', '')}-{run_id[:4].upper()}"
+    net = max(
+        Decimal("0.00"),
+        to_money(body.baseSalary + body.overtimeBonus + body.serviceChargeShare - body.deductions),
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO bil.payroll_runs (
+                id, organization_id, property_id, code, profile_id,
+                employee_name, role_title, department, pay_month,
+                base_salary, overtime_bonus, service_charge_share, deductions,
+                net_pay, currency, status, notes, processed_by
+            )
+            VALUES (
+                :id, :org, :pid, :code, :prof,
+                :nm, :rt, :dept, :ym,
+                :base, :bonus, :sc, :ded,
+                :net, :cur, 'Pending', :notes, :by
+            )
+            """
+        ),
+        {
+            "id": run_id,
+            "org": ctx.organization_id,
+            "pid": str(prop["id"]),
+            "code": code,
+            "prof": body.profileId,
+            "nm": body.employeeName.strip(),
+            "rt": body.roleTitle.strip(),
+            "dept": body.department.strip(),
+            "ym": body.payMonth,
+            "base": to_money(body.baseSalary),
+            "bonus": to_money(body.overtimeBonus),
+            "sc": to_money(body.serviceChargeShare),
+            "ded": to_money(body.deductions),
+            "net": net,
+            "cur": curr,
+            "notes": body.notes.strip(),
+            "by": ctx.email,
+        },
+    )
+    await session.commit()
+    return {"id": run_id, "code": code, "netPay": float(net), "status": "Pending"}
+
+
+@app.post("/api/v1/payroll/runs/{run_id}/pay")
+async def mark_payroll_paid(
+    run_id: str,
+    body: PayItemRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("billing:refund")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE bil.payroll_runs
+                SET status = 'Paid',
+                    payment_method = :pm,
+                    reference_no = :ref,
+                    paid_at = NOW(),
+                    processed_by = :by
+                WHERE id = :id AND organization_id = :org
+                RETURNING id, code, property_id, employee_name, net_pay
+                """
+            ),
+            {
+                "pm": body.paymentMethod.strip(),
+                "ref": body.referenceNo.strip(),
+                "by": ctx.email,
+                "id": run_id,
+                "org": ctx.organization_id,
+            },
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Payroll slip not found")
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(row["property_id"]),
+        action="payroll.paid",
+        entity_ref=row["code"],
+        metadata={"employee": row["employee_name"], "netPay": float(row["net_pay"]), "method": body.paymentMethod.strip()},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"id": str(row["id"]), "code": row["code"], "status": "Paid"}
+
+
+@app.delete("/api/v1/payroll/runs/{run_id}")
+async def delete_payroll_run(
+    run_id: str,
+    ctx: TenantContext = Depends(require_permission("billing:refund")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await session.execute(
+        text("DELETE FROM bil.payroll_runs WHERE id = :id AND organization_id = :org"),
+        {"id": run_id, "org": ctx.organization_id},
+    )
+    await session.commit()
+    return {"deleted": True, "id": run_id}
+
+
+@app.get("/api/v1/finance/pnl")
+async def get_hotel_pnl_intelligence(
+    month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("audit:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Live Monthly Hotel P&L + Utility Cost Intelligence (Revenue - Payroll - Utility/Operating Bills = Net Profit)."""
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "expenses_payroll")
+    prop = await _resolve_property(session, ctx, property_id)
+    prop_id = str(prop["id"])
+    curr = prop["currency_code"] or "USD"
+    ym = month or _default_month()
+    m_start, m_end = _month_bounds(ym)
+
+    # 1. Monthly Gross Revenue & Occupied Room-Nights
+    rev_row = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    COALESCE(SUM(COALESCE(NULLIF(total_amount, 0), nightly_rate * nights + tax_amount)), 0) AS gross_rev,
+                    COALESCE(SUM(nights), 0) AS room_nights,
+                    COUNT(*) AS bookings
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid
+                  AND booking_status NOT IN ('Cancelled', 'No-Show')
+                  AND check_in_date >= :ms AND check_in_date < :me
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "ms": m_start, "me": m_end},
+        )
+    ).mappings().first()
+    gross_rev = round(float(rev_row["gross_rev"] or 0), 2) if rev_row else 0.0
+    room_nights = int(rev_row["room_nights"] or 0) if rev_row else 0
+
+    # 2. Monthly Payroll Total
+    pay_row = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    COALESCE(SUM(net_pay), 0) AS total_payroll,
+                    COALESCE(SUM(net_pay) FILTER (WHERE status = 'Paid'), 0) AS paid_payroll,
+                    COUNT(*) AS slip_count
+                FROM bil.payroll_runs
+                WHERE organization_id = :org AND property_id = :pid AND pay_month = :ym
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "ym": ym},
+        )
+    ).mappings().first()
+    total_payroll = round(float(pay_row["total_payroll"] or 0), 2) if pay_row else 0.0
+    paid_payroll = round(float(pay_row["paid_payroll"] or 0), 2) if pay_row else 0.0
+
+    # 3. Monthly Expenses & Utilities Breakdown (Electricity, Water, Meter Units, Other)
+    exp_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT category,
+                       COALESCE(SUM(amount), 0) AS total_amt,
+                       COALESCE(SUM(meter_units), 0) AS total_units
+                FROM bil.expenses
+                WHERE organization_id = :org AND property_id = :pid AND bill_month = :ym
+                GROUP BY category
+                ORDER BY total_amt DESC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "ym": ym},
+        )
+    ).mappings().all()
+
+    electricity_cost = 0.0
+    electricity_kwh = 0.0
+    water_cost = 0.0
+    water_m3 = 0.0
+    utility_cost = 0.0
+    other_ops_cost = 0.0
+    expense_breakdown = []
+    for r in exp_rows:
+        cat = r["category"]
+        amt = round(float(r["total_amt"] or 0), 2)
+        units = round(float(r["total_units"] or 0), 2)
+        expense_breakdown.append({"category": cat, "amount": amt, "meterUnits": units})
+        if cat == "Electricity":
+            electricity_cost += amt
+            electricity_kwh += units
+            utility_cost += amt
+        elif cat == "Water":
+            water_cost += amt
+            water_m3 += units
+            utility_cost += amt
+        elif cat in ("Internet & Telecom", "Gas & Fuel"):
+            utility_cost += amt
+        else:
+            other_ops_cost += amt
+
+    total_expenses = round(total_payroll + utility_cost + other_ops_cost, 2)
+    net_profit = round(gross_rev - total_expenses, 2)
+    profit_margin_pct = round((net_profit / gross_rev) * 100.0, 1) if gross_rev > 0 else 0.0
+    payroll_ratio_pct = round((total_payroll / gross_rev) * 100.0, 1) if gross_rev > 0 else 0.0
+    cpor = round(total_expenses / room_nights, 2) if room_nights > 0 else 0.0
+    utility_per_room_night = round(utility_cost / room_nights, 2) if room_nights > 0 else 0.0
+
+    # Lightweight deterministic Intelligence Signals (ready to feed VORWIK Intelligence AI later)
+    insights: list[str] = []
+    if gross_rev > 0 and payroll_ratio_pct > 35:
+        insights.append(f"Payroll is {payroll_ratio_pct}% of monthly revenue (boutique benchmark is 20–30%).")
+    elif gross_rev > 0 and total_payroll > 0:
+        insights.append(f"Payroll ratio is healthy at {payroll_ratio_pct}% of monthly revenue.")
+    if electricity_kwh > 0 and room_nights > 0:
+        kwh_per_rn = round(electricity_kwh / room_nights, 1)
+        insights.append(f"Electricity efficiency: {kwh_per_rn} kWh per occupied room-night ({curr} {round(electricity_cost / room_nights, 2):,.2f}/rn).")
+    if total_expenses > 0 and gross_rev > 0:
+        insights.append(f"Net operating margin is {profit_margin_pct}% (CPOR: {curr} {cpor:,.2f} per occupied room-night).")
+
+    return {
+        "propertyName": prop["name"],
+        "currencyCode": curr,
+        "month": ym,
+        "grossRevenue": gross_rev,
+        "occupiedRoomNights": room_nights,
+        "totalPayroll": total_payroll,
+        "paidPayroll": paid_payroll,
+        "electricityCost": round(electricity_cost, 2),
+        "electricityKwh": round(electricity_kwh, 2),
+        "waterCost": round(water_cost, 2),
+        "waterM3": round(water_m3, 2),
+        "totalUtilities": round(utility_cost, 2),
+        "otherOperatingExpenses": round(other_ops_cost, 2),
+        "totalExpenses": total_expenses,
+        "netProfit": net_profit,
+        "profitMarginPct": profit_margin_pct,
+        "payrollToRevenuePct": payroll_ratio_pct,
+        "costPerOccupiedRoom": cpor,
+        "utilityPerRoomNight": utility_per_room_night,
+        "expenseBreakdown": expense_breakdown,
+        "intelligenceInsights": insights,
     }
