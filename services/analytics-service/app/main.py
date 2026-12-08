@@ -210,7 +210,7 @@ async def analytics_summary(
                     COALESCE(SUM(COALESCE(NULLIF(total_amount, 0), nightly_rate * nights + tax_amount)) FILTER (WHERE booking_status NOT IN ('Cancelled', 'No-Show')), 0) AS gross_rev
                 FROM res.reservations
                 WHERE organization_id = :org AND property_id = :pid
-                  AND (check_in_date >= :sd OR created_at >= CAST(:sd AS timestamptz))
+                  AND (check_in_date >= :sd OR DATE(created_at) >= :sd)
                 """
             ),
             {"org": ctx.organization_id, "pid": prop_id, "sd": start_date},
@@ -263,7 +263,7 @@ async def analytics_summary(
                 FROM res.reservations
                 WHERE organization_id = :org AND property_id = :pid
                   AND booking_status NOT IN ('Cancelled', 'No-Show')
-                  AND (check_in_date >= :sd OR created_at >= CAST(:sd AS timestamptz))
+                  AND (check_in_date >= :sd OR DATE(created_at) >= :sd)
                 GROUP BY room_type
                 ORDER BY revenue DESC
                 LIMIT 8
@@ -284,7 +284,7 @@ async def analytics_summary(
                 FROM res.reservations
                 WHERE organization_id = :org AND property_id = :pid
                   AND booking_status NOT IN ('Cancelled', 'No-Show')
-                  AND (check_in_date >= :sd OR created_at >= CAST(:sd AS timestamptz))
+                  AND (check_in_date >= :sd OR DATE(created_at) >= :sd)
                 GROUP BY channel
                 ORDER BY revenue DESC
                 LIMIT 8
