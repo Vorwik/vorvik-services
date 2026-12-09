@@ -27,6 +27,7 @@ FEATURE_LABELS: dict[str, str] = {
     "qr_concierge": "In-Room QR Digital Concierge & Upsell Menu",
     "expenses_payroll": "Staff Payroll, Utility Bills & Live Hotel P&L",
     "hotel_website": "Personal Boutique Hotel Website, Photo Gallery & Reviews",
+    "reputation_intelligence": "AI Reputation Intelligence & Review-to-Recovery Engine",
 }
 
 DEFAULT_STARTER_FEATURES: dict[str, bool] = {k: False for k in FEATURE_LABELS}

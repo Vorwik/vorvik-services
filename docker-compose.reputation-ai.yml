@@ -1,0 +1,38 @@
+# Optional Self-Hosted AI Deployment for VORWIK Reputation Intelligence
+# Default production runs at $0/month with AI_PROVIDER=builtin inside guest-service.
+# Enable this compose stack on a VPS/Docker host to upgrade to local Qwen2.5-3B via Ollama.
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: vorwik-reputation-ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  guest-service:
+    build:
+      context: .
+      dockerfile: services/guest-service/Dockerfile
+    container_name: vorwik-guest-reputation-service
+    restart: unless-stopped
+    ports:
+      - "8004:8004"
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      JWT_SECRET: ${JWT_SECRET}
+      AI_PROVIDER: ${AI_PROVIDER:-ollama}
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
+    depends_on:
+      - ollama
+
+volumes:
+  ollama_models:

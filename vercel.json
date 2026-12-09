@@ -59,6 +59,7 @@
     { "source": "/api/v1/public/room-menu/:path*", "destination": "/api/operations.py" },
     { "source": "/api/v1/public/partner-jobs/:path*", "destination": "/api/operations.py" },
     { "source": "/api/v1/public/driver-job/:path*", "destination": "/api/operations.py" },
+    { "source": "/api/v1/public/feedback/:path*", "destination": "/api/guest.py" },
     { "source": "/api/v1/public/:path*", "destination": "/api/reservation.py" },
     { "source": "/api/v1/ical/:path*", "destination": "/api/reservation.py" },
     { "source": "/api/v1/channels/:path*", "destination": "/api/reservation.py" },
@@ -67,6 +68,8 @@
 
     { "source": "/api/v1/guests/:path*", "destination": "/api/guest.py" },
     { "source": "/api/v1/guests", "destination": "/api/guest.py" },
+    { "source": "/api/v1/reputation/:path*", "destination": "/api/guest.py" },
+    { "source": "/api/v1/reputation", "destination": "/api/guest.py" },
 
     { "source": "/api/v1/folios/:path*", "destination": "/api/billing.py" },
     { "source": "/api/v1/folios", "destination": "/api/billing.py" },

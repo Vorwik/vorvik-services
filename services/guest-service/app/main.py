@@ -14,7 +14,10 @@ from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant
 from vorvik_shared.domain import write_outbox_event
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase2_schema import ensure_phase2_schema
+from vorvik_shared.phase9_schema import ensure_phase9_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
+
+from .reputation import router as reputation_router
 
 
 def _client_ip(request: Request) -> str:
@@ -52,6 +55,7 @@ async def init_guest_schema() -> None:
             )
         )
         await ensure_phase2_schema(session)
+        await ensure_phase9_schema(session)
         await session.commit()
 
 
@@ -64,8 +68,9 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="VORWIK Guest CRM & Compliance Service", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="VORWIK Guest CRM & Reputation Intelligence Service", version="2.1.0", lifespan=lifespan)
 setup_observability(app, "guest-service")
+app.include_router(reputation_router)
 
 _gst_schema_ready = False
 
