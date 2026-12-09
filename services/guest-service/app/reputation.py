@@ -148,7 +148,7 @@ async def _resolve_default_property(
             await session.execute(
                 text(
                     """
-                    SELECT id, name, booking_slug, currency, city, country
+                    SELECT id, name, slug, currency, city, country
                     FROM prop.properties
                     WHERE organization_id = :org AND id = :pid
                     """
@@ -161,7 +161,7 @@ async def _resolve_default_property(
             await session.execute(
                 text(
                     """
-                    SELECT id, name, booking_slug, currency, city, country
+                    SELECT id, name, slug, currency, city, country
                     FROM prop.properties
                     WHERE organization_id = :org
                     ORDER BY created_at ASC
@@ -584,10 +584,10 @@ async def get_public_feedback_config(
         await session.execute(
             text(
                 """
-                SELECT id, organization_id, name, booking_slug, city, country,
-                       website_tagline, cover_image_url
+                SELECT id, organization_id, name, slug, city, country,
+                       website_tagline
                 FROM prop.properties
-                WHERE booking_slug = :slug
+                WHERE LOWER(slug) = LOWER(:slug)
                 LIMIT 1
                 """
             ),
@@ -614,10 +614,10 @@ async def get_public_feedback_config(
     return {
         "propertyId": str(prop["id"]),
         "propertyName": prop["name"],
-        "slug": prop["booking_slug"],
+        "slug": prop["slug"],
         "location": ", ".join(p for p in (prop["city"], prop["country"]) if p),
         "tagline": prop["website_tagline"] or "",
-        "coverImageUrl": prop["cover_image_url"] or "",
+        "coverImageUrl": "",
         "allowAnonymousQr": bool(pol["allow_anonymous_qr"]) if pol else True,
         "piiRetentionDays": int(pol["pii_retention_days"]) if pol else 365,
         "privacyNotice": (
@@ -642,7 +642,7 @@ async def submit_public_feedback(
                 """
                 SELECT id, organization_id, name
                 FROM prop.properties
-                WHERE booking_slug = :slug
+                WHERE LOWER(slug) = LOWER(:slug)
                 LIMIT 1
                 """
             ),
@@ -741,7 +741,7 @@ async def list_reviews(
         await session.execute(
             text(
                 f"""
-                SELECT f.*, p.name AS property_name, p.booking_slug AS property_slug
+                SELECT f.*, p.name AS property_name, p.slug AS property_slug
                 FROM rep.feedback_entries f
                 JOIN prop.properties p ON p.id = f.property_id
                 WHERE {where_sql}
@@ -1723,7 +1723,7 @@ async def get_reputation_dashboard(
                 SELECT
                     p.id AS property_id,
                     p.name AS property_name,
-                    p.booking_slug,
+                    p.slug,
                     COUNT(f.id) AS total_reviews,
                     COALESCE(ROUND(AVG(f.rating)::numeric, 2), 0) AS avg_rating,
                     COUNT(f.id) FILTER (WHERE f.overall_sentiment = 'positive') AS positive_cnt,
@@ -1858,7 +1858,7 @@ async def get_reputation_dashboard(
             {
                 "propertyId": str(r["property_id"]),
                 "propertyName": r["property_name"],
-                "slug": r["booking_slug"],
+                "slug": r["slug"],
                 "totalReviews": int(r["total_reviews"] or 0),
                 "avgRating": float(r["avg_rating"] or 0),
                 "positiveRate": (

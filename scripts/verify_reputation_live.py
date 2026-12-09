@@ -35,19 +35,18 @@ def check(name: str, cond: bool, detail: str = "") -> bool:
 
 def signup_tenant(client: httpx.Client, prefix: str) -> dict[str, Any]:
     tok = secrets.token_hex(4)
-    email = f"{prefix}.{tok}@vorwik-qa.test"
+    email = f"{prefix}.{tok}@vorwikqa.com"
     password = f"VorwikQA!{tok}99"
     r = client.post(
-        f"{API}/auth/signup",
+        f"{API}/auth/signup-hotel",
         json={
-            "fullName": f"{prefix.title()} Owner",
+            "full_name": f"{prefix.title()} Owner",
             "email": email,
             "password": password,
-            "organizationName": f"{prefix.title()} Hospitality {tok}",
-            "propertyName": f"{prefix.title()} Hotel {tok}",
+            "hotel_name": f"{prefix.title()} Hotel {tok}",
             "city": "Galle",
             "country": "Sri Lanka",
-            "currencyCode": "USD",
+            "currency_code": "USD",
         },
         timeout=30.0,
     )
