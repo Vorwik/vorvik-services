@@ -12,12 +12,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vorvik_shared.audit import record_audit_log
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import write_outbox_event
+import importlib.util
+import sys
+from pathlib import Path
+
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase2_schema import ensure_phase2_schema
 from vorvik_shared.phase9_schema import ensure_phase9_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
-from .reputation import router as reputation_router
+_rep_spec = importlib.util.spec_from_file_location(
+    "vorvik_guest_reputation", Path(__file__).resolve().parent / "reputation.py"
+)
+assert _rep_spec is not None and _rep_spec.loader is not None
+_rep_mod = importlib.util.module_from_spec(_rep_spec)
+sys.modules["vorvik_guest_reputation"] = _rep_mod
+_rep_spec.loader.exec_module(_rep_mod)
+reputation_router = _rep_mod.router
 
 
 def _client_ip(request: Request) -> str:
