@@ -1735,7 +1735,7 @@ async def get_reputation_dashboard(
                 LEFT JOIN rep.feedback_entries f
                     ON f.property_id = p.id AND f.organization_id = :org AND f.created_at >= :since
                 WHERE p.organization_id = :org
-                GROUP BY p.id, p.name, p.booking_slug
+                GROUP BY p.id, p.name, p.slug
                 ORDER BY avg_rating DESC, total_reviews DESC
                 """
             ),
@@ -1943,7 +1943,7 @@ async def create_external_source(
                 external_location_id, auth_mode, status
             )
             VALUES (
-                :id, :org, :pid, :prov, :dn, :loc, 'authorized_api', 'awaiting_oauth_credentials'
+                :id, :org, :pid, :prov, :dn, :loc, 'authorized_api', 'awaiting_oauth'
             )
             """
         ),
@@ -1973,7 +1973,7 @@ async def create_external_source(
         "id": sid,
         "provider": prov,
         "displayName": body.displayName.strip(),
-        "status": "awaiting_oauth_credentials",
+        "status": "awaiting_oauth",
         "note": "Authorized API adapter registered. Add official partner OAuth credentials in environment variables to enable live sync.",
     }
 
