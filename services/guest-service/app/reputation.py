@@ -933,14 +933,14 @@ async def create_manual_review(
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
-        user_id=ctx.user_id,
+        actor_id=ctx.user_id,
         actor_email=ctx.email,
         actor_role=ctx.role,
+        property_id=prop["id"],
         action="reputation.review_created",
-        entity_type="reputation_feedback",
-        entity_id=result["id"],
+        entity_ref=f"reputation_feedback:{result['id']}",
         ip_address=_client_ip(request),
-        details={"source": body.source, "rating": body.rating, "sentiment": result["overallSentiment"]},
+        metadata={"source": body.source, "rating": body.rating, "sentiment": result["overallSentiment"]},
     )
     await session.commit()
     return result
@@ -1063,14 +1063,14 @@ async def correct_review_classification(
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
-        user_id=ctx.user_id,
+        actor_id=ctx.user_id,
         actor_email=ctx.email,
         actor_role=ctx.role,
+        property_id=row["property_id"],
         action="reputation.classification_corrected",
-        entity_type="reputation_feedback",
-        entity_id=review_id,
+        entity_ref=f"reputation_feedback:{review_id}",
         ip_address=_client_ip(request),
-        details={
+        metadata={
             "previousSentiment": row["overall_sentiment"],
             "newSentiment": new_sentiment,
             "note": body.correctionNote.strip(),
@@ -1244,14 +1244,14 @@ async def create_recovery_task(
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
-        user_id=ctx.user_id,
+        actor_id=ctx.user_id,
         actor_email=ctx.email,
         actor_role=ctx.role,
+        property_id=fb["property_id"],
         action="reputation.recovery_task_created",
-        entity_type="recovery_task",
-        entity_id=task_id,
+        entity_ref=f"recovery_task:{task_id}",
         ip_address=_client_ip(request),
-        details={"code": code, "department": dept, "priority": body.priority},
+        metadata={"code": code, "department": dept, "priority": body.priority},
     )
     await session.commit()
     return {
@@ -1346,14 +1346,13 @@ async def update_recovery_task(
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
-        user_id=ctx.user_id,
+        actor_id=ctx.user_id,
         actor_email=ctx.email,
         actor_role=ctx.role,
         action="reputation.recovery_task_updated",
-        entity_type="recovery_task",
-        entity_id=task_id,
+        entity_ref=f"recovery_task:{task_id}",
         ip_address=_client_ip(request),
-        details={"code": row["code"], "status": new_status, "assignedStaff": new_staff, "resolutionMinutes": res_mins},
+        metadata={"code": row["code"], "status": new_status, "assignedStaff": new_staff, "resolutionMinutes": res_mins},
     )
     await session.commit()
     return {
@@ -1505,14 +1504,13 @@ async def approve_response_draft(
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
-        user_id=ctx.user_id,
+        actor_id=ctx.user_id,
         actor_email=ctx.email,
         actor_role=ctx.role,
         action="reputation.response_approved",
-        entity_type="response_draft",
-        entity_id=draft_id,
+        entity_ref=f"response_draft:{draft_id}",
         ip_address=_client_ip(request),
-        details={"feedbackId": str(row["feedback_id"]), "channel": body.publishedChannel},
+        metadata={"feedbackId": str(row["feedback_id"]), "channel": body.publishedChannel},
     )
     await session.commit()
     return {
@@ -1668,7 +1666,7 @@ async def get_reputation_dashboard(
                     COUNT(*) AS total,
                     COUNT(*) FILTER (WHERE status IN ('open', 'in_progress')) AS open_cnt,
                     COUNT(*) FILTER (WHERE status = 'resolved') AS resolved_cnt,
-                    COALESCE(ROUND(AVG(resolution_minutes) FILTER (WHERE status = 'resolved')::numeric, 0), 0) AS avg_mins
+                    COALESCE(ROUND(CAST(AVG(resolution_minutes) FILTER (WHERE status = 'resolved') AS numeric), 0), 0) AS avg_mins
                 FROM rep.recovery_tasks
                 WHERE organization_id = :org AND created_at >= :since {prop_filter}
                 GROUP BY department
@@ -1961,14 +1959,14 @@ async def create_external_source(
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
-        user_id=ctx.user_id,
+        actor_id=ctx.user_id,
         actor_email=ctx.email,
         actor_role=ctx.role,
+        property_id=prop["id"],
         action="reputation.source_configured",
-        entity_type="source_connection",
-        entity_id=sid,
+        entity_ref=f"source_connection:{sid}",
         ip_address=_client_ip(request),
-        details={"provider": prov, "locationId": body.externalLocationId.strip()},
+        metadata={"provider": prov, "locationId": body.externalLocationId.strip()},
     )
     await session.commit()
     return {
@@ -2057,14 +2055,13 @@ async def update_privacy_policy(
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
-        user_id=ctx.user_id,
+        actor_id=ctx.user_id,
         actor_email=ctx.email,
         actor_role=ctx.role,
         action="reputation.privacy_policy_updated",
-        entity_type="retention_policy",
-        entity_id=str(ctx.organization_id),
+        entity_ref=f"retention_policy:{ctx.organization_id}",
         ip_address=_client_ip(request),
-        details={"piiRetentionDays": body.piiRetentionDays, "allowAnonymousQr": body.allowAnonymousQr},
+        metadata={"piiRetentionDays": body.piiRetentionDays, "allowAnonymousQr": body.allowAnonymousQr},
     )
     await session.commit()
     return {
@@ -2137,14 +2134,13 @@ async def anonymize_guest_pii(
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
-        user_id=ctx.user_id,
+        actor_id=ctx.user_id,
         actor_email=ctx.email,
         actor_role=ctx.role,
         action="reputation.pii_anonymized",
-        entity_type="reputation_feedback",
-        entity_id=body.reviewId or str(ctx.organization_id),
+        entity_ref=f"reputation_feedback:{body.reviewId or ctx.organization_id}",
         ip_address=_client_ip(request),
-        details={"affectedRows": affected},
+        metadata={"affectedRows": affected},
     )
     await session.commit()
     return {"anonymizedCount": affected}
