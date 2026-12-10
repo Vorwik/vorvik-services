@@ -9,6 +9,7 @@ Supports:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -45,6 +46,40 @@ def _extract_json_block(text_val: str) -> dict[str, Any]:
     return {}
 
 
+_DISCOVERED_FLASH_MODELS: list[str] = []
+
+
+async def _discover_gemini_flash_models(client: httpx.AsyncClient, api_key: str) -> list[str]:
+    """Query Google's live /v1beta/models endpoint so VORWIK never breaks when Gemini rotates model IDs."""
+    global _DISCOVERED_FLASH_MODELS
+    if _DISCOVERED_FLASH_MODELS:
+        return _DISCOVERED_FLASH_MODELS
+    try:
+        resp = await client.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={"x-goog-api-key": api_key},
+            timeout=10.0,
+        )
+        if resp.status_code != 200:
+            return []
+        models = resp.json().get("models") or []
+        flash_ids: list[str] = []
+        for m in models:
+            methods = m.get("supportedGenerationMethods") or []
+            name = str(m.get("name") or "").replace("models/", "").strip()
+            if "generateContent" not in methods or not name:
+                continue
+            low = name.lower()
+            if "flash" in low and not any(bad in low for bad in ("tts", "audio", "image-generation", "exp-image", "embedding")):
+                flash_ids.append(name)
+        # Prefer newest version strings first (e.g. gemini-3.8-flash > gemini-3.5-flash-lite)
+        flash_ids.sort(reverse=True)
+        _DISCOVERED_FLASH_MODELS = flash_ids[:6]
+        return _DISCOVERED_FLASH_MODELS
+    except Exception:
+        return []
+
+
 async def _call_gemini_json(
     *,
     prompt: str,
@@ -56,8 +91,7 @@ async def _call_gemini_json(
     if not api_key:
         return None, ""
 
-    primary_model = os.getenv("GEMINI_VISION_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-    candidate_models = list(dict.fromkeys([primary_model, "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-2.0-flash"]))
+    primary_model = os.getenv("GEMINI_VISION_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
     parts: list[dict[str, Any]] = [{"text": prompt}]
     if raw_text.strip():
         parts.append({"text": f"\n--- SOURCE TEXT ---\n{raw_text[:8000]}"})
@@ -86,31 +120,42 @@ async def _call_gemini_json(
     }
     errors: list[str] = []
     async with httpx.AsyncClient(timeout=45.0) as client:
+        discovered = await _discover_gemini_flash_models(client, api_key)
+        candidate_models = list(
+            dict.fromkeys([primary_model, *discovered, "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash"])
+        )[:5]
+
         for model in candidate_models:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            try:
-                resp = await client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
-                if resp.status_code != 200:
-                    err_detail = ""
-                    try:
-                        err_detail = str((resp.json().get("error") or {}).get("message") or "")[:90]
-                    except Exception:
-                        err_detail = resp.text[:90]
-                    errors.append(f"{model}:HTTP_{resp.status_code}:{err_detail}")
-                    continue
-                body = resp.json()
-                text_out = (
-                    body.get("candidates", [{}])[0]
-                    .get("content", {})
-                    .get("parts", [{}])[0]
-                    .get("text", "")
-                )
-                parsed = _extract_json_block(text_out)
-                if parsed:
-                    return parsed, model
-                errors.append(f"{model}:empty_json")
-            except Exception as exc:
-                errors.append(f"{model}:{type(exc).__name__}")
+            for attempt in range(2):
+                try:
+                    resp = await client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
+                    if resp.status_code in (429, 503) and attempt == 0:
+                        await asyncio.sleep(1.5)
+                        continue
+                    if resp.status_code != 200:
+                        err_detail = ""
+                        try:
+                            err_detail = str((resp.json().get("error") or {}).get("message") or "")[:90]
+                        except Exception:
+                            err_detail = resp.text[:90]
+                        errors.append(f"{model}:HTTP_{resp.status_code}:{err_detail}")
+                        break
+                    body = resp.json()
+                    text_out = (
+                        body.get("candidates", [{}])[0]
+                        .get("content", {})
+                        .get("parts", [{}])[0]
+                        .get("text", "")
+                    )
+                    parsed = _extract_json_block(text_out)
+                    if parsed:
+                        return parsed, model
+                    errors.append(f"{model}:empty_json")
+                    break
+                except Exception as exc:
+                    errors.append(f"{model}:{type(exc).__name__}")
+                    break
     return None, " | ".join(errors) if errors else "gemini_empty"
 
 
