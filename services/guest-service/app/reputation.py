@@ -77,6 +77,20 @@ class ManualReviewCreateRequest(BaseModel):
     spawnOpsTickets: bool = True
 
 
+class BatchReviewItem(BaseModel):
+    externalId: str | None = Field(default=None, max_length=128)
+    guestName: str = Field(default="Google Reviewer", max_length=160)
+    rating: int = Field(ge=1, le=5)
+    comment: str = Field(default="", max_length=4000)
+    stayDate: str | None = None
+
+
+class BatchImportReviewsRequest(BaseModel):
+    propertyId: str | None = None
+    source: str = Field(default="google_takeout_import", max_length=32)
+    reviews: list[BatchReviewItem] = Field(min_length=1, max_length=100)
+
+
 class AspectOverrideItem(BaseModel):
     aspect: str
     sentiment: str  # positive | negative | neutral
@@ -945,6 +959,79 @@ async def create_manual_review(
     )
     await session.commit()
     return result
+
+
+@router.post("/api/v1/reputation/reviews/import-batch", status_code=status.HTTP_201_CREATED)
+async def import_reviews_batch(
+    body: BatchImportReviewsRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("guests:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Zero-approval authorized import of exported Google Reviews (Takeout/CSV) with deduplication."""
+    await require_feature(session, str(ctx.organization_id), "reputation_intelligence")
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await _resolve_default_property(session, str(ctx.organization_id), body.propertyId)
+    org_id = str(ctx.organization_id)
+    src = body.source.strip() or "google_takeout_import"
+
+    imported = 0
+    skipped = 0
+    tasks_created = 0
+    for item in body.reviews:
+        ext_id = (item.externalId or "").strip() or None
+        if ext_id:
+            dup = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id FROM rep.feedback_entries
+                        WHERE organization_id = :org AND source = :src AND external_id = :ext
+                        """
+                    ),
+                    {"org": org_id, "src": src, "ext": ext_id},
+                )
+            ).first()
+            if dup:
+                skipped += 1
+                continue
+
+        res = await _ingest_and_analyze_feedback(
+            session,
+            org_id=org_id,
+            property_id=str(prop["id"]),
+            property_name=prop["name"],
+            source=src,
+            rating=item.rating,
+            comment=item.comment,
+            guest_name=item.guestName,
+            guest_email="",
+            guest_phone="",
+            is_anonymous=False,
+            room_number="",
+            reservation_code="",
+            stay_date_str=item.stayDate,
+            external_id=ext_id,
+            spawn_ops_tickets=True,
+            actor_label=f"Authorized Import ({ctx.email})",
+        )
+        imported += 1
+        tasks_created += int(res.get("recoveryTasksCreated", 0))
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop["id"],
+        action="reputation.reviews_batch_imported",
+        entity_ref=f"property:{prop['id']}",
+        ip_address=_client_ip(request),
+        metadata={"source": src, "imported": imported, "skipped": skipped, "tasksCreated": tasks_created},
+    )
+    await session.commit()
+    return {"importedCount": imported, "skippedDuplicates": skipped, "recoveryTasksCreated": tasks_created}
 
 
 @router.patch("/api/v1/reputation/reviews/{review_id}/correct")
