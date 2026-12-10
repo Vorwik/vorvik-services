@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import secrets
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -112,13 +112,15 @@ async def create_day_use_reservation(
                 id, organization_id, property_id, code, guest_name, guests_label,
                 email, phone, room_number, room_type, check_in_date, check_out_date,
                 dates_short, dates_full, nights, nightly_rate, tax_amount, paid_amount,
-                currency, channel, status, stay_type, day_use_start_time, day_use_end_time
+                total_amount, currency, channel, payment_status, booking_status, overview_status,
+                stay_type, day_use_start_time, day_use_end_time
             )
             VALUES (
                 :id, :org, :pid, :code, :gn, :gl,
-                :em, :ph, :rm, :rt, :ud, :ud,
+                :em, :ph, :rm, :rt, :ud, :ud_next,
                 :ds, :df, 1, :rate, 0, 0,
-                :curr, 'Day-Use', 'Confirmed', 'day_use', :st, :et
+                :rate, :curr, 'Day-Use', 'Pending', 'Confirmed', 'Arriving',
+                'day_use', :st, :et
             )
             """
         ),
@@ -134,6 +136,7 @@ async def create_day_use_reservation(
             "rm": body.roomNumber.strip(),
             "rt": body.roomType.strip(),
             "ud": ud,
+            "ud_next": ud + timedelta(days=1),
             "ds": dshort[:32],
             "df": dfull[:32],
             "rate": round(body.rate, 2),
@@ -202,13 +205,15 @@ async def create_group_booking(
                     id, organization_id, property_id, code, guest_name, guests_label,
                     email, phone, room_number, room_type, check_in_date, check_out_date,
                     dates_short, dates_full, nights, nightly_rate, tax_amount, paid_amount,
-                    currency, channel, status, stay_type, group_code
+                    total_amount, currency, channel, payment_status, booking_status, overview_status,
+                    stay_type, group_code
                 )
                 VALUES (
                     :id, :org, :pid, :code, :gn, :gl,
                     :em, :ph, :rm, :rt, :ci, :co,
                     :ds, :df, :n, :rate, 0, 0,
-                    :curr, 'Group', 'Confirmed', 'overnight', :gc
+                    :tot, :curr, 'Group', 'Pending', 'Confirmed', 'Arriving',
+                    'overnight', :gc
                 )
                 """
             ),
@@ -229,6 +234,7 @@ async def create_group_booking(
                 "df": dfull[:32],
                 "n": nights,
                 "rate": round(rm.nightlyRate, 2),
+                "tot": round(rm.nightlyRate * nights, 2),
                 "curr": curr,
                 "gc": group_code,
             },
@@ -275,8 +281,8 @@ async def list_group_bookings(
                     MIN(check_in_date) AS check_in,
                     MAX(check_out_date) AS check_out,
                     COUNT(*) AS rooms_count,
-                    COUNT(*) FILTER (WHERE status = 'Checked In') AS checked_in_count,
-                    COUNT(*) FILTER (WHERE status = 'Confirmed') AS pending_count,
+                    COUNT(*) FILTER (WHERE booking_status = 'Checked In') AS checked_in_count,
+                    COUNT(*) FILTER (WHERE booking_status = 'Confirmed') AS pending_count,
                     COALESCE(SUM(nightly_rate * nights), 0) AS total_amount,
                     ARRAY_AGG(room_number ORDER BY room_number) AS room_numbers,
                     ARRAY_AGG(code ORDER BY code) AS res_codes
@@ -322,8 +328,8 @@ async def bulk_group_checkin(
         text(
             """
             UPDATE res.reservations
-            SET status = 'Checked In'
-            WHERE organization_id = :org AND group_code = :gc AND status = 'Confirmed'
+            SET booking_status = 'Checked In', overview_status = 'In-House'
+            WHERE organization_id = :org AND group_code = :gc AND booking_status = 'Confirmed'
             """
         ),
         {"org": str(ctx.organization_id), "gc": group_code.strip().upper()},
@@ -361,16 +367,16 @@ async def reinstate_reservation(
 
     row = (
         await session.execute(
-            text("SELECT id, status, property_id FROM res.reservations WHERE organization_id = :org AND code = :code"),
+            text("SELECT id, booking_status, property_id FROM res.reservations WHERE organization_id = :org AND code = :code"),
             {"org": str(ctx.organization_id), "code": code.strip()},
         )
     ).mappings().first()
     if not row:
         raise HTTPException(status_code=404, detail="Reservation not found.")
 
-    prev_status = row["status"]
+    prev_status = row["booking_status"]
     await session.execute(
-        text("UPDATE res.reservations SET status = 'Confirmed' WHERE id = :id AND organization_id = :org"),
+        text("UPDATE res.reservations SET booking_status = 'Confirmed', overview_status = 'Arriving' WHERE id = :id AND organization_id = :org"),
         {"id": str(row["id"]), "org": str(ctx.organization_id)},
     )
     await record_audit_log(
