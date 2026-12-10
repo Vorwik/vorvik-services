@@ -2215,3 +2215,69 @@ async def superadmin_update_inquiry(
         raise HTTPException(status_code=404, detail="Inquiry not found")
     await session.commit()
     return {"id": str(row["id"]), "status": row["status"]}
+
+
+@app.post("/api/v1/superadmin/impersonate/{org_id}")
+async def superadmin_impersonate_tenant(
+    org_id: str,
+    request: Request,
+    ctx: TenantContext = Depends(require_superadmin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Issue a short-lived support Owner token scoped to a tenant org with full audit trail."""
+    owner = (
+        await session.execute(
+            text(
+                """
+                SELECT u.id, u.email, u.full_name, u.organization_id, p.name AS hotel_name, p.id AS prop_id
+                FROM iam.users u
+                LEFT JOIN prop.properties p ON p.organization_id = u.organization_id
+                WHERE CAST(u.organization_id AS text) = :org
+                ORDER BY CASE u.role WHEN 'Owner' THEN 0 ELSE 1 END, u.created_at ASC
+                LIMIT 1
+                """
+            ),
+            {"org": org_id},
+        )
+    ).mappings().first()
+    if not owner:
+        raise HTTPException(status_code=404, detail="Tenant organization user not found")
+
+    entitlements = await get_org_entitlements(session, str(owner["organization_id"]))
+    token = create_access_token(
+        user_id=str(owner["id"]),
+        email=owner["email"],
+        full_name=f"{owner['full_name']} (Support View)",
+        organization_id=str(owner["organization_id"]),
+        role="Owner",
+        property_ids=["*"],
+    )
+    await record_audit_log(
+        session,
+        organization_id=owner["organization_id"],
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role="Superadmin",
+        property_id=owner["prop_id"],
+        action="superadmin.impersonated_tenant",
+        entity_ref=org_id,
+        metadata={"impersonatedEmail": owner["email"], "hotelName": owner["hotel_name"]},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "organizationId": str(owner["organization_id"]),
+        "hotelName": owner["hotel_name"] or "Tenant Hotel",
+        "impersonatedBy": ctx.email,
+        "user": _user_payload(
+            user_id=str(owner["id"]),
+            email=owner["email"],
+            full_name=f"{owner['full_name']} (Support View)",
+            role="Owner",
+            organization_id=str(owner["organization_id"]),
+            property_ids=["*"],
+        ),
+        "entitlements": entitlements,
+    }

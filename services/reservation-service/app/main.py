@@ -129,6 +129,15 @@ sys.modules["vorvik_res_group_dayuse"] = _gd_mod
 _gd_spec.loader.exec_module(_gd_mod)
 app.include_router(_gd_mod.router)
 
+_mig_spec = importlib.util.spec_from_file_location(
+    "vorvik_res_migrations", Path(__file__).resolve().parent / "migrations.py"
+)
+assert _mig_spec is not None and _mig_spec.loader is not None
+_mig_mod = importlib.util.module_from_spec(_mig_spec)
+sys.modules["vorvik_res_migrations"] = _mig_mod
+_mig_spec.loader.exec_module(_mig_mod)
+app.include_router(_mig_mod.router)
+
 _res_schema_ready = False
 
 

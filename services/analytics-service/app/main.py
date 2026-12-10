@@ -1105,3 +1105,108 @@ async def empty_room_rescue_opportunities(
         "avgNightlyRate": avg_rate,
         "opportunities": opportunities[:3],
     }
+
+
+@app.get("/api/v1/analytics/forecast")
+async def occupancy_and_rate_forecast(
+    days: int = Query(default=30, ge=7, le=60),
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("analytics:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """30-day forward occupancy forecast, projected revenue, and dynamic rate multiplier recommendations."""
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await _resolve_property(session, ctx, property_id)
+    prop_id = str(prop["id"])
+    curr = prop["currency_code"] or "USD"
+    start_d = prop["business_date"] or date.today()
+    end_d = start_d + timedelta(days=days - 1)
+
+    rm_info = (
+        await session.execute(
+            text(
+                """
+                SELECT COUNT(*) AS total_rooms,
+                       COALESCE(AVG(COALESCE(r.base_rate_override, rt.base_rate, 120)), 120) AS avg_rate
+                FROM prop.rooms r
+                LEFT JOIN prop.room_types rt ON rt.id = r.room_type_id
+                WHERE r.organization_id = :org AND r.property_id = :pid
+                  AND r.is_active = TRUE AND r.occupancy != 'Out of Order'
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().first()
+    total_rooms = int(rm_info["total_rooms"] or 0) if rm_info else 0
+    avg_rate = round(float(rm_info["avg_rate"] or 120.0), 2) if rm_info else 120.0
+
+    booked_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT check_in_date, check_out_date, room_number, nightly_rate
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid
+                  AND booking_status NOT IN ('Cancelled', 'No-Show')
+                  AND check_in_date <= :ed AND check_out_date > :sd
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "sd": start_d, "ed": end_d + timedelta(days=1)},
+        )
+    ).mappings().all()
+
+    forecast = []
+    tot_rev = 0.0
+    occ_sum = 0.0
+    high_demand_days = 0
+    for offset in range(days):
+        d = start_d + timedelta(days=offset)
+        rooms_booked = set()
+        day_rev = 0.0
+        for b in booked_rows:
+            if b["check_in_date"] <= d < b["check_out_date"]:
+                rooms_booked.add(b["room_number"])
+                day_rev += float(b["nightly_rate"] or avg_rate)
+        booked_cnt = len(rooms_booked)
+        occ_pct = round((booked_cnt / total_rooms) * 100.0, 1) if total_rooms else 0.0
+        is_wknd = d.weekday() in (4, 5)
+        if occ_pct >= 75.0:
+            action = "+15% Rate Boost"
+            suggested_rate = round(avg_rate * 1.15, 2)
+            high_demand_days += 1
+        elif occ_pct >= 50.0 or is_wknd:
+            action = "+5% Weekend/Demand"
+            suggested_rate = round(avg_rate * 1.05, 2)
+        elif offset <= 7 and occ_pct < 25.0:
+            action = "-10% Last-Min Promo"
+            suggested_rate = round(avg_rate * 0.90, 2)
+        else:
+            action = "Hold Base Rate"
+            suggested_rate = avg_rate
+        tot_rev += day_rev
+        occ_sum += occ_pct
+        forecast.append(
+            {
+                "date": d.isoformat(),
+                "weekday": d.strftime("%a"),
+                "bookedRooms": booked_cnt,
+                "totalRooms": total_rooms,
+                "occupancyPct": occ_pct,
+                "confirmedRevenue": round(day_rev, 2),
+                "recommendedAction": action,
+                "suggestedRate": suggested_rate,
+            }
+        )
+
+    avg_occ = round(occ_sum / max(1, len(forecast)), 1)
+    return {
+        "propertyName": prop["name"],
+        "currencyCode": curr,
+        "days": days,
+        "totalSellableRooms": total_rooms,
+        "avgBaseRate": avg_rate,
+        "avgForecastOccupancyPct": avg_occ,
+        "confirmedProjectedRevenue": round(tot_rev, 2),
+        "highDemandDays": high_demand_days,
+        "forecast": forecast,
+    }

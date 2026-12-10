@@ -188,6 +188,15 @@ sys.modules["vorvik_ops_linen_laundry"] = _ll_mod
 _ll_spec.loader.exec_module(_ll_mod)
 app.include_router(_ll_mod.router)
 
+_amcp_spec = importlib.util.spec_from_file_location(
+    "vorvik_ops_automation_mcp", Path(__file__).resolve().parent / "automation_mcp.py"
+)
+assert _amcp_spec is not None and _amcp_spec.loader is not None
+_amcp_mod = importlib.util.module_from_spec(_amcp_spec)
+sys.modules["vorvik_ops_automation_mcp"] = _amcp_mod
+_amcp_spec.loader.exec_module(_amcp_mod)
+app.include_router(_amcp_mod.router)
+
 _ops_schema_ready = False
 
 
