@@ -1681,6 +1681,57 @@ async def create_payroll_profile(
     }
 
 
+@app.patch("/api/v1/payroll/profiles/{profile_id}")
+async def update_payroll_profile(
+    profile_id: str,
+    body: CreatePayrollProfileRequest,
+    ctx: TenantContext = Depends(require_permission("billing:refund")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await require_feature(session, ctx.organization_id, "expenses_payroll")
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE bil.staff_payroll_profiles
+                SET employee_name = :nm,
+                    role_title = :rt,
+                    department = :dept,
+                    base_salary = :sal,
+                    default_allowance = :allw,
+                    bank_details = :bank
+                WHERE id = :id AND organization_id = :org AND is_active = TRUE
+                RETURNING id, employee_name, role_title, department, base_salary, default_allowance, bank_details
+                """
+            ),
+            {
+                "id": profile_id,
+                "org": ctx.organization_id,
+                "nm": body.employeeName.strip(),
+                "rt": body.roleTitle.strip(),
+                "dept": body.department.strip(),
+                "sal": to_money(body.baseSalary),
+                "allw": to_money(body.defaultAllowance),
+                "bank": body.bankDetails.strip(),
+            },
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Staff payroll profile not found")
+    await session.commit()
+    return {
+        "id": str(row["id"]),
+        "employeeName": row["employee_name"],
+        "roleTitle": row["role_title"],
+        "department": row["department"],
+        "baseSalary": float(row["base_salary"] or 0),
+        "defaultAllowance": float(row["default_allowance"] or 0),
+        "bankDetails": row["bank_details"] or "",
+    }
+
+
 @app.delete("/api/v1/payroll/profiles/{profile_id}")
 async def delete_payroll_profile(
     profile_id: str,
