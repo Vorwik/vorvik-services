@@ -361,10 +361,18 @@ async def get_availability_quote(
 
     rate_plans, promo_rule = await _load_rate_plans_and_promo(session, ctx.organization_id, prop_id, promo_code)
 
+    today = date.today()
+    includes_today = check_in <= today < check_out
+
     available_rooms_by_type: dict[str, list[dict]] = {}
     all_available_rooms: list[dict] = []
     for rm in room_rows:
-        if rm["room_number"] in unavailable_nums or rm["occupancy"] == "Out of Order":
+        if (
+            rm["room_number"] in unavailable_nums
+            or rm["occupancy"] == "Out of Order"
+            or (includes_today and rm["occupancy"] == "Occupied")
+        ):
+            unavailable_nums.add(rm["room_number"])
             continue
         item = {
             "uuid": str(rm["id"]),
@@ -438,6 +446,7 @@ async def get_availability_quote(
         "nights": (check_out - check_in).days,
         "availableRoomCount": len(all_available_rooms),
         "availableRooms": all_available_rooms,
+        "unavailableRoomNumbers": sorted(unavailable_nums),
         "roomTypes": room_type_quotes,
     }
 

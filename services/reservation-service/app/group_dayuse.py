@@ -82,6 +82,66 @@ async def _resolve_org_property(
     return dict(row)
 
 
+async def _find_conflicting_rooms(
+    session: AsyncSession,
+    org_id: str,
+    prop_id: str,
+    room_numbers: list[str],
+    check_in: date,
+    check_out: date,
+) -> list[str]:
+    """Return room numbers that are occupied, reserved, blocked, or Out-of-Order for [check_in, check_out)."""
+    cleaned = [r.strip() for r in room_numbers if r.strip()]
+    if not cleaned:
+        return []
+    conflicts: set[str] = set()
+
+    res_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT DISTINCT room_number FROM res.reservations
+                WHERE property_id = :pid
+                  AND room_number = ANY(:rooms)
+                  AND booking_status NOT IN ('Cancelled', 'Checked Out')
+                  AND stay_range && daterange(:ci, :co, '[)')
+                UNION
+                SELECT DISTINCT room_number FROM prop.room_blocks
+                WHERE property_id = :pid
+                  AND room_number = ANY(:rooms)
+                  AND is_active = TRUE
+                  AND block_range && daterange(:ci, :co, '[)')
+                """
+            ),
+            {"pid": prop_id, "rooms": cleaned, "ci": check_in, "co": check_out},
+        )
+    ).all()
+    for row in res_rows:
+        if row[0]:
+            conflicts.add(str(row[0]))
+
+    today = date.today()
+    includes_today = check_in <= today < check_out
+    room_status_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT room_number, occupancy FROM prop.rooms
+                WHERE organization_id = :org AND property_id = :pid
+                  AND room_number = ANY(:rooms) AND is_active = TRUE
+                """
+            ),
+            {"org": org_id, "pid": prop_id, "rooms": cleaned},
+        )
+    ).mappings().all()
+    for rm in room_status_rows:
+        occ = str(rm["occupancy"] or "")
+        if occ == "Out of Order" or (includes_today and occ == "Occupied"):
+            conflicts.add(str(rm["room_number"]))
+
+    return sorted(conflicts)
+
+
 @router.post("/api/v1/reservations/day-use", status_code=status.HTTP_201_CREATED)
 async def create_day_use_reservation(
     body: DayUseCreateRequest,
@@ -98,6 +158,15 @@ async def create_day_use_reservation(
         ud = date.fromisoformat(body.useDate[:10])
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid useDate format (YYYY-MM-DD).")
+
+    conflicts = await _find_conflicting_rooms(
+        session, str(ctx.organization_id), str(prop["id"]), [body.roomNumber], ud, ud + timedelta(days=1)
+    )
+    if conflicts:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Room {', '.join(conflicts)} is already occupied, reserved, or out of order on {ud.isoformat()}.",
+        )
 
     rid = str(uuid4())
     code = f"DAY-{secrets.token_hex(3).upper()}"
@@ -214,6 +283,21 @@ async def create_group_booking(
         co = date.fromisoformat(body.checkOutDate[:10])
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid check-in or check-out date.")
+    if co <= ci:
+        raise HTTPException(status_code=400, detail="Check-out date must be after check-in date.")
+
+    requested_nums = [rm.roomNumber.strip() for rm in body.rooms]
+    if len(set(requested_nums)) != len(requested_nums):
+        raise HTTPException(status_code=400, detail="Duplicate room numbers in group booking request.")
+
+    conflicts = await _find_conflicting_rooms(
+        session, str(ctx.organization_id), str(prop["id"]), requested_nums, ci, co
+    )
+    if conflicts:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Room(s) {', '.join(conflicts)} are already occupied, reserved, or blocked for {ci.isoformat()} to {co.isoformat()}.",
+        )
     nights = max(1, (co - ci).days)
     group_code = f"GRP-{secrets.token_hex(2).upper()}"
     dshort = f"{ci.strftime('%b %d')} – {co.strftime('%b %d')}"
