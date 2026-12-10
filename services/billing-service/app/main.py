@@ -196,6 +196,15 @@ sys.modules["vorvik_billing_kitchen"] = _kit_mod
 _kit_spec.loader.exec_module(_kit_mod)
 app.include_router(_kit_mod.router)
 
+_fc_spec = importlib.util.spec_from_file_location(
+    "vorvik_billing_folio_corrections", Path(__file__).resolve().parent / "folio_corrections.py"
+)
+assert _fc_spec is not None and _fc_spec.loader is not None
+_fc_mod = importlib.util.module_from_spec(_fc_spec)
+sys.modules["vorvik_billing_folio_corrections"] = _fc_mod
+_fc_spec.loader.exec_module(_fc_mod)
+app.include_router(_fc_mod.router)
+
 _bil_schema_ready = False
 
 

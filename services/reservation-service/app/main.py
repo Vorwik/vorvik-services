@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 import secrets
+import sys
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import httpx
@@ -112,8 +115,17 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="VORWIK Reservation, Availability & Tape Chart Service", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="VORWIK Reservation, Availability & Tape Chart Service", version="2.1.0", lifespan=lifespan)
 setup_observability(app, "reservation-service")
+
+_gd_spec = importlib.util.spec_from_file_location(
+    "vorvik_res_group_dayuse", Path(__file__).resolve().parent / "group_dayuse.py"
+)
+assert _gd_spec is not None and _gd_spec.loader is not None
+_gd_mod = importlib.util.module_from_spec(_gd_spec)
+sys.modules["vorvik_res_group_dayuse"] = _gd_mod
+_gd_spec.loader.exec_module(_gd_mod)
+app.include_router(_gd_mod.router)
 
 _res_schema_ready = False
 

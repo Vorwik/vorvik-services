@@ -1,0 +1,390 @@
+"""Phase 11C Router (hosted in reservation-service): Day-Use Rooms, Group Check-In & Reservation Reinstate."""
+
+from __future__ import annotations
+
+import secrets
+from datetime import date
+from typing import Any
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from vorvik_shared.audit import record_audit_log
+from vorvik_shared.database import get_db_session, set_tenant_rls_context
+from vorvik_shared.phase11cd_schema import ensure_phase11cd_schema
+from vorvik_shared.security import TenantContext, require_permission
+
+router = APIRouter(tags=["group-dayuse"])
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    return forwarded or (request.client.host if request.client else "unknown")
+
+
+class DayUseCreateRequest(BaseModel):
+    propertyId: str | None = None
+    guestName: str = Field(min_length=2, max_length=160)
+    email: str = Field(default="dayuse@guest.local", max_length=255)
+    phone: str = Field(default="", max_length=64)
+    roomNumber: str = Field(min_length=1, max_length=32)
+    roomType: str = Field(default="Standard", max_length=80)
+    useDate: str = Field(default_factory=lambda: date.today().isoformat())
+    startTime: str = Field(default="10:00", max_length=10)
+    endTime: str = Field(default="17:00", max_length=10)
+    rate: float = Field(ge=0)
+    guestsLabel: str = Field(default="2 Adults", max_length=64)
+
+
+class GroupRoomEntry(BaseModel):
+    guestName: str = Field(min_length=2, max_length=160)
+    roomNumber: str = Field(min_length=1, max_length=32)
+    roomType: str = Field(default="Deluxe", max_length=80)
+    nightlyRate: float = Field(ge=0)
+
+
+class GroupBookingCreateRequest(BaseModel):
+    propertyId: str | None = None
+    groupName: str = Field(min_length=2, max_length=160)
+    leadEmail: str = Field(default="group@guest.local", max_length=255)
+    leadPhone: str = Field(default="", max_length=64)
+    checkInDate: str
+    checkOutDate: str
+    rooms: list[GroupRoomEntry] = Field(min_length=1, max_length=40)
+
+
+class ReinstateRequest(BaseModel):
+    reason: str = Field(min_length=4, max_length=500)
+
+
+async def _resolve_org_property(
+    session: AsyncSession, org_id: str, property_id: str | None
+) -> dict[str, Any]:
+    if property_id:
+        row = (
+            await session.execute(
+                text("SELECT id, name, currency_code FROM prop.properties WHERE organization_id = :org AND id = :pid"),
+                {"org": org_id, "pid": property_id},
+            )
+        ).mappings().first()
+    else:
+        row = (
+            await session.execute(
+                text("SELECT id, name, currency_code FROM prop.properties WHERE organization_id = :org ORDER BY created_at ASC LIMIT 1"),
+                {"org": org_id},
+            )
+        ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Property not found.")
+    return dict(row)
+
+
+@router.post("/api/v1/reservations/day-use", status_code=status.HTTP_201_CREATED)
+async def create_day_use_reservation(
+    body: DayUseCreateRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("reservations:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Create a same-day Day-Use room booking (e.g. 10:00-17:00) without blocking overnight inventory."""
+    await ensure_phase11cd_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await _resolve_org_property(session, str(ctx.organization_id), body.propertyId)
+
+    try:
+        ud = date.fromisoformat(body.useDate[:10])
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid useDate format (YYYY-MM-DD).")
+
+    rid = str(uuid4())
+    code = f"DAY-{secrets.token_hex(3).upper()}"
+    dshort = f"{ud.strftime('%b %d')} ({body.startTime}-{body.endTime})"
+    dfull = f"{ud.isoformat()} {body.startTime}-{body.endTime}"
+    curr = str(prop["currency_code"] or "USD")[:3]
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO res.reservations (
+                id, organization_id, property_id, code, guest_name, guests_label,
+                email, phone, room_number, room_type, check_in_date, check_out_date,
+                dates_short, dates_full, nights, nightly_rate, tax_amount, paid_amount,
+                currency, channel, status, stay_type, day_use_start_time, day_use_end_time
+            )
+            VALUES (
+                :id, :org, :pid, :code, :gn, :gl,
+                :em, :ph, :rm, :rt, :ud, :ud,
+                :ds, :df, 1, :rate, 0, 0,
+                :curr, 'Day-Use', 'Confirmed', 'day_use', :st, :et
+            )
+            """
+        ),
+        {
+            "id": rid,
+            "org": str(ctx.organization_id),
+            "pid": str(prop["id"]),
+            "code": code,
+            "gn": body.guestName.strip(),
+            "gl": body.guestsLabel.strip(),
+            "em": body.email.strip(),
+            "ph": body.phone.strip(),
+            "rm": body.roomNumber.strip(),
+            "rt": body.roomType.strip(),
+            "ud": ud,
+            "ds": dshort[:32],
+            "df": dfull[:32],
+            "rate": round(body.rate, 2),
+            "curr": curr,
+            "st": body.startTime.strip(),
+            "et": body.endTime.strip(),
+        },
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop["id"],
+        action="reservation.day_use_created",
+        entity_ref=f"reservation:{code}",
+        ip_address=_client_ip(request),
+        metadata={"room": body.roomNumber, "date": ud.isoformat(), "window": f"{body.startTime}-{body.endTime}"},
+    )
+    await session.commit()
+    return {
+        "id": rid,
+        "code": code,
+        "stayType": "day_use",
+        "roomNumber": body.roomNumber.strip(),
+        "useDate": ud.isoformat(),
+        "startTime": body.startTime,
+        "endTime": body.endTime,
+        "rate": round(body.rate, 2),
+        "status": "Confirmed",
+    }
+
+
+@router.post("/api/v1/reservations/group", status_code=status.HTTP_201_CREATED)
+async def create_group_booking(
+    body: GroupBookingCreateRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("reservations:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Create linked multi-room reservations under a shared group_code for 1-click Group Check-In."""
+    await ensure_phase11cd_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await _resolve_org_property(session, str(ctx.organization_id), body.propertyId)
+
+    try:
+        ci = date.fromisoformat(body.checkInDate[:10])
+        co = date.fromisoformat(body.checkOutDate[:10])
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid check-in or check-out date.")
+    nights = max(1, (co - ci).days)
+    group_code = f"GRP-{secrets.token_hex(2).upper()}"
+    dshort = f"{ci.strftime('%b %d')} – {co.strftime('%b %d')}"
+    dfull = f"{ci.isoformat()} to {co.isoformat()}"
+    curr = str(prop["currency_code"] or "USD")[:3]
+
+    created_codes: list[str] = []
+    for rm in body.rooms:
+        rid = str(uuid4())
+        code = f"VRV-{secrets.token_hex(3).upper()}"
+        await session.execute(
+            text(
+                """
+                INSERT INTO res.reservations (
+                    id, organization_id, property_id, code, guest_name, guests_label,
+                    email, phone, room_number, room_type, check_in_date, check_out_date,
+                    dates_short, dates_full, nights, nightly_rate, tax_amount, paid_amount,
+                    currency, channel, status, stay_type, group_code
+                )
+                VALUES (
+                    :id, :org, :pid, :code, :gn, :gl,
+                    :em, :ph, :rm, :rt, :ci, :co,
+                    :ds, :df, :n, :rate, 0, 0,
+                    :curr, 'Group', 'Confirmed', 'overnight', :gc
+                )
+                """
+            ),
+            {
+                "id": rid,
+                "org": str(ctx.organization_id),
+                "pid": str(prop["id"]),
+                "code": code,
+                "gn": f"{rm.guestName.strip()} ({body.groupName.strip()})"[:155],
+                "gl": f"Group · {body.groupName.strip()}"[:60],
+                "em": body.leadEmail.strip(),
+                "ph": body.leadPhone.strip(),
+                "rm": rm.roomNumber.strip(),
+                "rt": rm.roomType.strip(),
+                "ci": ci,
+                "co": co,
+                "ds": dshort[:32],
+                "df": dfull[:32],
+                "n": nights,
+                "rate": round(rm.nightlyRate, 2),
+                "curr": curr,
+                "gc": group_code,
+            },
+        )
+        created_codes.append(code)
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop["id"],
+        action="reservation.group_created",
+        entity_ref=f"group:{group_code}",
+        ip_address=_client_ip(request),
+        metadata={"groupName": body.groupName, "roomsCount": len(created_codes), "codes": created_codes},
+    )
+    await session.commit()
+    return {
+        "groupCode": group_code,
+        "groupName": body.groupName.strip(),
+        "roomsCount": len(created_codes),
+        "reservationCodes": created_codes,
+    }
+
+
+@router.get("/api/v1/reservations/groups")
+async def list_group_bookings(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("reservations:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase11cd_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await _resolve_org_property(session, str(ctx.organization_id), property_id)
+
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    group_code,
+                    MIN(check_in_date) AS check_in,
+                    MAX(check_out_date) AS check_out,
+                    COUNT(*) AS rooms_count,
+                    COUNT(*) FILTER (WHERE status = 'Checked In') AS checked_in_count,
+                    COUNT(*) FILTER (WHERE status = 'Confirmed') AS pending_count,
+                    COALESCE(SUM(nightly_rate * nights), 0) AS total_amount,
+                    ARRAY_AGG(room_number ORDER BY room_number) AS room_numbers,
+                    ARRAY_AGG(code ORDER BY code) AS res_codes
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid AND group_code <> ''
+                GROUP BY group_code
+                ORDER BY MIN(check_in_date) DESC
+                LIMIT 50
+                """
+            ),
+            {"org": str(ctx.organization_id), "pid": str(prop["id"])},
+        )
+    ).mappings().all()
+
+    return [
+        {
+            "groupCode": r["group_code"],
+            "checkInDate": r["check_in"].isoformat() if r["check_in"] else None,
+            "checkOutDate": r["check_out"].isoformat() if r["check_out"] else None,
+            "roomsCount": int(r["rooms_count"]),
+            "checkedInCount": int(r["checked_in_count"]),
+            "pendingCount": int(r["pending_count"]),
+            "totalAmount": round(float(r["total_amount"] or 0), 2),
+            "roomNumbers": list(r["room_numbers"] or []),
+            "reservationCodes": list(r["res_codes"] or []),
+        }
+        for r in rows
+    ]
+
+
+@router.post("/api/v1/reservations/groups/{group_code}/checkin")
+async def bulk_group_checkin(
+    group_code: str,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("reservations:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """1-click bulk check-in for all Confirmed rooms in a group block."""
+    await ensure_phase11cd_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+
+    res = await session.execute(
+        text(
+            """
+            UPDATE res.reservations
+            SET status = 'Checked In'
+            WHERE organization_id = :org AND group_code = :gc AND status = 'Confirmed'
+            """
+        ),
+        {"org": str(ctx.organization_id), "gc": group_code.strip().upper()},
+    )
+    count = res.rowcount or 0
+    if count == 0:
+        raise HTTPException(status_code=404, detail="No pending Confirmed reservations found for this group.")
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        action="reservation.group_checked_in",
+        entity_ref=f"group:{group_code.strip().upper()}",
+        ip_address=_client_ip(request),
+        metadata={"checkedInRooms": count},
+    )
+    await session.commit()
+    return {"groupCode": group_code.strip().upper(), "checkedInCount": count}
+
+
+@router.post("/api/v1/reservations/{code}/reinstate")
+async def reinstate_reservation(
+    code: str,
+    body: ReinstateRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("reservations:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Reinstate a Cancelled or Checked Out reservation back to Confirmed with mandatory audit reason."""
+    await ensure_phase11cd_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+
+    row = (
+        await session.execute(
+            text("SELECT id, status, property_id FROM res.reservations WHERE organization_id = :org AND code = :code"),
+            {"org": str(ctx.organization_id), "code": code.strip()},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Reservation not found.")
+
+    prev_status = row["status"]
+    await session.execute(
+        text("UPDATE res.reservations SET status = 'Confirmed' WHERE id = :id AND organization_id = :org"),
+        {"id": str(row["id"]), "org": str(ctx.organization_id)},
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=row["property_id"],
+        action="reservation.reinstated",
+        entity_ref=f"reservation:{code.strip()}",
+        reason=body.reason.strip(),
+        ip_address=_client_ip(request),
+        metadata={"previousStatus": prev_status, "newStatus": "Confirmed"},
+    )
+    await session.commit()
+    return {"code": code.strip(), "previousStatus": prev_status, "status": "Confirmed"}
