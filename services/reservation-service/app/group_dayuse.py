@@ -214,7 +214,8 @@ async def create_day_use_reservation(
             "et": body.endTime.strip(),
         },
     )
-    # Auto-create open folio in bil.folios so Day-Use booking appears immediately in /billing
+    # Auto-create open folio in bil.folios + itemized Room Charge line so it appears in Window 1 & Legal Tax PDF
+    folio_id = str(uuid4())
     folio_code = f"FOL-{code.replace('DAY-', 'D')}"
     await session.execute(
         text(
@@ -228,7 +229,7 @@ async def create_day_use_reservation(
             """
         ),
         {
-            "id": str(uuid4()),
+            "id": folio_id,
             "org": str(ctx.organization_id),
             "pid": str(prop["id"]),
             "code": folio_code,
@@ -240,6 +241,24 @@ async def create_day_use_reservation(
             "tot": round(body.rate, 2),
         },
     )
+    if round(body.rate, 2) > 0:
+        await session.execute(
+            text(
+                """
+                INSERT INTO bil.folio_items (
+                    organization_id, folio_id, label, amount, currency, is_credit
+                )
+                VALUES (:org, :fid, :lbl, :amt, :cur, FALSE)
+                """
+            ),
+            {
+                "org": str(ctx.organization_id),
+                "fid": folio_id,
+                "lbl": f"Day-Use Room {body.roomNumber.strip()} ({body.startTime}-{body.endTime})",
+                "amt": round(body.rate, 2),
+                "cur": curr,
+            },
+        )
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
@@ -349,8 +368,10 @@ async def create_group_booking(
                 "gc": group_code,
             },
         )
-        # Auto-create open folio in bil.folios for each group room
+        # Auto-create open folio in bil.folios + itemized Room Charge line for each group room
+        f_id = str(uuid4())
         f_code = f"FOL-{code.replace('VRV-', '')}"
+        room_tot = round(rm.nightlyRate * nights, 2)
         await session.execute(
             text(
                 """
@@ -363,7 +384,7 @@ async def create_group_booking(
                 """
             ),
             {
-                "id": str(uuid4()),
+                "id": f_id,
                 "org": str(ctx.organization_id),
                 "pid": str(prop["id"]),
                 "code": f_code,
@@ -372,9 +393,27 @@ async def create_group_booking(
                 "rl": f"Room {rm.roomNumber.strip()}",
                 "sd": dshort[:64],
                 "curr": curr,
-                "tot": round(rm.nightlyRate * nights, 2),
+                "tot": room_tot,
             },
         )
+        if room_tot > 0:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO bil.folio_items (
+                        organization_id, folio_id, label, amount, currency, is_credit
+                    )
+                    VALUES (:org, :fid, :lbl, :amt, :cur, FALSE)
+                    """
+                ),
+                {
+                    "org": str(ctx.organization_id),
+                    "fid": f_id,
+                    "lbl": f"Room Charge — {rm.roomType.strip()} ({nights} nt × {curr} {rm.nightlyRate:.2f})",
+                    "amt": room_tot,
+                    "cur": curr,
+                },
+            )
         created_codes.append(code)
 
     await record_audit_log(
