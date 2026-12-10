@@ -731,7 +731,19 @@ async def mark_reservation_no_show(
     if fee > 0:
         folio = (
             await session.execute(
-                text("SELECT id, paid_amount FROM bil.folios WHERE organization_id = :org AND reservation_id = :code LIMIT 1"),
+                text(
+                    """
+                    SELECT f.id,
+                           COALESCE(
+                               (SELECT SUM(p.amount) FROM bil.payments p
+                                WHERE p.organization_id = :org AND p.folio_id = f.id AND p.status = 'Captured'),
+                               0
+                           ) AS paid_amount
+                    FROM bil.folios f
+                    WHERE f.organization_id = :org AND f.reservation_id = :code
+                    LIMIT 1
+                    """
+                ),
                 {"org": org_id, "code": res_code},
             )
         ).mappings().first()
@@ -745,8 +757,8 @@ async def mark_reservation_no_show(
             await session.execute(
                 text(
                     """
-                    INSERT INTO bil.folio_items (organization_id, folio_id, label, category, window_no, amount, currency, is_credit)
-                    VALUES (:org, :fid, :lbl, 'fee', 1, :amt, :curr, FALSE)
+                    INSERT INTO bil.folio_items (organization_id, folio_id, label, category, window_no, amount, currency, is_credit, posted_by)
+                    VALUES (:org, :fid, :lbl, 'fee', 1, :amt, :curr, FALSE, :pby)
                     """
                 ),
                 {
@@ -755,9 +767,10 @@ async def mark_reservation_no_show(
                     "lbl": f"No-Show Policy Fee ({body.reason.strip()[:80]})",
                     "amt": fee,
                     "curr": row["currency"] or "USD",
+                    "pby": ctx.email,
                 },
             )
-            paid = float(folio["paid_amount"] if "paid_amount" in folio else 0)
+            paid = float(folio["paid_amount"] or 0)
             bal = round(max(0.0, fee - paid), 2)
             await session.execute(
                 text(
@@ -773,7 +786,7 @@ async def mark_reservation_no_show(
         actor_id=ctx.user_id,
         actor_email=ctx.email,
         actor_role=ctx.role,
-        property_id=row["property_id"],
+        property_id=str(row["property_id"]),
         action="reservation.no_show",
         entity_ref=f"reservation:{res_code}",
         reason=body.reason.strip(),
@@ -784,6 +797,7 @@ async def mark_reservation_no_show(
     return {
         "code": res_code,
         "status": "No-Show",
+        "bookingStatus": "No-Show",
         "roomReleased": row["room_number"],
         "noShowFee": fee,
     }

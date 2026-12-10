@@ -74,7 +74,8 @@ def main() -> int:
     rt_quote = next((q for q in quote0["roomTypes"] if q["id"] == rt["id"]), quote0["roomTypes"][0])
     avail_rooms = rt_quote["availableRooms"]
     assert len(avail_rooms) > 0, "Need at least 1 available room 45 days out for QA"
-    test_room = avail_rooms[0]
+    first_room = avail_rooms[0]
+    test_room = first_room["number"] if isinstance(first_room, dict) else first_room
     test_rt_id = rt_quote["id"]
 
     created_codes: list[str] = []
@@ -215,7 +216,7 @@ def main() -> int:
                 "childSupplement": 25,
             },
         )
-        assert st == 200, f"Meal plan create failed: {st} {mp}"
+        assert st in (200, 201), f"Meal plan create failed: {st} {mp}"
         mp_id = mp["id"]
 
         st, corp = req(
@@ -232,7 +233,7 @@ def main() -> int:
                 "paymentTermsDays": 30,
             },
         )
-        assert st == 200, f"Corp create failed: {st} {corp}"
+        assert st in (200, 201), f"Corp create failed: {st} {corp}"
         corp_id = corp["id"]
 
         st, q_combo = req(
