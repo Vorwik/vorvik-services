@@ -56,22 +56,27 @@ async def _call_gemini_json(
     if not api_key:
         return None, ""
 
-    model = os.getenv("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+    primary_model = os.getenv("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+    candidate_models = list(dict.fromkeys([primary_model, "gemini-2.5-flash", "gemini-2.5-flash-lite"]))
     parts: list[dict[str, Any]] = [{"text": prompt}]
     if raw_text.strip():
         parts.append({"text": f"\n--- SOURCE TEXT ---\n{raw_text[:8000]}"})
     if image_base64:
         b64, detected_mime = _strip_data_url_prefix(image_base64)
+        resolved_mime = (
+            detected_mime
+            if (image_base64.strip().startswith("data:") and detected_mime)
+            else (mime_type or detected_mime or "image/jpeg")
+        )
         parts.append(
             {
                 "inline_data": {
-                    "mime_type": mime_type or detected_mime,
+                    "mime_type": resolved_mime,
                     "data": b64,
                 }
             }
         )
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
@@ -79,24 +84,29 @@ async def _call_gemini_json(
             "responseMimeType": "application/json",
         },
     }
-    try:
-        async with httpx.AsyncClient(timeout=28.0) as client:
-            resp = await client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
-            if resp.status_code != 200:
-                return None, f"gemini_http_{resp.status_code}"
-            body = resp.json()
-            text_out = (
-                body.get("candidates", [{}])[0]
-                .get("content", {})
-                .get("parts", [{}])[0]
-                .get("text", "")
-            )
-            parsed = _extract_json_block(text_out)
-            if parsed:
-                return parsed, model
-    except Exception as exc:
-        return None, f"gemini_err:{type(exc).__name__}"
-    return None, "gemini_empty"
+    last_err = "gemini_empty"
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        for model in candidate_models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            try:
+                resp = await client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
+                if resp.status_code != 200:
+                    last_err = f"gemini_http_{resp.status_code} ({model})"
+                    continue
+                body = resp.json()
+                text_out = (
+                    body.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                )
+                parsed = _extract_json_block(text_out)
+                if parsed:
+                    return parsed, model
+                last_err = f"gemini_empty_json ({model})"
+            except Exception as exc:
+                last_err = f"gemini_err:{type(exc).__name__} ({model})"
+    return None, last_err
 
 
 async def _call_openai_json(
@@ -256,10 +266,14 @@ async def extract_menu_dishes(
     )
     provider = "gemini"
     if not parsed:
-        parsed, model_info = await _call_openai_json(
+        oai_parsed, oai_info = await _call_openai_json(
             prompt=prompt, image_base64=image_base64, mime_type=mime_type, raw_text=raw_text
         )
-        provider = "openai"
+        if oai_parsed:
+            parsed, model_info = oai_parsed, oai_info
+            provider = "openai"
+        elif oai_info and not model_info:
+            model_info = oai_info
 
     if parsed and isinstance(parsed.get("dishes"), list):
         clean_dishes = []
@@ -293,9 +307,10 @@ async def extract_menu_dishes(
     fallback_dishes = _fallback_parse_menu_text(raw_text, default_session=default_session)
     warning = ""
     if image_base64 and not fallback_dishes:
+        detail_hint = f" [{model_info}]" if model_info else ""
         warning = (
-            "Vision AI key is not active or returned an error. Set GEMINI_API_KEY in server environment "
-            "to scan menu photos/PDFs automatically, or paste menu text / add dishes manually."
+            f"Could not extract dishes from this menu file{detail_hint}. "
+            "Try a clearer JPG/PNG photo (under 4 MB), or paste menu text / add dishes manually."
         )
     return {
         "provider": "builtin_text",
@@ -328,10 +343,14 @@ async def extract_supplier_bill(
     )
     provider = "gemini"
     if not parsed:
-        parsed, model_info = await _call_openai_json(
+        oai_parsed, oai_info = await _call_openai_json(
             prompt=prompt, image_base64=image_base64, mime_type=mime_type, raw_text=raw_text
         )
-        provider = "openai"
+        if oai_parsed:
+            parsed, model_info = oai_parsed, oai_info
+            provider = "openai"
+        elif oai_info and not model_info:
+            model_info = oai_info
 
     if parsed and (parsed.get("supplierName") or parsed.get("items")):
         clean_items: list[dict[str, Any]] = []
@@ -445,10 +464,14 @@ async def extract_identity_document(
     )
     provider = "gemini"
     if not parsed:
-        parsed, model_info = await _call_openai_json(
+        oai_parsed, oai_info = await _call_openai_json(
             prompt=prompt, image_base64=image_base64, mime_type=mime_type, raw_text=raw_text
         )
-        provider = "openai"
+        if oai_parsed:
+            parsed, model_info = oai_parsed, oai_info
+            provider = "openai"
+        elif oai_info and not model_info:
+            model_info = oai_info
 
     if parsed and (parsed.get("fullName") or parsed.get("idNumber")):
         conf = max(0.0, min(1.0, float(parsed.get("confidence", 0.90) or 0.90)))
