@@ -3,12 +3,15 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import importlib.util
 import json
 import logging
 import os
+import sys
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
@@ -181,8 +184,17 @@ async def lifespan(_app: FastAPI):
             pass
 
 
-app = FastAPI(title="VORWIK Commercial Billing, Split Folios & Tax Invoice Service", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="VORWIK Commercial Billing, Split Folios & Tax Invoice Service", version="2.1.0", lifespan=lifespan)
 setup_observability(app, "billing-service")
+
+_kit_spec = importlib.util.spec_from_file_location(
+    "vorvik_billing_kitchen", Path(__file__).resolve().parent / "kitchen.py"
+)
+assert _kit_spec is not None and _kit_spec.loader is not None
+_kit_mod = importlib.util.module_from_spec(_kit_spec)
+sys.modules["vorvik_billing_kitchen"] = _kit_mod
+_kit_spec.loader.exec_module(_kit_mod)
+app.include_router(_kit_mod.router)
 
 _bil_schema_ready = False
 

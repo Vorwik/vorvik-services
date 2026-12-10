@@ -28,6 +28,7 @@ FEATURE_LABELS: dict[str, str] = {
     "expenses_payroll": "Staff Payroll, Utility Bills & Live Hotel P&L",
     "hotel_website": "Personal Boutique Hotel Website, Photo Gallery & Reviews",
     "reputation_intelligence": "AI Reputation Intelligence & Review-to-Recovery Engine",
+    "kitchen_ai": "AI Kitchen Management, Supplier Bill Scanner & Stock Watchdog",
 }
 
 DEFAULT_STARTER_FEATURES: dict[str, bool] = {k: False for k in FEATURE_LABELS}

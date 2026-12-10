@@ -19,6 +19,7 @@ from pathlib import Path
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase2_schema import ensure_phase2_schema
 from vorvik_shared.phase9_schema import ensure_phase9_schema
+from vorvik_shared.phase10_schema import ensure_phase10_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
 _rep_spec = importlib.util.spec_from_file_location(
@@ -29,6 +30,15 @@ _rep_mod = importlib.util.module_from_spec(_rep_spec)
 sys.modules["vorvik_guest_reputation"] = _rep_mod
 _rep_spec.loader.exec_module(_rep_mod)
 reputation_router = _rep_mod.router
+
+_dp_spec = importlib.util.spec_from_file_location(
+    "vorvik_guest_dining_pulse", Path(__file__).resolve().parent / "dining_pulse.py"
+)
+assert _dp_spec is not None and _dp_spec.loader is not None
+_dp_mod = importlib.util.module_from_spec(_dp_spec)
+sys.modules["vorvik_guest_dining_pulse"] = _dp_mod
+_dp_spec.loader.exec_module(_dp_mod)
+dining_pulse_router = _dp_mod.router
 
 
 def _client_ip(request: Request) -> str:
@@ -67,6 +77,7 @@ async def init_guest_schema() -> None:
         )
         await ensure_phase2_schema(session)
         await ensure_phase9_schema(session)
+        await ensure_phase10_schema(session)
         await session.commit()
 
 
@@ -79,9 +90,10 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="VORWIK Guest CRM & Reputation Intelligence Service", version="2.1.0", lifespan=lifespan)
+app = FastAPI(title="VORWIK Guest CRM & Reputation Intelligence Service", version="2.2.0", lifespan=lifespan)
 setup_observability(app, "guest-service")
 app.include_router(reputation_router)
+app.include_router(dining_pulse_router)
 
 _gst_schema_ready = False
 

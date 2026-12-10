@@ -585,7 +585,7 @@ async def get_public_feedback_config(
             text(
                 """
                 SELECT id, organization_id, name, slug, city, country,
-                       website_tagline
+                       website_tagline, COALESCE(google_review_url, '') AS google_review_url
                 FROM prop.properties
                 WHERE LOWER(slug) = LOWER(:slug)
                 LIMIT 1
@@ -618,6 +618,7 @@ async def get_public_feedback_config(
         "location": ", ".join(p for p in (prop["city"], prop["country"]) if p),
         "tagline": prop["website_tagline"] or "",
         "coverImageUrl": "",
+        "googleReviewUrl": prop["google_review_url"] or "",
         "allowAnonymousQr": bool(pol["allow_anonymous_qr"]) if pol else True,
         "piiRetentionDays": int(pol["pii_retention_days"]) if pol else 365,
         "privacyNotice": (
