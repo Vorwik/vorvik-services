@@ -593,13 +593,16 @@ async def reinstate_reservation(
     ctx: TenantContext = Depends(require_permission("reservations:write")),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Reinstate a Cancelled or Checked Out reservation back to Confirmed with mandatory audit reason."""
+    """Revert Checked In (accidental check-in) or reinstate Cancelled/Checked-Out booking back to Confirmed (audited)."""
     await ensure_phase11cd_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
 
     row = (
         await session.execute(
-            text("SELECT id, booking_status, property_id FROM res.reservations WHERE organization_id = :org AND code = :code"),
+            text(
+                "SELECT id, booking_status, property_id, room_number FROM res.reservations "
+                "WHERE organization_id = :org AND code = :code"
+            ),
             {"org": str(ctx.organization_id), "code": code.strip()},
         )
     ).mappings().first()
@@ -608,9 +611,45 @@ async def reinstate_reservation(
 
     prev_status = row["booking_status"]
     await session.execute(
-        text("UPDATE res.reservations SET booking_status = 'Confirmed', overview_status = 'Arriving' WHERE id = :id AND organization_id = :org"),
+        text(
+            "UPDATE res.reservations SET booking_status = 'Confirmed', overview_status = 'Arriving' "
+            "WHERE id = :id AND organization_id = :org"
+        ),
         {"id": str(row["id"]), "org": str(ctx.organization_id)},
     )
+
+    # If reverting an accidental check-in, release the physical room's Occupied status back to Reserved
+    if prev_status == "Checked In" and row["room_number"]:
+        other_inhouse = (
+            await session.execute(
+                text(
+                    "SELECT COUNT(*) FROM res.reservations "
+                    "WHERE organization_id = :org AND property_id = :pid "
+                    "AND room_number = :rm AND booking_status = 'Checked In' AND id <> :id"
+                ),
+                {
+                    "org": str(ctx.organization_id),
+                    "pid": str(row["property_id"]),
+                    "rm": row["room_number"],
+                    "id": str(row["id"]),
+                },
+            )
+        ).scalar() or 0
+        if other_inhouse == 0:
+            await session.execute(
+                text(
+                    "UPDATE prop.rooms SET occupancy = 'Reserved' "
+                    "WHERE organization_id = :org AND property_id = :pid "
+                    "AND room_number = :rm AND occupancy = 'Occupied'"
+                ),
+                {
+                    "org": str(ctx.organization_id),
+                    "pid": str(row["property_id"]),
+                    "rm": row["room_number"],
+                },
+            )
+
+    action_name = "reservation.checkin_reverted" if prev_status == "Checked In" else "reservation.reinstated"
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
@@ -618,11 +657,11 @@ async def reinstate_reservation(
         actor_email=ctx.email,
         actor_role=ctx.role,
         property_id=row["property_id"],
-        action="reservation.reinstated",
+        action=action_name,
         entity_ref=f"reservation:{code.strip()}",
         reason=body.reason.strip(),
         ip_address=_client_ip(request),
-        metadata={"previousStatus": prev_status, "newStatus": "Confirmed"},
+        metadata={"previousStatus": prev_status, "newStatus": "Confirmed", "roomNumber": row["room_number"]},
     )
     await session.commit()
     return {"code": code.strip(), "previousStatus": prev_status, "status": "Confirmed"}
