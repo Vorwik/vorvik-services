@@ -23,6 +23,7 @@ from vorvik_shared.domain import write_outbox_event
 from vorvik_shared.entitlements import require_feature, require_quota
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase7_schema import ensure_phase7_schema
+from vorvik_shared.phase12a_schema import ensure_phase12a_schema
 from vorvik_shared.pricing import PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
@@ -273,6 +274,7 @@ async def init_property_schema() -> None:
                 """
             )
         )
+        await ensure_phase12a_schema(session)
         await session.commit()
 
 
@@ -833,6 +835,7 @@ async def list_room_types(
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
+    await ensure_phase12a_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop_id = await _resolve_property_id(session, ctx, property_id)
     rows = (
@@ -881,6 +884,7 @@ async def create_room_type(
     ctx: TenantContext = Depends(require_permission("rooms:manage")),
     session: AsyncSession = Depends(get_db_session),
 ):
+    await ensure_phase12a_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop_id = await _resolve_property_id(session, ctx, body.propertyId)
     code = re.sub(r"[^A-Z0-9_-]+", "_", body.code.strip().upper())[:32]
@@ -972,6 +976,7 @@ async def update_room_type(
     ctx: TenantContext = Depends(require_permission("rooms:manage")),
     session: AsyncSession = Depends(get_db_session),
 ):
+    await ensure_phase12a_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     cur_rt = (
         await session.execute(

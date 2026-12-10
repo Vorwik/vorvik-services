@@ -49,16 +49,16 @@ def main() -> int:
         return 2
 
     st, login = req("POST", "/auth/login", body={"email": QA_EMAIL, "password": QA_PASSWORD})
-    assert st == 200 and login.get("accessToken"), f"Login failed: {st} {login}"
-    tok = login["accessToken"]
+    tok = login.get("access_token") or login.get("accessToken")
+    assert st == 200 and tok, f"Login failed: {st} {login}"
 
     st, props = req("GET", "/properties", token=tok)
     assert st == 200 and len(props) > 0, f"No properties: {st} {props}"
-    prop_id = props[0]["id"]
+    prop_id = props[0].get("uuid") or props[0]["id"]
     print(f"[OK] Logged into {props[0]['name']} ({prop_id})")
 
     st, rts = req("GET", "/room-types", token=tok, prop_id=prop_id)
-    assert st == 200 and len(rts) > 0, f"No room types: {st}"
+    assert st == 200 and isinstance(rts, list) and len(rts) > 0, f"No room types: {st} {rts}"
     rt = rts[0]
     orig_floor = rt.get("minRateFloor", 0)
     orig_ceil = rt.get("maxRateCeiling", 100000)
@@ -301,20 +301,19 @@ def main() -> int:
         print(f"[OK] AR Aging ({ar['count']} items, {ar['totalOutstanding']}) + PDF statement ({len(pdf_bytes)} bytes)")
 
         # 6. Cross-Tenant RLS Isolation test
-        b_email = f"qa-p12a-{uuid4().hex[:8]}@example.com"
+        b_email = f"qa-p12a-{uuid4().hex[:8]}@vorwikqa.com"
         st, b_reg = req(
             "POST",
-            "/auth/register",
+            "/auth/signup-hotel",
             body={
-                "fullName": "Tenant B QA",
+                "full_name": "Tenant B QA",
                 "email": b_email,
                 "password": "QaIsolation!2026",
-                "organizationName": "QA Isolation Hotel",
-                "propertyName": "QA Iso Property",
+                "hotel_name": f"QA Iso Hotel {uuid4().hex[:4]}",
             },
         )
-        if st in (200, 201) and b_reg.get("accessToken"):
-            b_tok = b_reg["accessToken"]
+        if st in (200, 201) and (b_reg.get("access_token") or b_reg.get("accessToken")):
+            b_tok = b_reg.get("access_token") or b_reg.get("accessToken")
             st, b_corps = req("GET", "/corporate-accounts", token=b_tok)
             assert st == 200 and not any(c.get("contractCode") == "QACORP" for c in b_corps), "RLS leak on corporate accounts!"
             st, b_ns = req("POST", f"/front-desk/{code1}/no-show", token=b_tok, body={"feeAmount": 0, "reason": "hack"})
