@@ -47,6 +47,12 @@
     { "source": "/api/v1/rooms", "destination": "/api/property.py" },
     { "source": "/api/v1/rate-plans/:path*", "destination": "/api/property.py" },
     { "source": "/api/v1/rate-plans", "destination": "/api/property.py" },
+    { "source": "/api/v1/rate-calendar/:path*", "destination": "/api/property.py" },
+    { "source": "/api/v1/rate-calendar", "destination": "/api/property.py" },
+    { "source": "/api/v1/meal-plans/:path*", "destination": "/api/property.py" },
+    { "source": "/api/v1/meal-plans", "destination": "/api/property.py" },
+    { "source": "/api/v1/corporate-accounts/:path*", "destination": "/api/property.py" },
+    { "source": "/api/v1/corporate-accounts", "destination": "/api/property.py" },
     { "source": "/api/v1/promo-codes/:path*", "destination": "/api/property.py" },
     { "source": "/api/v1/promo-codes", "destination": "/api/property.py" },
 

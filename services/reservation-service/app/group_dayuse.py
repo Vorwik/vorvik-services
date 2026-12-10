@@ -103,7 +103,7 @@ async def _find_conflicting_rooms(
                 SELECT DISTINCT room_number FROM res.reservations
                 WHERE property_id = :pid
                   AND room_number = ANY(:rooms)
-                  AND booking_status NOT IN ('Cancelled', 'Checked Out')
+                  AND booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
                   AND stay_range && daterange(:ci, :co, '[)')
                 UNION
                 SELECT DISTINCT room_number FROM prop.room_blocks

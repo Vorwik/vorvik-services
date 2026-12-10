@@ -279,8 +279,12 @@ def main() -> None:
             timeout=25.0,
         )
         r_exp = client.get(f"{API}/expenses", headers=ta["headers"], timeout=20.0)
-        exp_list = r_exp.json() if r_exp.status_code == 200 else []
-        synced_exp = any("Galle Produce" in str(e.get("vendor", "")) or "Galle Produce" in str(e.get("description", "")) for e in exp_list)
+        exp_raw = r_exp.json() if r_exp.status_code == 200 else []
+        exp_list = exp_raw.get("items", exp_raw.get("expenses", [])) if isinstance(exp_raw, dict) else exp_raw
+        synced_exp = any(
+            isinstance(e, dict) and ("Galle Produce" in str(e.get("vendor", "")) or "Galle Produce" in str(e.get("description", "")))
+            for e in exp_list
+        )
         results.append(
             check(
                 "10. Kitchen Bill Scan -> Post to Stock + Live P&L (/expenses) Sync Verified",

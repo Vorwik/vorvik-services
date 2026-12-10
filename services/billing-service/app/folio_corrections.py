@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from datetime import date, datetime, timezone
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.audit import record_audit_log
 from vorvik_shared.database import get_db_session, set_tenant_rls_context
+from vorvik_shared.pdf import render_folio_invoice_pdf
 from vorvik_shared.security import TenantContext, require_permission
 
 router = APIRouter(tags=["folio-corrections"])
@@ -208,3 +210,156 @@ async def transfer_folio_charge(
         "sourceFolio": {"code": src["code"], "total": src_tot, "balance": src_bal},
         "targetFolio": {"code": dst["code"], "total": dst_tot, "balance": dst_bal},
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 12A: Corporate AR & City Ledger Aging + Consolidated Statement PDF
+# ---------------------------------------------------------------------------
+@router.get("/api/v1/folios/ar-aging")
+async def get_ar_aging(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("billing:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Accounts Receivable (City Ledger / Unpaid Folios) aging breakdown: 0-30d, 31-60d, 60+d."""
+    await set_tenant_rls_context(session, ctx.organization_id)
+    org_id = str(ctx.organization_id)
+    params: dict[str, object] = {"org": org_id}
+    prop_clause = ""
+    if property_id:
+        prop_clause = "AND f.property_id = :pid"
+        params["pid"] = property_id
+
+    rows = (
+        await session.execute(
+            text(
+                f"""
+                SELECT f.id, f.code, f.reservation_id, f.guest_name, f.room_label,
+                       f.stay_dates, f.currency, f.total_amount, f.balance_amount,
+                       f.status, f.created_at,
+                       COALESCE(r.corporate_code, '') AS corporate_code,
+                       COALESCE(r.channel, '') AS channel
+                FROM bil.folios f
+                LEFT JOIN res.reservations r
+                  ON r.organization_id = f.organization_id AND r.code = f.reservation_id
+                WHERE f.organization_id = :org {prop_clause}
+                  AND f.balance_amount > 0
+                ORDER BY f.created_at ASC
+                """
+            ),
+            params,
+        )
+    ).mappings().all()
+
+    now = datetime.now(timezone.utc)
+    buckets = {"0_30": 0.0, "31_60": 0.0, "61_plus": 0.0}
+    items = []
+    currency = "USD"
+    for r in rows:
+        currency = r["currency"] or currency
+        created = r["created_at"]
+        age_days = max(0, (now - created).days) if created else 0
+        bal = round(float(r["balance_amount"] or 0), 2)
+        if age_days <= 30:
+            bucket = "0-30 days"
+            buckets["0_30"] = round(buckets["0_30"] + bal, 2)
+        elif age_days <= 60:
+            bucket = "31-60 days"
+            buckets["31_60"] = round(buckets["31_60"] + bal, 2)
+        else:
+            bucket = "60+ days"
+            buckets["61_plus"] = round(buckets["61_plus"] + bal, 2)
+        items.append(
+            {
+                "folioCode": r["code"],
+                "reservationId": r["reservation_id"],
+                "accountLabel": r["corporate_code"] or r["guest_name"],
+                "guestName": r["guest_name"],
+                "corporateCode": r["corporate_code"],
+                "channel": r["channel"],
+                "roomLabel": r["room_label"],
+                "stayDates": r["stay_dates"],
+                "currency": r["currency"] or "USD",
+                "totalAmount": round(float(r["total_amount"] or 0), 2),
+                "balanceDue": bal,
+                "ageDays": age_days,
+                "agingBucket": bucket,
+                "status": r["status"],
+            }
+        )
+
+    return {
+        "currencyCode": currency,
+        "totalOutstanding": round(buckets["0_30"] + buckets["31_60"] + buckets["61_plus"], 2),
+        "buckets": {
+            "current0to30": buckets["0_30"],
+            "overdue31to60": buckets["31_60"],
+            "overdue60Plus": buckets["61_plus"],
+        },
+        "count": len(items),
+        "items": items,
+    }
+
+
+@router.get("/api/v1/folios/ar-statement/download")
+async def download_ar_statement_pdf(
+    property_id: str | None = Query(default=None),
+    account: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("billing:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Download consolidated City Ledger / AR Aging Statement PDF."""
+    await set_tenant_rls_context(session, ctx.organization_id)
+    org_id = str(ctx.organization_id)
+    prop = (
+        await session.execute(
+            text(
+                "SELECT id, name, slug, currency_code, legal_name, tax_id, address "
+                "FROM prop.properties WHERE organization_id = :org "
+                + ("AND CAST(id AS text) = :pid " if property_id else "ORDER BY created_at ASC LIMIT 1")
+            ),
+            {"org": org_id, **({"pid": property_id} if property_id else {})},
+        )
+    ).mappings().first()
+    if not prop:
+        raise HTTPException(status_code=404, detail="Property not found")
+
+    ar = await get_ar_aging(property_id=str(prop["id"]), ctx=ctx, session=session)
+    acct_filter = (account or "").strip().lower()
+    rows = [
+        it for it in ar["items"]
+        if not acct_filter or acct_filter in it["accountLabel"].lower() or acct_filter in it["guestName"].lower()
+    ]
+    lines = [
+        {
+            "date": it["stayDates"][:24],
+            "label": f"{it['folioCode']} · {it['guestName']} ({it['roomLabel']}) [{it['agingBucket']}]",
+            "amount": it["balanceDue"],
+            "is_credit": False,
+        }
+        for it in rows
+    ]
+    total_due = round(sum(it["balanceDue"] for it in rows), 2)
+    pdf_bytes = render_folio_invoice_pdf(
+        property_name=prop["legal_name"] or prop["name"],
+        property_address=prop["address"] or "",
+        property_tax_id=prop["tax_id"] or "",
+        folio_code=f"AR-STMT-{date.today().strftime('%Y%m%d')}",
+        reservation_id="CITY-LEDGER",
+        guest_name=account.strip() if account else "All Open Corporate & City Ledger Balances",
+        room_label=f"{len(rows)} Open Folios",
+        stay_dates=f"As of {date.today().isoformat()}",
+        currency_code=ar["currencyCode"],
+        items=lines,
+        subtotal=total_due,
+        tax_amount=0.0,
+        total_amount=total_due,
+        paid_amount=0.0,
+        balance_amount=total_due,
+        window_label="Accounts Receivable / City Ledger Statement",
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{prop["slug"]}-ar-statement-{date.today().isoformat()}.pdf"'},
+    )

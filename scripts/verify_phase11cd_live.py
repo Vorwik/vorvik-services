@@ -145,12 +145,12 @@ def main() -> None:
         r_chg = client.post(
             f"{API}/folios/{f1_code}/charges",
             headers=ta["headers"],
-            json={"label": "Group Dinner", "amount": 50.0, "category": "F&B", "windowNo": 1},
+            json={"description": "Group Dinner", "unitPrice": 50.0, "quantity": 1, "category": "fnb", "windowNo": 1, "applyTax": False},
             timeout=20.0,
         )
         f1_detail = client.get(f"{API}/folios", headers=ta["headers"], timeout=20.0).json()
         f1_obj = next((x for x in f1_detail if x.get("id") == f1_code), None)
-        chg_item_id = next((it["id"] for it in (f1_obj.get("items") or []) if "Group Dinner" in str(it.get("label", ""))), None) if f1_obj else None
+        chg_item_id = next((it["id"] for it in (f1_obj.get("charges") or []) if "Group Dinner" in str(it.get("label", ""))), None) if f1_obj else None
 
         r_reopen = client.post(
             f"{API}/folios/{f1_code}/reopen",
@@ -172,7 +172,7 @@ def main() -> None:
                 and r_xfer.status_code == 200
                 and r_xfer.json()["transferred"] is True
                 and r_xfer.json()["amount"] == 50.0,
-                f"srcBal={r_xfer.json()['sourceFolio']['balance'] if r_xfer and r_xfer.status_code == 200 else None}, dstBal={r_xfer.json()['targetFolio']['balance'] if r_xfer and r_xfer.status_code == 200 else None}",
+                f"chg={r_chg.status_code}, reopen={r_reopen.status_code}, xfer={r_xfer.status_code if r_xfer else None}, chg_id={chg_item_id}, xfer_body={r_xfer.text[:140] if r_xfer else None}",
             )
         )
 

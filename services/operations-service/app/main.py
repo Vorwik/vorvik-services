@@ -1586,7 +1586,7 @@ async def run_night_audit(
                     SET booking_status = 'No-Show', overview_status = 'No-Show'
                     WHERE organization_id = :org AND property_id = :pid
                       AND code = :code AND booking_status = 'Confirmed'
-                    RETURNING nightly_rate
+                    RETURNING nightly_rate, room_number
                     """
                 ),
                 {"org": ctx.organization_id, "pid": prop_id, "code": code},
@@ -1599,6 +1599,17 @@ async def run_night_audit(
             text("DELETE FROM ops.front_desk_items WHERE organization_id = :org AND code = :code"),
             {"org": ctx.organization_id, "code": code},
         )
+        if ns.get("room_number"):
+            await session.execute(
+                text(
+                    """
+                    UPDATE prop.rooms
+                    SET occupancy = CASE WHEN occupancy = 'Reserved' THEN 'Available' ELSE occupancy END
+                    WHERE organization_id = :org AND property_id = :pid AND room_number = :rn
+                    """
+                ),
+                {"org": ctx.organization_id, "pid": prop_id, "rn": ns["room_number"]},
+            )
         if body.chargeNoShowPenalty:
             pen = to_money(ns["nightly_rate"] or 0)
             fol = (

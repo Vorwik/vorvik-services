@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vorvik_shared.audit import record_audit_log
 from vorvik_shared.database import get_db_session, set_tenant_rls_context
 from vorvik_shared.phase11_schema import ensure_phase11_schema
+from vorvik_shared.phase12a_schema import ensure_phase12a_schema
 from vorvik_shared.security import TenantContext, require_permission
 
 router = APIRouter(tags=["front-desk-ops"])
@@ -653,3 +654,136 @@ async def update_loan_item(
         raise HTTPException(status_code=404, detail="Loan item not found.")
     await session.commit()
     return {"id": item_id, "status": body.status}
+
+
+# ---------------------------------------------------------------------------
+# Phase 12A: 1-Click No-Show Handling (releases room & posts optional policy fee)
+# ---------------------------------------------------------------------------
+class NoShowRequest(BaseModel):
+    feeAmount: float = Field(default=0.0, ge=0.0)
+    reason: str = Field(default="Guest did not arrive by cutoff", min_length=2, max_length=300)
+
+
+@router.post("/api/v1/front-desk/{code}/no-show")
+async def mark_reservation_no_show(
+    code: str,
+    body: NoShowRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("operations:front_desk")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Mark a Confirmed arrival as No-Show, release the room, and optionally post a No-Show fee to its folio."""
+    await ensure_phase12a_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    org_id = str(ctx.organization_id)
+    res_code = code.strip()
+
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, guest_name, room_number, booking_status, currency
+                FROM res.reservations
+                WHERE organization_id = :org AND code = :code
+                """
+            ),
+            {"org": org_id, "code": res_code},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Reservation not found.")
+    if row["booking_status"] != "Confirmed":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Only 'Confirmed' bookings can be marked No-Show (currently '{row['booking_status']}').",
+        )
+
+    fee = round(float(body.feeAmount or 0.0), 2)
+    await session.execute(
+        text(
+            """
+            UPDATE res.reservations
+            SET booking_status = 'No-Show',
+                overview_status = 'No-Show',
+                no_show_fee = :fee,
+                cancellation_reason = :rsn
+            WHERE id = :id AND organization_id = :org
+            """
+        ),
+        {"fee": fee, "rsn": body.reason.strip(), "id": str(row["id"]), "org": org_id},
+    )
+
+    # Remove or mark from Front Desk Arrivals queue & free Reserved room back to Available
+    await session.execute(
+        text("DELETE FROM ops.front_desk_items WHERE organization_id = :org AND code = :code"),
+        {"org": org_id, "code": res_code},
+    )
+    if row["room_number"]:
+        await session.execute(
+            text(
+                "UPDATE prop.rooms SET occupancy = 'Available' "
+                "WHERE organization_id = :org AND property_id = :pid AND room_number = :rm AND occupancy = 'Reserved'"
+            ),
+            {"org": org_id, "pid": str(row["property_id"]), "rm": row["room_number"]},
+        )
+
+    # Optionally post No-Show policy fee into folio Window 1 (and void unpaid room charges or leave as fee)
+    if fee > 0:
+        folio = (
+            await session.execute(
+                text("SELECT id, paid_amount FROM bil.folios WHERE organization_id = :org AND reservation_id = :code LIMIT 1"),
+                {"org": org_id, "code": res_code},
+            )
+        ).mappings().first()
+        if folio:
+            await session.execute(
+                text(
+                    "UPDATE bil.folio_items SET is_voided = TRUE WHERE organization_id = :org AND folio_id = :fid AND is_credit = FALSE"
+                ),
+                {"org": org_id, "fid": str(folio["id"])},
+            )
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO bil.folio_items (organization_id, folio_id, label, category, window_no, amount, currency, is_credit)
+                    VALUES (:org, :fid, :lbl, 'fee', 1, :amt, :curr, FALSE)
+                    """
+                ),
+                {
+                    "org": org_id,
+                    "fid": str(folio["id"]),
+                    "lbl": f"No-Show Policy Fee ({body.reason.strip()[:80]})",
+                    "amt": fee,
+                    "curr": row["currency"] or "USD",
+                },
+            )
+            paid = float(folio["paid_amount"] if "paid_amount" in folio else 0)
+            bal = round(max(0.0, fee - paid), 2)
+            await session.execute(
+                text(
+                    "UPDATE bil.folios SET total_amount = :tot, balance_amount = :bal, status = CASE WHEN :bal = 0 THEN 'Settled' ELSE 'Open' END "
+                    "WHERE id = :fid"
+                ),
+                {"tot": fee, "bal": bal, "fid": str(folio["id"])},
+            )
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=row["property_id"],
+        action="reservation.no_show",
+        entity_ref=f"reservation:{res_code}",
+        reason=body.reason.strip(),
+        ip_address=_client_ip(request),
+        metadata={"roomNumber": row["room_number"], "noShowFee": fee},
+    )
+    await session.commit()
+    return {
+        "code": res_code,
+        "status": "No-Show",
+        "roomReleased": row["room_number"],
+        "noShowFee": fee,
+    }

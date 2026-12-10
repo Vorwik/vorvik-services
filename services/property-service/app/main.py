@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import secrets
+import sys
 from contextlib import asynccontextmanager
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
@@ -285,6 +288,15 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="VORWIK Property, Rooms & Rates Service", version="2.0.0", lifespan=lifespan)
 setup_observability(app, "property-service")
 
+_rc_spec = importlib.util.spec_from_file_location(
+    "vorvik_prop_revenue_controls", Path(__file__).resolve().parent / "revenue_controls.py"
+)
+assert _rc_spec is not None and _rc_spec.loader is not None
+_rc_mod = importlib.util.module_from_spec(_rc_spec)
+sys.modules["vorvik_prop_revenue_controls"] = _rc_mod
+_rc_spec.loader.exec_module(_rc_mod)
+app.include_router(_rc_mod.router)
+
 _prop_schema_ready = False
 
 
@@ -409,6 +421,8 @@ class RoomTypeCreateRequest(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     description: str = Field(default="", max_length=1000)
     baseRate: Decimal = Field(ge=Decimal("0"))
+    minRateFloor: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    maxRateCeiling: Decimal = Field(default=Decimal("100000.00"), ge=Decimal("1"))
     maxAdults: int = Field(default=2, ge=1, le=20)
     maxChildren: int = Field(default=1, ge=0, le=20)
     bedConfig: str = Field(default="Queen Bed", max_length=120)
@@ -420,6 +434,8 @@ class RoomTypeUpdateRequest(BaseModel):
     name: str | None = None
     description: str | None = None
     baseRate: Decimal | None = Field(default=None, ge=Decimal("0"))
+    minRateFloor: Decimal | None = Field(default=None, ge=Decimal("0"))
+    maxRateCeiling: Decimal | None = Field(default=None, ge=Decimal("1"))
     maxAdults: int | None = Field(default=None, ge=1, le=20)
     maxChildren: int | None = Field(default=None, ge=0, le=20)
     bedConfig: str | None = None
@@ -824,6 +840,8 @@ async def list_room_types(
             text(
                 """
                 SELECT rt.id, rt.property_id, rt.code, rt.name, rt.description, rt.base_rate,
+                       COALESCE(rt.min_rate_floor, 0) AS min_rate_floor,
+                       COALESCE(rt.max_rate_ceiling, 100000) AS max_rate_ceiling,
                        rt.max_adults, rt.max_children, rt.bed_config, rt.size_sqm, rt.amenities,
                        (SELECT COUNT(*) FROM prop.rooms r WHERE r.room_type_id = rt.id AND r.is_active = TRUE) AS room_count
                 FROM prop.room_types rt
@@ -843,6 +861,8 @@ async def list_room_types(
             "name": r["name"],
             "description": r["description"],
             "baseRate": float(r["base_rate"]),
+            "minRateFloor": float(r["min_rate_floor"] or 0),
+            "maxRateCeiling": float(r["max_rate_ceiling"] or 100000),
             "maxAdults": r["max_adults"],
             "maxChildren": r["max_children"],
             "bedConfig": r["bed_config"],
@@ -874,17 +894,25 @@ async def create_room_type(
     if dup.first():
         raise HTTPException(status_code=409, detail=f"Room type code '{code}' already exists for this property")
 
+    if body.minRateFloor > body.maxRateCeiling:
+        raise HTTPException(status_code=422, detail="minRateFloor cannot exceed maxRateCeiling")
+    if body.baseRate < body.minRateFloor or body.baseRate > body.maxRateCeiling:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Rate guardrail: baseRate ({body.baseRate}) must stay between {body.minRateFloor} and {body.maxRateCeiling}",
+        )
+
     rt_id = str(uuid4())
     await session.execute(
         text(
             """
             INSERT INTO prop.room_types (
                 id, organization_id, property_id, code, name, description,
-                base_rate, max_adults, max_children, bed_config, size_sqm, amenities
+                base_rate, min_rate_floor, max_rate_ceiling, max_adults, max_children, bed_config, size_sqm, amenities
             )
             VALUES (
                 :id, :org, :pid, :code, :name, :desc,
-                :rate, :adults, :children, :bed, :sqm, CAST(:amen AS jsonb)
+                :rate, :rfloor, :rceil, :adults, :children, :bed, :sqm, CAST(:amen AS jsonb)
             )
             """
         ),
@@ -896,6 +924,8 @@ async def create_room_type(
             "name": body.name.strip(),
             "desc": body.description.strip(),
             "rate": body.baseRate,
+            "rfloor": body.minRateFloor,
+            "rceil": body.maxRateCeiling,
             "adults": body.maxAdults,
             "children": body.maxChildren,
             "bed": body.bedConfig.strip(),
@@ -923,6 +953,8 @@ async def create_room_type(
         "name": body.name.strip(),
         "description": body.description.strip(),
         "baseRate": float(body.baseRate),
+        "minRateFloor": float(body.minRateFloor),
+        "maxRateCeiling": float(body.maxRateCeiling),
         "maxAdults": body.maxAdults,
         "maxChildren": body.maxChildren,
         "bedConfig": body.bedConfig.strip(),
@@ -941,6 +973,29 @@ async def update_room_type(
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
+    cur_rt = (
+        await session.execute(
+            text(
+                "SELECT base_rate, COALESCE(min_rate_floor, 0) AS min_rate_floor, COALESCE(max_rate_ceiling, 100000) AS max_rate_ceiling "
+                "FROM prop.room_types WHERE organization_id = :org AND id = :id AND is_active = TRUE"
+            ),
+            {"org": ctx.organization_id, "id": rt_id},
+        )
+    ).mappings().first()
+    if not cur_rt:
+        raise HTTPException(status_code=404, detail="Room type not found")
+
+    eff_floor = body.minRateFloor if body.minRateFloor is not None else Decimal(str(cur_rt["min_rate_floor"]))
+    eff_ceil = body.maxRateCeiling if body.maxRateCeiling is not None else Decimal(str(cur_rt["max_rate_ceiling"]))
+    eff_rate = body.baseRate if body.baseRate is not None else Decimal(str(cur_rt["base_rate"]))
+    if eff_floor > eff_ceil:
+        raise HTTPException(status_code=422, detail="minRateFloor cannot exceed maxRateCeiling")
+    if eff_rate < eff_floor or eff_rate > eff_ceil:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Rate guardrail triggered: baseRate ({eff_rate}) must stay between {eff_floor} and {eff_ceil}",
+        )
+
     row = (
         await session.execute(
             text(
@@ -949,6 +1004,8 @@ async def update_room_type(
                 SET name = COALESCE(:name, name),
                     description = COALESCE(:desc, description),
                     base_rate = COALESCE(:rate, base_rate),
+                    min_rate_floor = COALESCE(:rfloor, min_rate_floor),
+                    max_rate_ceiling = COALESCE(:rceil, max_rate_ceiling),
                     max_adults = COALESCE(:adults, max_adults),
                     max_children = COALESCE(:children, max_children),
                     bed_config = COALESCE(:bed, bed_config),
@@ -956,6 +1013,7 @@ async def update_room_type(
                     amenities = COALESCE(CAST(:amen AS jsonb), amenities)
                 WHERE organization_id = :org AND id = :id AND is_active = TRUE
                 RETURNING id, property_id, code, name, description, base_rate,
+                          min_rate_floor, max_rate_ceiling,
                           max_adults, max_children, bed_config, size_sqm, amenities
                 """
             ),
@@ -963,6 +1021,8 @@ async def update_room_type(
                 "name": body.name.strip() if body.name else None,
                 "desc": body.description.strip() if body.description is not None else None,
                 "rate": body.baseRate,
+                "rfloor": body.minRateFloor,
+                "rceil": body.maxRateCeiling,
                 "adults": body.maxAdults,
                 "children": body.maxChildren,
                 "bed": body.bedConfig.strip() if body.bedConfig else None,
@@ -1003,6 +1063,8 @@ async def update_room_type(
         "name": row["name"],
         "description": row["description"],
         "baseRate": float(row["base_rate"]),
+        "minRateFloor": float(row["min_rate_floor"] or 0),
+        "maxRateCeiling": float(row["max_rate_ceiling"] or 100000),
         "maxAdults": row["max_adults"],
         "maxChildren": row["max_children"],
         "bedConfig": row["bed_config"],

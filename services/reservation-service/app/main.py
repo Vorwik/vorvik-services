@@ -32,6 +32,7 @@ from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase2_schema import ensure_phase2_schema
 from vorvik_shared.phase5_schema import ensure_phase5_schema
 from vorvik_shared.phase7_schema import ensure_phase7_schema
+from vorvik_shared.phase12a_schema import ensure_phase12a_schema
 from vorvik_shared.pricing import PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
@@ -95,7 +96,7 @@ async def init_reservation_schema() -> None:
                         property_id WITH =,
                         room_number WITH =,
                         stay_range WITH &&
-                    ) WHERE (booking_status NOT IN ('Cancelled', 'Checked Out'));
+                    ) WHERE (booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show'));
                 END IF;
             END$$
             """,
@@ -103,6 +104,7 @@ async def init_reservation_schema() -> None:
             await session.execute(text(ddl))
         await ensure_phase2_schema(session)
         await ensure_phase5_schema(session)
+        await ensure_phase12a_schema(session)
         await session.commit()
 
 
@@ -255,6 +257,130 @@ async def _load_rate_plans_and_promo(
     return rules, promo_rule
 
 
+async def _load_phase12a_pricing_context(
+    session: AsyncSession,
+    org_id: str,
+    prop_id: str,
+    check_in: date,
+    check_out: date,
+    meal_plan_code: str | None = None,
+    corporate_code: str | None = None,
+) -> dict:
+    """Load per-date rate overrides/restrictions, meal plan supplement, and corporate contract terms."""
+    restr_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT room_type_id, stay_date, override_rate, min_stay, is_cta, is_stop_sell, notes
+                FROM prop.rate_restrictions
+                WHERE organization_id = :org AND property_id = :pid
+                  AND stay_date >= :ci AND stay_date < :co
+                """
+            ),
+            {"org": org_id, "pid": prop_id, "ci": check_in, "co": check_out},
+        )
+    ).mappings().all()
+
+    restrictions: dict[str, dict[date, dict]] = {}
+    date_overrides: dict[str, dict[date, Decimal]] = {}
+    for row in restr_rows:
+        rt_id = str(row["room_type_id"])
+        sd = row["stay_date"]
+        restrictions.setdefault(rt_id, {})[sd] = {
+            "minStay": int(row["min_stay"] or 1),
+            "isCta": bool(row["is_cta"]),
+            "isStopSell": bool(row["is_stop_sell"]),
+            "notes": row["notes"] or "",
+        }
+        if row["override_rate"] is not None:
+            date_overrides.setdefault(rt_id, {})[sd] = Decimal(str(row["override_rate"]))
+
+    resolved_meal_code = "RO"
+    meal_supplement = Decimal("0.00")
+    if meal_plan_code and meal_plan_code.strip():
+        mp = (
+            await session.execute(
+                text(
+                    """
+                    SELECT code, adult_supplement
+                    FROM prop.meal_plans
+                    WHERE organization_id = :org AND property_id = :pid
+                      AND UPPER(code) = :mc AND is_active = TRUE
+                    LIMIT 1
+                    """
+                ),
+                {"org": org_id, "pid": prop_id, "mc": meal_plan_code.strip().upper()},
+            )
+        ).mappings().first()
+        if mp:
+            resolved_meal_code = mp["code"]
+            meal_supplement = Decimal(str(mp["adult_supplement"] or 0))
+
+    corp_id: str | None = None
+    resolved_corp_code = ""
+    corp_disc = Decimal("0.00")
+    corp_fixed: Decimal | None = None
+    if corporate_code and corporate_code.strip():
+        ca = (
+            await session.execute(
+                text(
+                    """
+                    SELECT id, contract_code, discount_pct, fixed_rate_override
+                    FROM prop.corporate_accounts
+                    WHERE organization_id = :org AND property_id = :pid
+                      AND UPPER(contract_code) = :cc AND is_active = TRUE
+                    LIMIT 1
+                    """
+                ),
+                {"org": org_id, "pid": prop_id, "cc": corporate_code.strip().upper()},
+            )
+        ).mappings().first()
+        if ca:
+            corp_id = str(ca["id"])
+            resolved_corp_code = ca["contract_code"]
+            corp_disc = Decimal(str(ca["discount_pct"] or 0))
+            if ca["fixed_rate_override"] is not None:
+                corp_fixed = Decimal(str(ca["fixed_rate_override"]))
+
+    return {
+        "restrictions": restrictions,
+        "dateOverrides": date_overrides,
+        "mealPlanCode": resolved_meal_code,
+        "mealSupplement": meal_supplement,
+        "corporateAccountId": corp_id,
+        "corporateCode": resolved_corp_code,
+        "corporateDiscountPct": corp_disc,
+        "corporateFixedRate": corp_fixed,
+    }
+
+
+def _validate_stay_restrictions(
+    restrictions_by_rt: dict[str, dict[date, dict]],
+    rt_id: str | None,
+    check_in: date,
+    check_out: date,
+) -> str | None:
+    """Return human-readable restriction block reason if stop-sell, CTA, or min-stay blocks this booking."""
+    if not rt_id:
+        return None
+    rt_map = restrictions_by_rt.get(str(rt_id), {})
+    if not rt_map:
+        return None
+    nights = (check_out - check_in).days
+    ci_rule = rt_map.get(check_in)
+    if ci_rule:
+        if ci_rule["isCta"]:
+            return f"Closed to Arrival (CTA) is active on {check_in.isoformat()}"
+        if nights < ci_rule["minStay"]:
+            return f"Minimum stay of {ci_rule['minStay']} night(s) required starting {check_in.isoformat()}"
+    for offset in range(nights):
+        d = check_in + timedelta(days=offset)
+        r = rt_map.get(d)
+        if r and r["isStopSell"]:
+            return f"Stop-Sell restriction is active on {d.isoformat()}"
+    return None
+
+
 class CreateReservationRequest(BaseModel):
     guestName: str = Field(min_length=2, max_length=160)
     email: str = "guest@example.com"
@@ -268,6 +394,8 @@ class CreateReservationRequest(BaseModel):
     checkOutDate: date | None = None
     channel: str = "Direct"
     promoCode: str | None = None
+    mealPlanCode: str | None = None
+    corporateCode: str | None = None
     specialRequests: str = ""
     propertyId: str | None = None
 
@@ -295,6 +423,8 @@ async def get_availability_quote(
     check_in: date = Query(...),
     check_out: date = Query(...),
     promo_code: str | None = Query(default=None),
+    meal_plan_code: str | None = Query(default=None),
+    corporate_code: str | None = Query(default=None),
     property_id: str | None = Query(default=None),
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
@@ -304,6 +434,7 @@ async def get_availability_quote(
         raise HTTPException(status_code=422, detail="check_out must be strictly after check_in")
 
     await set_tenant_rls_context(session, ctx.organization_id)
+    await ensure_phase12a_schema(session)
     prop = await _resolve_property(session, ctx, property_id)
     prop_id = str(prop["id"])
 
@@ -314,7 +445,7 @@ async def get_availability_quote(
                 """
                 SELECT DISTINCT room_number FROM res.reservations
                 WHERE property_id = :pid
-                  AND booking_status NOT IN ('Cancelled', 'Checked Out')
+                  AND booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
                   AND stay_range && daterange(:ci, :co, '[)')
                 UNION
                 SELECT DISTINCT room_number FROM prop.room_blocks
@@ -349,7 +480,10 @@ async def get_availability_quote(
         await session.execute(
             text(
                 """
-                SELECT id, code, name, description, base_rate, max_adults, max_children, bed_config, size_sqm
+                SELECT id, code, name, description, base_rate,
+                       COALESCE(min_rate_floor, 0) AS min_rate_floor,
+                       COALESCE(max_rate_ceiling, 100000) AS max_rate_ceiling,
+                       max_adults, max_children, bed_config, size_sqm
                 FROM prop.room_types
                 WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
                 ORDER BY base_rate ASC
@@ -388,10 +522,14 @@ async def get_availability_quote(
         key = str(rm["room_type_id"]) if rm["room_type_id"] else rm["room_type"]
         available_rooms_by_type.setdefault(key, []).append(item)
 
+    p12a_ctx = await _load_phase12a_pricing_context(
+        session, ctx.organization_id, prop_id, check_in, check_out, meal_plan_code, corporate_code
+    )
     room_type_quotes = []
     for rt in rt_rows:
         rt_id = str(rt["id"])
         avail_list = available_rooms_by_type.get(rt_id, [])
+        restr_note = _validate_stay_restrictions(p12a_ctx["restrictions"], rt_id, check_in, check_out)
         quote = calculate_stay_quote(
             base_rate=Decimal(str(rt["base_rate"])),
             check_in=check_in,
@@ -402,6 +540,12 @@ async def get_availability_quote(
             tax_rate_pct=Decimal(str(prop["tax_rate_pct"] or 0)),
             service_charge_pct=Decimal(str(prop["service_charge_pct"] or 0)),
             tax_mode=prop["tax_mode"] or "exclusive",
+            date_overrides=p12a_ctx["dateOverrides"].get(rt_id),
+            rate_floor=Decimal(str(rt["min_rate_floor"] or 0)),
+            rate_ceiling=Decimal(str(rt["max_rate_ceiling"] or 100000)),
+            meal_supplement_per_night=p12a_ctx["mealSupplement"],
+            corporate_discount_pct=p12a_ctx["corporateDiscountPct"],
+            corporate_fixed_rate=p12a_ctx["corporateFixedRate"],
         )
         room_type_quotes.append(
             {
@@ -414,6 +558,12 @@ async def get_availability_quote(
                 "maxChildren": rt["max_children"],
                 "sizeSqm": rt["size_sqm"],
                 "baseRate": float(rt["base_rate"]),
+                "minRateFloor": float(rt["min_rate_floor"] or 0),
+                "maxRateCeiling": float(rt["max_rate_ceiling"] or 100000),
+                "isSellable": restr_note is None,
+                "restrictionNote": restr_note or "",
+                "mealPlanCode": p12a_ctx["mealPlanCode"],
+                "corporateCode": p12a_ctx["corporateCode"],
                 "availableCount": len(avail_list),
                 "availableRooms": avail_list,
                 "quote": {
@@ -593,6 +743,7 @@ async def list_reservations(
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase7_schema(session)
+    await ensure_phase12a_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop = await _resolve_property(session, ctx, property_id)
     prop_id = str(prop["id"])
@@ -607,7 +758,9 @@ async def list_reservations(
                        promo_code, channel, payment_status, booking_status, overview_status,
                        special_requests, guest_id_type, guest_id_number, guest_nationality,
                        checkin_token, COALESCE(pre_checkin_completed, FALSE) AS pre_checkin_completed,
-                       COALESCE(guest_eta, '') AS guest_eta, COALESCE(vehicle_plate, '') AS vehicle_plate
+                       COALESCE(guest_eta, '') AS guest_eta, COALESCE(vehicle_plate, '') AS vehicle_plate,
+                       COALESCE(meal_plan_code, 'RO') AS meal_plan_code,
+                       COALESCE(corporate_code, '') AS corporate_code
                 FROM res.reservations
                 WHERE organization_id = :org_id AND property_id = :pid
                 ORDER BY created_at DESC
@@ -648,6 +801,8 @@ async def list_reservations(
             "preCheckinCompleted": bool(r["pre_checkin_completed"]),
             "guestEta": r["guest_eta"] or "",
             "vehiclePlate": r["vehicle_plate"] or "",
+            "mealPlanCode": r["meal_plan_code"] or "RO",
+            "corporateCode": r["corporate_code"] or "",
         }
         for r in rows
     ]
@@ -662,6 +817,7 @@ async def create_reservation(
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
+    await ensure_phase12a_schema(session)
     prop = await _resolve_property(session, ctx, body.propertyId)
     prop_id = str(prop["id"])
 
@@ -722,7 +878,9 @@ async def create_reservation(
             text(
                 """
                 SELECT r.id, r.room_number, r.room_type, r.room_type_id, r.housekeeping, r.occupancy,
-                       COALESCE(r.base_rate_override, rt.base_rate, 150.00) AS base_rate
+                       COALESCE(r.base_rate_override, rt.base_rate, 150.00) AS base_rate,
+                       COALESCE(rt.min_rate_floor, 0) AS min_rate_floor,
+                       COALESCE(rt.max_rate_ceiling, 100000) AS max_rate_ceiling
                 FROM prop.rooms r
                 LEFT JOIN prop.room_types rt ON rt.id = r.room_type_id
                 WHERE r.organization_id = :org AND r.property_id = :pid
@@ -738,8 +896,17 @@ async def create_reservation(
     resolved_rt_id = str(rm_row["room_type_id"]) if (rm_row and rm_row["room_type_id"]) else body.roomTypeId
     resolved_hk = rm_row["housekeeping"] if rm_row else "Inspected"
     base_rate = Decimal(str(rm_row["base_rate"])) if rm_row else Decimal("200.00")
+    rate_floor = Decimal(str(rm_row["min_rate_floor"] or 0)) if rm_row else Decimal("0.00")
+    rate_ceiling = Decimal(str(rm_row["max_rate_ceiling"] or 100000)) if rm_row else Decimal("100000.00")
 
-    # 3. Run real commercial Decimal dynamic pricing + seasonal rules + promo + taxes
+    # 3. Enforce Rate Calendar restrictions (Stop-Sell, CTA, Min-Stay) & compute dynamic pricing
+    p12a_ctx = await _load_phase12a_pricing_context(
+        session, ctx.organization_id, prop_id, check_in, check_out, body.mealPlanCode, body.corporateCode
+    )
+    restr_block = _validate_stay_restrictions(p12a_ctx["restrictions"], resolved_rt_id, check_in, check_out)
+    if restr_block:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=restr_block)
+
     rate_plans, promo_rule = await _load_rate_plans_and_promo(session, ctx.organization_id, prop_id, body.promoCode)
     quote = calculate_stay_quote(
         base_rate=base_rate,
@@ -751,6 +918,12 @@ async def create_reservation(
         tax_rate_pct=Decimal(str(prop["tax_rate_pct"] or 0)),
         service_charge_pct=Decimal(str(prop["service_charge_pct"] or 0)),
         tax_mode=prop["tax_mode"] or "exclusive",
+        date_overrides=p12a_ctx["dateOverrides"].get(resolved_rt_id) if resolved_rt_id else None,
+        rate_floor=rate_floor,
+        rate_ceiling=rate_ceiling,
+        meal_supplement_per_night=p12a_ctx["mealSupplement"],
+        corporate_discount_pct=p12a_ctx["corporateDiscountPct"],
+        corporate_fixed_rate=p12a_ctx["corporateFixedRate"],
     )
 
     avg_nightly = (quote.room_subtotal / Decimal(quote.nights)).quantize(Decimal("0.01"))
@@ -781,7 +954,8 @@ async def create_reservation(
                     dates_short, dates_full, nights, nightly_rate, subtotal_amount,
                     discount_amount, promo_code, service_charge_amount, tax_amount,
                     total_amount, paid_amount, currency, nightly_breakdown, special_requests,
-                    channel, payment_status, booking_status, overview_status
+                    channel, payment_status, booking_status, overview_status,
+                    meal_plan_code, corporate_account_id, corporate_code
                 )
                 VALUES (
                     :id, :org, :prop, :rt_id, :code, :gn, :gl,
@@ -789,7 +963,8 @@ async def create_reservation(
                     :ds, :df, :n, :nr, :sub,
                     :disc, :promo, :svc, :tx,
                     :tot, 0, :cur, CAST(:brk AS jsonb), :req,
-                    :ch, 'Pending', 'Confirmed', 'Confirmed'
+                    :ch, 'Pending', 'Confirmed', 'Confirmed',
+                    :mp, :ca_id, :cc
                 )
                 """
             ),
@@ -821,6 +996,9 @@ async def create_reservation(
                 "brk": breakdown_json,
                 "req": body.specialRequests.strip(),
                 "ch": body.channel,
+                "mp": p12a_ctx["mealPlanCode"],
+                "ca_id": p12a_ctx["corporateAccountId"],
+                "cc": p12a_ctx["corporateCode"],
             },
         )
     except IntegrityError as exc:

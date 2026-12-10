@@ -76,6 +76,12 @@ def calculate_stay_quote(
     service_charge_pct: Decimal | str | float = Decimal("0.00"),
     tax_mode: str = "exclusive",
     booking_date: date | None = None,
+    date_overrides: dict[date, Decimal] | None = None,
+    rate_floor: Decimal | None = None,
+    rate_ceiling: Decimal | None = None,
+    meal_supplement_per_night: Decimal | str | float = Decimal("0.00"),
+    corporate_discount_pct: Decimal | str | float = Decimal("0.00"),
+    corporate_fixed_rate: Decimal | None = None,
 ) -> StayQuote:
     """Compute exact night-by-night pricing, seasonal/weekend rate overrides, promo, and taxes."""
     if check_out <= check_in:
@@ -101,6 +107,8 @@ def calculate_stay_quote(
     breakdown: list[NightQuote] = []
     subtotal = Decimal("0.00")
 
+    meal_supp = money(meal_supplement_per_night)
+    corp_disc_pct = Decimal(str(corporate_discount_pct or 0))
     for offset in range(nights):
         d = check_in + timedelta(days=offset)
         dow = d.weekday()
@@ -111,7 +119,14 @@ def calculate_stay_quote(
                 break
 
         effective = base
-        if matched is not None:
+        plan_label = matched.name if matched else None
+        if date_overrides and d in date_overrides and date_overrides[d] is not None:
+            effective = money(date_overrides[d])
+            plan_label = "Rate Calendar Override"
+        elif corporate_fixed_rate is not None:
+            effective = money(corporate_fixed_rate)
+            plan_label = "Corporate Contract Rate"
+        elif matched is not None:
             mv = Decimal(str(matched.modifier_value))
             if matched.modifier_type == "fixed":
                 effective = money(mv)
@@ -122,12 +137,25 @@ def calculate_stay_quote(
             if effective < Decimal("0.00"):
                 effective = Decimal("0.00")
 
+        if corp_disc_pct > Decimal("0") and corporate_fixed_rate is None:
+            effective = money(effective * (Decimal("100") - min(corp_disc_pct, Decimal("100"))) / Decimal("100"))
+            if not plan_label:
+                plan_label = f"Corporate -{corp_disc_pct}%"
+
+        if rate_floor is not None and effective < money(rate_floor):
+            effective = money(rate_floor)
+        if rate_ceiling is not None and effective > money(rate_ceiling):
+            effective = money(rate_ceiling)
+
+        if meal_supp > Decimal("0.00"):
+            effective = money(effective + meal_supp)
+
         breakdown.append(
             NightQuote(
                 stay_date=d,
                 base_rate=base,
                 effective_rate=effective,
-                applied_plan=matched.name if matched else None,
+                applied_plan=plan_label,
             )
         )
         subtotal += effective
