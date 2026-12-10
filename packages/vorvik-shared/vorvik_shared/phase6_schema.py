@@ -84,7 +84,7 @@ PHASE6_DDL: tuple[str, ...] = (
         'starter',
         'Starter',
         'Essential cloud PMS for small guesthouses & boutique villas up to 10 rooms.',
-        0.00,
+        29.00,
         1,
         10,
         3,
@@ -104,20 +104,20 @@ PHASE6_DDL: tuple[str, ...] = (
     (
         'pro',
         'Pro',
-        'Full commercial PMS with 0% Direct Booking Engine, Two-Way OTA iCal Sync, Night Audit & Split Folios.',
+        'All-inclusive commercial PMS: 0% Direct Booking Engine, OTA iCal Sync, Night Audit, AI Reputation & Kitchen, Payroll & Audit Trail.',
         79.00,
-        2,
+        10,
+        250,
         50,
-        15,
         '{
             "direct_booking": true,
             "ota_ical_sync": true,
             "night_audit": true,
             "split_folios": true,
-            "advanced_analytics": false,
+            "advanced_analytics": true,
             "maintenance_ooo": true,
             "rate_plans_promos": true,
-            "audit_log": false
+            "audit_log": true
         }'::jsonb,
         TRUE,
         2
@@ -125,7 +125,7 @@ PHASE6_DDL: tuple[str, ...] = (
     (
         'enterprise',
         'Enterprise',
-        'Unlimited multi-property groups with Accountant CSV Exports, Anti-Fraud Audit Trail & dedicated onboarding.',
+        'Custom multi-property group agreements.',
         199.00,
         999,
         9999,
@@ -140,7 +140,7 @@ PHASE6_DDL: tuple[str, ...] = (
             "rate_plans_promos": true,
             "audit_log": true
         }'::jsonb,
-        TRUE,
+        FALSE,
         3
     )
     ON CONFLICT (code) DO NOTHING

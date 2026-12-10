@@ -166,8 +166,11 @@ async def get_org_entitlements(session: AsyncSession, organization_id: str) -> d
         }
     else:
         raw_feats = dict(pkg["features"] or {})
-        default_missing = effective_code in ("pro", "enterprise")
-        features = {k: bool(raw_feats.get(k, default_missing)) for k in FEATURE_LABELS}
+        if effective_code in ("pro", "enterprise"):
+            # All VORWIK capabilities are unlocked on paid Pro (and 14-day Pro Trial)
+            features = DEFAULT_FULL_FEATURES.copy()
+        else:
+            features = {k: bool(raw_feats.get(k, False)) for k in FEATURE_LABELS}
         result = {
             "organizationId": org_id,
             "packageCode": pkg_code,

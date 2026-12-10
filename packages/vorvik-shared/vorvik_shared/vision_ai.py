@@ -56,8 +56,8 @@ async def _call_gemini_json(
     if not api_key:
         return None, ""
 
-    primary_model = os.getenv("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
-    candidate_models = list(dict.fromkeys([primary_model, "gemini-2.5-flash", "gemini-2.5-flash-lite"]))
+    primary_model = os.getenv("GEMINI_VISION_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    candidate_models = list(dict.fromkeys([primary_model, "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-2.0-flash"]))
     parts: list[dict[str, Any]] = [{"text": prompt}]
     if raw_text.strip():
         parts.append({"text": f"\n--- SOURCE TEXT ---\n{raw_text[:8000]}"})
@@ -70,8 +70,8 @@ async def _call_gemini_json(
         )
         parts.append(
             {
-                "inline_data": {
-                    "mime_type": resolved_mime,
+                "inlineData": {
+                    "mimeType": resolved_mime,
                     "data": b64,
                 }
             }
@@ -84,14 +84,19 @@ async def _call_gemini_json(
             "responseMimeType": "application/json",
         },
     }
-    last_err = "gemini_empty"
+    errors: list[str] = []
     async with httpx.AsyncClient(timeout=45.0) as client:
         for model in candidate_models:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             try:
                 resp = await client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
                 if resp.status_code != 200:
-                    last_err = f"gemini_http_{resp.status_code} ({model})"
+                    err_detail = ""
+                    try:
+                        err_detail = str((resp.json().get("error") or {}).get("message") or "")[:90]
+                    except Exception:
+                        err_detail = resp.text[:90]
+                    errors.append(f"{model}:HTTP_{resp.status_code}:{err_detail}")
                     continue
                 body = resp.json()
                 text_out = (
@@ -103,10 +108,10 @@ async def _call_gemini_json(
                 parsed = _extract_json_block(text_out)
                 if parsed:
                     return parsed, model
-                last_err = f"gemini_empty_json ({model})"
+                errors.append(f"{model}:empty_json")
             except Exception as exc:
-                last_err = f"gemini_err:{type(exc).__name__} ({model})"
-    return None, last_err
+                errors.append(f"{model}:{type(exc).__name__}")
+    return None, " | ".join(errors) if errors else "gemini_empty"
 
 
 async def _call_openai_json(
