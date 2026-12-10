@@ -394,3 +394,94 @@ async def extract_supplier_bill(
         **fb,
         "warning": warning,
     }
+
+
+def _fallback_parse_id_text(raw_text: str) -> dict[str, Any]:
+    """Deterministic fallback for pasted passport/NIC text when no Vision AI key is active."""
+    txt = (raw_text or "").strip()
+    id_num = ""
+    m_num = re.search(r"\b([A-Z]{1,2}\d{6,9}|\d{9}[VXvx]|\d{12})\b", txt)
+    if m_num:
+        id_num = m_num.group(1).upper()
+    id_type = "National ID" if re.match(r"^(\d{9}[VX]|\d{12})$", id_num) else "Passport"
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    full_name = ""
+    for ln in lines:
+        if any(k in ln.lower() for k in ("name:", "surname:", "full name:")):
+            full_name = ln.split(":", 1)[1].strip()
+            break
+    if not full_name and lines:
+        full_name = lines[0][:120]
+    return {
+        "fullName": full_name,
+        "idType": id_type,
+        "idNumber": id_num,
+        "nationality": "",
+        "dateOfBirth": "",
+        "expiryDate": "",
+        "address": "",
+    }
+
+
+async def extract_identity_document(
+    *,
+    image_base64: str | None = None,
+    mime_type: str = "image/jpeg",
+    raw_text: str = "",
+) -> dict[str, Any]:
+    """Privacy-first Passport / National ID / Driving License OCR (never persists raw image)."""
+    prompt = (
+        "You are a hotel front-desk check-in compliance OCR assistant. Extract guest identity fields "
+        "from the provided Passport, National ID (NIC), or Driving License image/text. "
+        "Do NOT invent fields that are not clearly visible; leave unreadable fields as empty string \"\". "
+        "Return STRICT JSON: { \"fullName\": string, \"idType\": \"Passport\"|\"National ID\"|\"Driving License\", "
+        "\"idNumber\": string, \"nationality\": string, \"dateOfBirth\": \"YYYY-MM-DD or empty\", "
+        "\"expiryDate\": \"YYYY-MM-DD or empty\", \"address\": string, \"confidence\": number (0..1), "
+        "\"needsVerify\": boolean }."
+    )
+
+    parsed, model_info = await _call_gemini_json(
+        prompt=prompt, image_base64=image_base64, mime_type=mime_type, raw_text=raw_text
+    )
+    provider = "gemini"
+    if not parsed:
+        parsed, model_info = await _call_openai_json(
+            prompt=prompt, image_base64=image_base64, mime_type=mime_type, raw_text=raw_text
+        )
+        provider = "openai"
+
+    if parsed and (parsed.get("fullName") or parsed.get("idNumber")):
+        conf = max(0.0, min(1.0, float(parsed.get("confidence", 0.90) or 0.90)))
+        id_type = str(parsed.get("idType", "Passport")).strip()
+        if id_type not in ("Passport", "National ID", "Driving License"):
+            id_type = "Passport"
+        return {
+            "provider": provider,
+            "model": model_info,
+            "fullName": str(parsed.get("fullName", "")).strip()[:160],
+            "idType": id_type,
+            "idNumber": str(parsed.get("idNumber", "")).strip()[:64],
+            "nationality": str(parsed.get("nationality", "")).strip()[:80],
+            "dateOfBirth": str(parsed.get("dateOfBirth", "")).strip()[:20],
+            "expiryDate": str(parsed.get("expiryDate", "")).strip()[:20],
+            "address": str(parsed.get("address", "")).strip()[:240],
+            "confidence": round(conf, 2),
+            "needsVerify": bool(parsed.get("needsVerify", conf < 0.85)),
+            "warning": "",
+        }
+
+    fb = _fallback_parse_id_text(raw_text)
+    warning = ""
+    if image_base64 and not fb["idNumber"]:
+        warning = (
+            "Vision AI could not read the ID image automatically. Please verify GEMINI_API_KEY "
+            "or enter guest ID details manually."
+        )
+    return {
+        "provider": "builtin_text",
+        "model": "vorwik-id-parser-v1",
+        **fb,
+        "confidence": 0.75 if fb["idNumber"] else 0.0,
+        "needsVerify": True,
+        "warning": warning,
+    }

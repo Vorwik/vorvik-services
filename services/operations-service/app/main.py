@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import logging
 import secrets
+import sys
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import httpx
@@ -163,8 +166,17 @@ async def lifespan(_app: FastAPI):
             pass
 
 
-app = FastAPI(title="VORWIK Operations Service (Front Desk, Housekeeping & Maintenance)", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="VORWIK Operations Service (Front Desk, Housekeeping & Maintenance)", version="2.1.0", lifespan=lifespan)
 setup_observability(app, "operations-service")
+
+_fdo_spec = importlib.util.spec_from_file_location(
+    "vorvik_ops_front_desk_ops", Path(__file__).resolve().parent / "front_desk_ops.py"
+)
+assert _fdo_spec is not None and _fdo_spec.loader is not None
+_fdo_mod = importlib.util.module_from_spec(_fdo_spec)
+sys.modules["vorvik_ops_front_desk_ops"] = _fdo_mod
+_fdo_spec.loader.exec_module(_fdo_mod)
+app.include_router(_fdo_mod.router)
 
 _ops_schema_ready = False
 

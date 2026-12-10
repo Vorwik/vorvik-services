@@ -21,6 +21,7 @@ from vorvik_shared.phase2_schema import ensure_phase2_schema
 from vorvik_shared.phase9_schema import ensure_phase9_schema
 from vorvik_shared.phase10_schema import ensure_phase10_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
+from vorvik_shared.vision_ai import extract_identity_document
 
 _rep_spec = importlib.util.spec_from_file_location(
     "vorvik_guest_reputation", Path(__file__).resolve().parent / "reputation.py"
@@ -136,9 +137,46 @@ class UpdateGuestComplianceRequest(BaseModel):
     staffNote: str | None = None
 
 
+class GuestIdOcrRequest(BaseModel):
+    imageBase64: str | None = None
+    mimeType: str = Field(default="image/jpeg", max_length=64)
+    rawText: str = Field(default="", max_length=4000)
+
+
 @app.get("/health")
 async def health():
     return {"service": "guest-service", "status": "ok"}
+
+
+@app.post("/api/v1/guests/ocr-id")
+async def ocr_guest_identity(
+    body: GuestIdOcrRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("guests:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Privacy-first AI Passport / National ID OCR for check-in (raw image is never persisted)."""
+    if not body.imageBase64 and not body.rawText.strip():
+        raise HTTPException(status_code=400, detail="Upload an ID/Passport photo or provide document text.")
+    result = await extract_identity_document(
+        image_base64=body.imageBase64,
+        mime_type=body.mimeType,
+        raw_text=body.rawText,
+    )
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        action="guest.id_ocr_scanned",
+        entity_ref=f"guest_ocr:{ctx.organization_id}",
+        ip_address=_client_ip(request),
+        metadata={"provider": result.get("provider"), "idType": result.get("idType"), "confidence": result.get("confidence")},
+    )
+    await session.commit()
+    return result
 
 
 @app.get("/api/v1/guests")
