@@ -145,6 +145,32 @@ async def create_day_use_reservation(
             "et": body.endTime.strip(),
         },
     )
+    # Auto-create open folio in bil.folios so Day-Use booking appears immediately in /billing
+    folio_code = f"FOL-{code.replace('DAY-', 'D')}"
+    await session.execute(
+        text(
+            """
+            INSERT INTO bil.folios (
+                id, organization_id, property_id, code, reservation_id,
+                guest_name, room_label, stay_dates, currency, total_amount, balance_amount, status
+            )
+            VALUES (:id, :org, :pid, :code, :res, :gn, :rl, :sd, :curr, :tot, :tot, 'Open')
+            ON CONFLICT (code) DO NOTHING
+            """
+        ),
+        {
+            "id": str(uuid4()),
+            "org": str(ctx.organization_id),
+            "pid": str(prop["id"]),
+            "code": folio_code,
+            "res": code,
+            "gn": body.guestName.strip(),
+            "rl": f"Room {body.roomNumber.strip()}",
+            "sd": dshort[:64],
+            "curr": curr,
+            "tot": round(body.rate, 2),
+        },
+    )
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
@@ -237,6 +263,32 @@ async def create_group_booking(
                 "tot": round(rm.nightlyRate * nights, 2),
                 "curr": curr,
                 "gc": group_code,
+            },
+        )
+        # Auto-create open folio in bil.folios for each group room
+        f_code = f"FOL-{code.replace('VRV-', '')}"
+        await session.execute(
+            text(
+                """
+                INSERT INTO bil.folios (
+                    id, organization_id, property_id, code, reservation_id,
+                    guest_name, room_label, stay_dates, currency, total_amount, balance_amount, status
+                )
+                VALUES (:id, :org, :pid, :code, :res, :gn, :rl, :sd, :curr, :tot, :tot, 'Open')
+                ON CONFLICT (code) DO NOTHING
+                """
+            ),
+            {
+                "id": str(uuid4()),
+                "org": str(ctx.organization_id),
+                "pid": str(prop["id"]),
+                "code": f_code,
+                "res": code,
+                "gn": f"{rm.guestName.strip()} ({body.groupName.strip()})"[:155],
+                "rl": f"Room {rm.roomNumber.strip()}",
+                "sd": dshort[:64],
+                "curr": curr,
+                "tot": round(rm.nightlyRate * nights, 2),
             },
         )
         created_codes.append(code)

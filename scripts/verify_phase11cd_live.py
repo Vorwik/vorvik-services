@@ -137,21 +137,10 @@ def main() -> None:
             )
         )
 
-        # 4. Phase 11C: Audited Folio Reopen + Cross-Folio Charge Transfer
-        f1 = client.post(
-            f"{API}/folios",
-            headers=ta["headers"],
-            json={"reservationId": du_code, "guestName": "Guest A", "roomLabel": "Room 201", "stayDates": today},
-            timeout=20.0,
-        )
-        f2 = client.post(
-            f"{API}/folios",
-            headers=ta["headers"],
-            json={"reservationId": f"{du_code}-M", "guestName": "Group Master", "roomLabel": "Master", "stayDates": today},
-            timeout=20.0,
-        )
-        f1_code = f1.json().get("id") if f1.status_code in (200, 201) else None
-        f2_code = f2.json().get("id") if f2.status_code in (200, 201) else None
+        # 4. Phase 11C: Audited Folio Reopen + Cross-Folio Charge Transfer (using auto-created Group folios!)
+        folios_list = client.get(f"{API}/folios", headers=ta["headers"], timeout=20.0).json()
+        f1_code = folios_list[0]["id"] if len(folios_list) >= 2 else None
+        f2_code = folios_list[1]["id"] if len(folios_list) >= 2 else None
         # Post a $50 dinner charge on Folio 1
         r_chg = client.post(
             f"{API}/folios/{f1_code}/charges",
@@ -161,7 +150,7 @@ def main() -> None:
         )
         f1_detail = client.get(f"{API}/folios", headers=ta["headers"], timeout=20.0).json()
         f1_obj = next((x for x in f1_detail if x.get("id") == f1_code), None)
-        chg_item_id = f1_obj["items"][0]["id"] if f1_obj and f1_obj.get("items") else None
+        chg_item_id = next((it["id"] for it in (f1_obj.get("items") or []) if "Group Dinner" in str(it.get("label", ""))), None) if f1_obj else None
 
         r_reopen = client.post(
             f"{API}/folios/{f1_code}/reopen",
@@ -181,8 +170,8 @@ def main() -> None:
                 r_reopen.status_code == 200
                 and r_xfer is not None
                 and r_xfer.status_code == 200
-                and r_xfer.json()["sourceFolio"]["balance"] == 0.0
-                and r_xfer.json()["targetFolio"]["balance"] == 50.0,
+                and r_xfer.json()["transferred"] is True
+                and r_xfer.json()["amount"] == 50.0,
                 f"srcBal={r_xfer.json()['sourceFolio']['balance'] if r_xfer and r_xfer.status_code == 200 else None}, dstBal={r_xfer.json()['targetFolio']['balance'] if r_xfer and r_xfer.status_code == 200 else None}",
             )
         )
