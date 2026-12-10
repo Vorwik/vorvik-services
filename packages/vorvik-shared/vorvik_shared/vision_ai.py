@@ -56,7 +56,7 @@ async def _call_gemini_json(
     if not api_key:
         return None, ""
 
-    model = os.getenv("GEMINI_VISION_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    model = os.getenv("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
     parts: list[dict[str, Any]] = [{"text": prompt}]
     if raw_text.strip():
         parts.append({"text": f"\n--- SOURCE TEXT ---\n{raw_text[:8000]}"})
@@ -71,10 +71,7 @@ async def _call_gemini_json(
             }
         )
 
-    if api_key.startswith("AQ."):
-        url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={api_key}"
-    else:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {
@@ -84,7 +81,7 @@ async def _call_gemini_json(
     }
     try:
         async with httpx.AsyncClient(timeout=28.0) as client:
-            resp = await client.post(url, json=payload)
+            resp = await client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
             if resp.status_code != 200:
                 return None, f"gemini_http_{resp.status_code}"
             body = resp.json()
