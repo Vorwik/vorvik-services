@@ -214,6 +214,28 @@ PHASE10_DDL: tuple[str, ...] = (
 
 
 async def ensure_phase10_schema(session: AsyncSession) -> None:
-    """Idempotently create Phase 10 tables, indexes, and strict tenant RLS policies."""
+    """Idempotently create Phase 10 tables, indexes, and strict tenant RLS policies.
+
+    Fast-paths when tables already exist to avoid concurrent DROP/CREATE POLICY lock contention.
+    """
+    exists = (
+        await session.execute(
+            text(
+                """
+                SELECT (
+                    to_regclass('rep.pulse_checks') IS NOT NULL
+                    AND to_regclass('rep.dining_dishes') IS NOT NULL
+                    AND to_regclass('rep.dish_votes') IS NOT NULL
+                    AND to_regclass('kit.purchase_bills') IS NOT NULL
+                    AND to_regclass('kit.purchase_items') IS NOT NULL
+                    AND to_regclass('kit.inventory_items') IS NOT NULL
+                    AND to_regclass('kit.stock_logs') IS NOT NULL
+                )
+                """
+            )
+        )
+    ).scalar()
+    if exists:
+        return
     for ddl in PHASE10_DDL:
         await session.execute(text(ddl))
