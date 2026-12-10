@@ -757,27 +757,33 @@ async def mark_reservation_no_show(
             await session.execute(
                 text(
                     """
-                    INSERT INTO bil.folio_items (organization_id, folio_id, label, category, window_no, amount, currency, is_credit, posted_by)
-                    VALUES (:org, :fid, :lbl, 'fee', 1, :amt, :curr, FALSE, :pby)
+                    INSERT INTO bil.folio_items (
+                        id, organization_id, folio_id, label, category, window_no,
+                        amount, currency, is_credit, charge_date, tax_amount, posted_by
+                    )
+                    VALUES (
+                        :fiid, :org, :fid, :lbl, 'fee', 1,
+                        :amt, :curr, FALSE, :cdate, 0, :pby
+                    )
                     """
                 ),
                 {
+                    "fiid": str(uuid4()),
                     "org": org_id,
                     "fid": str(folio["id"]),
                     "lbl": f"No-Show Policy Fee ({body.reason.strip()[:80]})",
                     "amt": fee,
-                    "curr": row["currency"] or "USD",
+                    "curr": (row["currency"] or "USD")[:3],
+                    "cdate": date.today(),
                     "pby": ctx.email,
                 },
             )
             paid = float(folio["paid_amount"] or 0)
             bal = round(max(0.0, fee - paid), 2)
+            fst = "Settled" if bal == 0 else ("Partial" if paid > 0 else "Open")
             await session.execute(
-                text(
-                    "UPDATE bil.folios SET total_amount = :tot, balance_amount = :bal, status = CASE WHEN :bal = 0 THEN 'Settled' ELSE 'Open' END "
-                    "WHERE id = :fid"
-                ),
-                {"tot": fee, "bal": bal, "fid": str(folio["id"])},
+                text("UPDATE bil.folios SET total_amount = :tot, balance_amount = :bal, status = :fst WHERE id = :fid"),
+                {"tot": fee, "bal": bal, "fst": fst, "fid": str(folio["id"])},
             )
 
     await record_audit_log(

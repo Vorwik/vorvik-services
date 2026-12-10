@@ -205,6 +205,15 @@ sys.modules["vorvik_billing_folio_corrections"] = _fc_mod
 _fc_spec.loader.exec_module(_fc_mod)
 app.include_router(_fc_mod.router)
 
+_pos_spec = importlib.util.spec_from_file_location(
+    "vorvik_billing_pos", Path(__file__).resolve().parent / "pos.py"
+)
+assert _pos_spec is not None and _pos_spec.loader is not None
+_pos_mod = importlib.util.module_from_spec(_pos_spec)
+sys.modules["vorvik_billing_pos"] = _pos_mod
+_pos_spec.loader.exec_module(_pos_mod)
+app.include_router(_pos_mod.router)
+
 _bil_schema_ready = False
 
 
