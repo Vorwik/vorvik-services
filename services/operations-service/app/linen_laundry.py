@@ -366,6 +366,138 @@ async def send_laundry_batch(
     }
 
 
+class UpdateLaundryBatchRequest(BaseModel):
+    vendorName: str | None = Field(default=None, min_length=2, max_length=160)
+    vendorPhone: str | None = Field(default=None, max_length=64)
+    items: list[LaundryItemLine] | None = Field(default=None, min_length=1)
+
+
+@router.patch("/api/v1/housekeeping/laundry-batches/{batch_id}")
+async def update_laundry_batch(
+    batch_id: str,
+    body: UpdateLaundryBatchRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("operations:housekeeping")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Edit vendor details or item quantities on a dispatched (sent) laundry batch, adjusting dirty/at_laundry stock safely."""
+    await ensure_phase11cd_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    org_id = str(ctx.organization_id)
+
+    batch = (
+        await session.execute(
+            text("SELECT * FROM ops.laundry_batches WHERE id = :id AND organization_id = :org"),
+            {"id": batch_id, "org": org_id},
+        )
+    ).mappings().first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Laundry batch not found.")
+
+    new_vendor_name = body.vendorName.strip() if body.vendorName else str(batch["vendor_name"])
+    new_vendor_phone = body.vendorPhone.strip() if body.vendorPhone is not None else str(batch["vendor_phone"] or "")
+    old_items = list(batch["items_sent"] or [])
+    new_sent_payload = old_items
+    new_total_sent = int(batch["total_sent_qty"] or 0)
+
+    if body.items is not None:
+        if batch["status"] != "sent":
+            raise HTTPException(
+                status_code=400,
+                detail="Item quantities can only be edited while the batch status is 'sent' (before return confirmation).",
+            )
+        old_map = {str(x["linenItemId"]): int(x["qty"]) for x in old_items}
+        new_map = {str(i.linenItemId): int(i.qty) for i in body.items if int(i.qty) > 0}
+        if not new_map:
+            raise HTTPException(status_code=400, detail="Batch must include at least one item with quantity > 0.")
+
+        all_ids = set(old_map.keys()) | set(new_map.keys())
+        deltas: dict[str, int] = {}
+        for lid in all_ids:
+            delta = new_map.get(lid, 0) - old_map.get(lid, 0)
+            if delta == 0:
+                continue
+            stock_row = (
+                await session.execute(
+                    text("SELECT item_name, in_house_dirty, at_laundry FROM ops.linen_items WHERE id = :lid AND organization_id = :org"),
+                    {"lid": lid, "org": org_id},
+                )
+            ).mappings().first()
+            if not stock_row:
+                raise HTTPException(status_code=404, detail="Linen item not found.")
+            avail_dirty = int(stock_row["in_house_dirty"] or 0)
+            if delta > 0 and delta > avail_dirty:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Cannot increase {stock_row['item_name']} by {delta} — only {avail_dirty} additional dirty item(s) available.",
+                )
+            deltas[lid] = delta
+
+        for lid, delta in deltas.items():
+            await session.execute(
+                text(
+                    """
+                    UPDATE ops.linen_items
+                    SET in_house_dirty = GREATEST(0, in_house_dirty - :delta),
+                        at_laundry = GREATEST(0, at_laundry + :delta),
+                        updated_at = NOW()
+                    WHERE id = :lid AND organization_id = :org
+                    """
+                ),
+                {"delta": delta, "lid": lid, "org": org_id},
+            )
+
+        new_sent_payload = [
+            {"linenItemId": i.linenItemId, "itemName": i.itemName, "qty": int(i.qty)}
+            for i in body.items
+            if int(i.qty) > 0
+        ]
+        new_total_sent = sum(int(x["qty"]) for x in new_sent_payload)
+
+    await session.execute(
+        text(
+            """
+            UPDATE ops.laundry_batches
+            SET vendor_name = :vn,
+                vendor_phone = :vp,
+                items_sent = CAST(:sent AS jsonb),
+                total_sent_qty = :tsent
+            WHERE id = :id AND organization_id = :org
+            """
+        ),
+        {
+            "vn": new_vendor_name,
+            "vp": new_vendor_phone,
+            "sent": json.dumps(new_sent_payload),
+            "tsent": new_total_sent,
+            "id": batch_id,
+            "org": org_id,
+        },
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=batch["property_id"],
+        action="housekeeping.laundry_batch_updated",
+        entity_ref=f"laundry_batch:{batch['batch_code']}",
+        ip_address=_client_ip(request),
+        metadata={"vendor": new_vendor_name, "totalSentQty": new_total_sent},
+    )
+    await session.commit()
+    return {
+        "id": batch_id,
+        "batchCode": batch["batch_code"],
+        "vendorName": new_vendor_name,
+        "vendorPhone": new_vendor_phone,
+        "totalSentQty": new_total_sent,
+        "itemsSent": new_sent_payload,
+        "status": batch["status"],
+    }
+
+
 @router.post("/api/v1/housekeeping/laundry-batches/{batch_id}/receive")
 async def receive_laundry_batch(
     batch_id: str,
