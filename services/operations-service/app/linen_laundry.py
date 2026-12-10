@@ -273,13 +273,32 @@ async def send_laundry_batch(
     sent_payload = [{"linenItemId": i.linenItemId, "itemName": i.itemName, "qty": i.qty} for i in body.items]
     total_sent = sum(i.qty for i in body.items)
 
+    # Validate every line item against saved in_house_dirty count (cannot send more than dirty stock)
+    for line in body.items:
+        stock_row = (
+            await session.execute(
+                text(
+                    "SELECT item_name, in_house_dirty FROM ops.linen_items "
+                    "WHERE id = :lid AND organization_id = :org"
+                ),
+                {"lid": line.linenItemId, "org": org_id},
+            )
+        ).mappings().first()
+        if not stock_row:
+            raise HTTPException(status_code=404, detail=f"Linen item '{line.itemName}' not found.")
+        avail_dirty = int(stock_row["in_house_dirty"] or 0)
+        if line.qty > avail_dirty:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot send {line.qty} {stock_row['item_name']} — only {avail_dirty} dirty item(s) available.",
+            )
+
     for line in body.items:
         await session.execute(
             text(
                 """
                 UPDATE ops.linen_items
-                SET in_house_dirty = GREATEST(0, in_house_dirty - :qty),
-                    in_house_clean = CASE WHEN in_house_dirty < :qty THEN GREATEST(0, in_house_clean - (:qty - in_house_dirty)) ELSE in_house_clean END,
+                SET in_house_dirty = in_house_dirty - :qty,
                     at_laundry = at_laundry + :qty,
                     updated_at = NOW()
                 WHERE id = :lid AND organization_id = :org
