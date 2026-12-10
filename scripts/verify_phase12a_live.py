@@ -311,6 +311,9 @@ def main() -> int:
                 "email": b_email,
                 "password": "QaIsolation!2026",
                 "hotel_name": f"QA Iso Hotel {uuid4().hex[:4]}",
+                "city": "Galle",
+                "country": "Sri Lanka",
+                "currency_code": "USD",
             },
         )
         if st in (200, 201) and (b_reg.get("access_token") or b_reg.get("accessToken")):

@@ -20,6 +20,7 @@ from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase2_schema import ensure_phase2_schema
 from vorvik_shared.phase9_schema import ensure_phase9_schema
 from vorvik_shared.phase10_schema import ensure_phase10_schema
+from vorvik_shared.phase12c_schema import ensure_phase12c_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 from vorvik_shared.vision_ai import extract_identity_document
 
@@ -377,4 +378,190 @@ async def update_guest_compliance(
         "idType": row["id_type"] or "",
         "idNumber": row["id_number"] or "",
         "nationality": row["nationality"] or "",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 12C: Duplicate Guest Detection & Profile Merge
+# ---------------------------------------------------------------------------
+class MergeGuestsRequest(BaseModel):
+    primaryGuestCode: str = Field(min_length=2, max_length=32)
+    duplicateGuestCode: str = Field(min_length=2, max_length=32)
+
+
+def _norm_phone(p: str) -> str:
+    return "".join(ch for ch in (p or "") if ch.isdigit())[-9:]
+
+
+@app.get("/api/v1/guests/duplicates")
+async def detect_duplicate_guests(
+    ctx: TenantContext = Depends(require_permission("guests:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase12c_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT code, full_name, email, phone, stays, lifetime_spend, tier, created_at
+                FROM gst.guests
+                WHERE organization_id = :org
+                ORDER BY created_at ASC
+                """
+            ),
+            {"org": ctx.organization_id},
+        )
+    ).mappings().all()
+
+    guests = [dict(r) for r in rows]
+    pairs = []
+    seen: set[tuple[str, str]] = set()
+    for i in range(len(guests)):
+        a = guests[i]
+        for j in range(i + 1, len(guests)):
+            b = guests[j]
+            reasons = []
+            em_a = (a["email"] or "").strip().lower()
+            em_b = (b["email"] or "").strip().lower()
+            if em_a and em_b and em_a == em_b and not em_a.endswith("@example.com") and em_a != "guest@example.com":
+                reasons.append("Same Email")
+            ph_a = _norm_phone(a["phone"] or "")
+            ph_b = _norm_phone(b["phone"] or "")
+            if len(ph_a) >= 7 and ph_a == ph_b:
+                reasons.append("Same Phone")
+            nm_a = " ".join((a["full_name"] or "").lower().split())
+            nm_b = " ".join((b["full_name"] or "").lower().split())
+            if nm_a and nm_a == nm_b:
+                reasons.append("Exact Name Match")
+            if reasons:
+                key = tuple(sorted((a["code"], b["code"])))
+                if key not in seen:
+                    seen.add(key)
+                    pairs.append(
+                        {
+                            "reason": " · ".join(reasons),
+                            "primary": {
+                                "id": a["code"],
+                                "name": a["full_name"],
+                                "email": a["email"],
+                                "phone": a["phone"],
+                                "stays": int(a["stays"] or 0),
+                                "lifetimeSpend": float(a["lifetime_spend"] or 0),
+                            },
+                            "duplicate": {
+                                "id": b["code"],
+                                "name": b["full_name"],
+                                "email": b["email"],
+                                "phone": b["phone"],
+                                "stays": int(b["stays"] or 0),
+                                "lifetimeSpend": float(b["lifetime_spend"] or 0),
+                            },
+                        }
+                    )
+    return {"count": len(pairs), "pairs": pairs}
+
+
+@app.post("/api/v1/guests/merge")
+async def merge_guest_profiles(
+    body: MergeGuestsRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("guests:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    if body.primaryGuestCode.strip() == body.duplicateGuestCode.strip():
+        raise HTTPException(status_code=422, detail="Primary and duplicate guest codes must differ")
+
+    await ensure_phase12c_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+
+    pri = (
+        await session.execute(
+            text("SELECT * FROM gst.guests WHERE organization_id = :org AND code = :c FOR UPDATE"),
+            {"org": ctx.organization_id, "c": body.primaryGuestCode.strip()},
+        )
+    ).mappings().first()
+    dup = (
+        await session.execute(
+            text("SELECT * FROM gst.guests WHERE organization_id = :org AND code = :c FOR UPDATE"),
+            {"org": ctx.organization_id, "c": body.duplicateGuestCode.strip()},
+        )
+    ).mappings().first()
+    if not pri or not dup:
+        raise HTTPException(status_code=404, detail="Primary or duplicate guest profile not found")
+
+    merged_stays = int(pri["stays"] or 0) + int(dup["stays"] or 0)
+    merged_spend = round(float(pri["lifetime_spend"] or 0) + float(dup["lifetime_spend"] or 0), 2)
+    merged_prefs = list(dict.fromkeys(list(pri["preferences"] or []) + list(dup["preferences"] or [])))
+    merged_recent = list(pri["recent_stays"] or []) + list(dup["recent_stays"] or [])
+    merged_vip = bool(pri["vip_flag"]) or bool(dup["vip_flag"]) or pri["tier"] == "VIP" or dup["tier"] == "VIP"
+    merged_dnr = bool(pri["do_not_rent"]) or bool(dup["do_not_rent"])
+    merged_dnr_r = pri["dnr_reason"] or dup["dnr_reason"] or ""
+    merged_tier = "VIP" if merged_vip else ("Returning" if merged_stays >= 2 else pri["tier"])
+    merged_note = " | ".join(x for x in [pri["staff_note"], dup["staff_note"]] if x and x.strip())
+
+    await session.execute(
+        text(
+            """
+            UPDATE gst.guests
+            SET email = CASE WHEN (email = '' OR email = 'guest@example.com') AND :dup_em <> '' THEN :dup_em ELSE email END,
+                phone = CASE WHEN phone = '' AND :dup_ph <> '' THEN :dup_ph ELSE phone END,
+                id_type = CASE WHEN COALESCE(id_type, '') = '' THEN COALESCE(:dup_idt, '') ELSE id_type END,
+                id_number = CASE WHEN COALESCE(id_number, '') = '' THEN COALESCE(:dup_idn, '') ELSE id_number END,
+                nationality = CASE WHEN COALESCE(nationality, '') = '' THEN COALESCE(:dup_nat, '') ELSE nationality END,
+                address = CASE WHEN COALESCE(address, '') = '' THEN COALESCE(:dup_addr, '') ELSE address END,
+                stays = :stays,
+                lifetime_spend = :spend,
+                preferences = CAST(:prefs AS jsonb),
+                recent_stays = CAST(:recent AS jsonb),
+                vip_flag = :vip,
+                tier = :tier,
+                do_not_rent = :dnr,
+                dnr_reason = :dnr_r,
+                staff_note = :note
+            WHERE id = :pid AND organization_id = :org
+            """
+        ),
+        {
+            "dup_em": dup["email"] or "",
+            "dup_ph": dup["phone"] or "",
+            "dup_idt": dup["id_type"] or "",
+            "dup_idn": dup["id_number"] or "",
+            "dup_nat": dup["nationality"] or "",
+            "dup_addr": dup["address"] or "",
+            "stays": merged_stays,
+            "spend": merged_spend,
+            "prefs": json.dumps(merged_prefs),
+            "recent": json.dumps(merged_recent[:25]),
+            "vip": merged_vip,
+            "tier": merged_tier,
+            "dnr": merged_dnr,
+            "dnr_r": merged_dnr_r,
+            "note": merged_note,
+            "pid": str(pri["id"]),
+            "org": ctx.organization_id,
+        },
+    )
+    await session.execute(
+        text("DELETE FROM gst.guests WHERE id = :did AND organization_id = :org"),
+        {"did": str(dup["id"]), "org": ctx.organization_id},
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        action="guest.merged",
+        entity_ref=f"{pri['code']}<-{dup['code']}",
+        metadata={"mergedStays": merged_stays, "mergedSpend": merged_spend, "removedGuest": dup["full_name"]},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {
+        "primaryGuestCode": pri["code"],
+        "removedGuestCode": dup["code"],
+        "stays": merged_stays,
+        "lifetimeSpend": merged_spend,
+        "tier": merged_tier,
     }

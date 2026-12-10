@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vorvik_shared.audit import record_audit_log
 from vorvik_shared.database import get_db_session, set_tenant_rls_context
 from vorvik_shared.phase11cd_schema import ensure_phase11cd_schema
+from vorvik_shared.phase12c_schema import ensure_phase12c_schema
 from vorvik_shared.security import TenantContext, require_permission
 
 router = APIRouter(tags=["group-dayuse"])
@@ -704,3 +705,122 @@ async def reinstate_reservation(
     )
     await session.commit()
     return {"code": code.strip(), "previousStatus": prev_status, "status": "Confirmed"}
+
+
+# ---------------------------------------------------------------------------
+# Phase 12C: Accompanying Guests & Companion Passport/ID Records
+# ---------------------------------------------------------------------------
+class CompanionCreateRequest(BaseModel):
+    fullName: str = Field(min_length=2, max_length=160)
+    idType: str = Field(default="Passport", max_length=32)
+    idNumber: str = Field(default="", max_length=80)
+    nationality: str = Field(default="", max_length=80)
+    relationship: str = Field(default="Companion", max_length=64)
+
+
+@router.get("/api/v1/reservations/{code}/companions")
+async def list_accompanying_guests(
+    code: str,
+    ctx: TenantContext = Depends(require_permission("reservations:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase12c_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, full_name, id_type, id_number, nationality, relationship, created_at
+                FROM ops.accompanying_guests
+                WHERE organization_id = :org AND reservation_code = :code
+                ORDER BY created_at ASC
+                """
+            ),
+            {"org": str(ctx.organization_id), "code": code.strip()},
+        )
+    ).mappings().all()
+    return [
+        {
+            "id": str(r["id"]),
+            "fullName": r["full_name"],
+            "idType": r["id_type"],
+            "idNumber": r["id_number"],
+            "nationality": r["nationality"],
+            "relationship": r["relationship"],
+        }
+        for r in rows
+    ]
+
+
+@router.post("/api/v1/reservations/{code}/companions", status_code=status.HTTP_201_CREATED)
+async def add_accompanying_guest(
+    code: str,
+    body: CompanionCreateRequest,
+    ctx: TenantContext = Depends(require_permission("reservations:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase12c_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    res_row = (
+        await session.execute(
+            text("SELECT property_id FROM res.reservations WHERE organization_id = :org AND code = :code"),
+            {"org": str(ctx.organization_id), "code": code.strip()},
+        )
+    ).first()
+    if not res_row:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+
+    cid = str(uuid4())
+    await session.execute(
+        text(
+            """
+            INSERT INTO ops.accompanying_guests (
+                id, organization_id, property_id, reservation_code,
+                full_name, id_type, id_number, nationality, relationship
+            )
+            VALUES (:id, :org, :pid, :rc, :fn, :idt, :idn, :nat, :rel)
+            """
+        ),
+        {
+            "id": cid,
+            "org": str(ctx.organization_id),
+            "pid": str(res_row[0]),
+            "rc": code.strip(),
+            "fn": body.fullName.strip(),
+            "idt": body.idType.strip() or "Passport",
+            "idn": body.idNumber.strip(),
+            "nat": body.nationality.strip(),
+            "rel": body.relationship.strip() or "Companion",
+        },
+    )
+    await session.commit()
+    return {
+        "id": cid,
+        "fullName": body.fullName.strip(),
+        "idType": body.idType.strip() or "Passport",
+        "idNumber": body.idNumber.strip(),
+        "nationality": body.nationality.strip(),
+        "relationship": body.relationship.strip() or "Companion",
+    }
+
+
+@router.delete("/api/v1/reservations/{code}/companions/{companion_id}")
+async def delete_accompanying_guest(
+    code: str,
+    companion_id: str,
+    ctx: TenantContext = Depends(require_permission("reservations:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase12c_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    res = await session.execute(
+        text(
+            "DELETE FROM ops.accompanying_guests "
+            "WHERE organization_id = :org AND reservation_code = :code AND id = :cid"
+        ),
+        {"org": str(ctx.organization_id), "code": code.strip(), "cid": companion_id},
+    )
+    if (res.rowcount or 0) == 0:
+        raise HTTPException(status_code=404, detail="Companion guest not found")
+    await session.commit()
+    return {"status": "deleted", "id": companion_id}

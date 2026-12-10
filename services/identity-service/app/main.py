@@ -5,7 +5,7 @@ import os
 import re
 import secrets
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vorvik_shared.audit import record_audit_log
 from vorvik_shared.cache import check_rate_limit
 from vorvik_shared.config import get_settings
-from vorvik_shared.database import AsyncSessionLocal, get_db_session
+from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import write_outbox_event
 from vorvik_shared.email import send_sales_inquiry_notification_email, send_staff_invitation_email
 from vorvik_shared.entitlements import (
@@ -31,6 +31,7 @@ from vorvik_shared.entitlements import (
 )
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase6_schema import ensure_phase6_schema
+from vorvik_shared.phase12c_schema import ensure_phase12c_schema
 from vorvik_shared.security import (
     ROLE_PERMISSIONS,
     TenantContext,
@@ -1235,6 +1236,183 @@ async def deactivate_staff(
     )
     await session.commit()
     return {"id": code, "status": "Deactivated", "isActive": False}
+
+
+# ---------------------------------------------------------------------------
+# Phase 12C: Weekly Staff Shift Roster (/api/v1/staff/roster)
+# ---------------------------------------------------------------------------
+class ShiftRosterEntryInput(BaseModel):
+    staffName: str = Field(min_length=2, max_length=160)
+    department: str = Field(default="Front Desk", max_length=64)
+    shiftDate: date
+    shiftSlot: str = Field(default="Morning", pattern="^(Morning|Evening|Night|Off)$")
+    notes: str = Field(default="", max_length=200)
+
+
+class ShiftRosterBulkRequest(BaseModel):
+    propertyId: str | None = None
+    entries: list[ShiftRosterEntryInput] = Field(min_length=1, max_length=100)
+
+
+async def _resolve_roster_prop_id(session: AsyncSession, ctx: TenantContext, requested: str | None) -> str:
+    cand = requested or ctx.active_property_id
+    if cand:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT id FROM prop.properties WHERE organization_id = :org AND (CAST(id AS text) = :cand OR slug = :cand)"
+                ),
+                {"org": str(ctx.organization_id), "cand": cand},
+            )
+        ).first()
+        if row:
+            return str(row[0])
+    row = (
+        await session.execute(
+            text("SELECT id FROM prop.properties WHERE organization_id = :org ORDER BY created_at ASC LIMIT 1"),
+            {"org": str(ctx.organization_id)},
+        )
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="No property found")
+    return str(row[0])
+
+
+@app.get("/api/v1/staff/roster")
+async def get_staff_roster(
+    start: date | None = Query(default=None),
+    days: int = Query(default=7, ge=1, le=14),
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("staff:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase12c_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_roster_prop_id(session, ctx, property_id)
+    start_d = start or date.today()
+    end_d = start_d + timedelta(days=days - 1)
+    dates = [(start_d + timedelta(days=i)).isoformat() for i in range(days)]
+
+    shift_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, staff_name, department, shift_date, shift_slot, notes
+                FROM ops.staff_shifts_roster
+                WHERE organization_id = :org AND property_id = :pid
+                  AND shift_date >= :sd AND shift_date <= :ed
+                ORDER BY department ASC, staff_name ASC, shift_date ASC
+                """
+            ),
+            {"org": str(ctx.organization_id), "pid": prop_id, "sd": start_d, "ed": end_d},
+        )
+    ).mappings().all()
+
+    user_rows = (
+        await session.execute(
+            text("SELECT full_name, role FROM iam.users WHERE organization_id = :org AND is_active = TRUE ORDER BY full_name ASC"),
+            {"org": str(ctx.organization_id)},
+        )
+    ).mappings().all()
+    staff_directory = [{"name": u["full_name"], "department": u["role"]} for u in user_rows]
+    try:
+        pr_rows = (
+            await session.execute(
+                text(
+                    "SELECT full_name, department FROM bil.staff_payroll_profiles "
+                    "WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE ORDER BY full_name ASC"
+                ),
+                {"org": str(ctx.organization_id), "pid": prop_id},
+            )
+        ).mappings().all()
+        seen_names = {s["name"].lower() for s in staff_directory}
+        for pr in pr_rows:
+            if pr["full_name"].lower() not in seen_names:
+                staff_directory.append({"name": pr["full_name"], "department": pr["department"] or "Operations"})
+                seen_names.add(pr["full_name"].lower())
+    except Exception:
+        pass
+
+    return {
+        "propertyId": prop_id,
+        "startDate": start_d.isoformat(),
+        "endDate": end_d.isoformat(),
+        "dates": dates,
+        "staffDirectory": staff_directory,
+        "shifts": [
+            {
+                "id": str(r["id"]),
+                "staffName": r["staff_name"],
+                "department": r["department"],
+                "shiftDate": r["shift_date"].isoformat(),
+                "shiftSlot": r["shift_slot"],
+                "notes": r["notes"] or "",
+            }
+            for r in shift_rows
+        ],
+    }
+
+
+@app.post("/api/v1/staff/roster")
+async def upsert_staff_roster(
+    body: ShiftRosterBulkRequest,
+    ctx: TenantContext = Depends(require_permission("staff:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase12c_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_roster_prop_id(session, ctx, body.propertyId)
+
+    saved = 0
+    for ent in body.entries:
+        await session.execute(
+            text(
+                """
+                INSERT INTO ops.staff_shifts_roster (
+                    organization_id, property_id, staff_name, department,
+                    shift_date, shift_slot, notes, updated_by, updated_at
+                )
+                VALUES (:org, :pid, :sn, :dept, :sd, :slot, :notes, :uby, NOW())
+                ON CONFLICT (property_id, staff_name, shift_date) DO UPDATE SET
+                    department = EXCLUDED.department,
+                    shift_slot = EXCLUDED.shift_slot,
+                    notes = EXCLUDED.notes,
+                    updated_by = EXCLUDED.updated_by,
+                    updated_at = NOW()
+                """
+            ),
+            {
+                "org": str(ctx.organization_id),
+                "pid": prop_id,
+                "sn": ent.staffName.strip(),
+                "dept": ent.department.strip() or "Front Desk",
+                "sd": ent.shiftDate,
+                "slot": ent.shiftSlot,
+                "notes": ent.notes.strip(),
+                "uby": ctx.email,
+            },
+        )
+        saved += 1
+    await session.commit()
+    return {"saved": saved, "propertyId": prop_id}
+
+
+@app.delete("/api/v1/staff/roster/{shift_id}")
+async def delete_staff_roster_entry(
+    shift_id: str,
+    ctx: TenantContext = Depends(require_permission("staff:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase12c_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    res = await session.execute(
+        text("DELETE FROM ops.staff_shifts_roster WHERE organization_id = :org AND id = :sid"),
+        {"org": str(ctx.organization_id), "sid": shift_id},
+    )
+    if (res.rowcount or 0) == 0:
+        raise HTTPException(status_code=404, detail="Roster shift entry not found")
+    await session.commit()
+    return {"status": "deleted", "id": shift_id}
 
 
 @app.get("/api/v1/audit-logs")

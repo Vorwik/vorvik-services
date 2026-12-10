@@ -31,6 +31,7 @@ from vorvik_shared.phase2_schema import ensure_phase2_schema
 from vorvik_shared.phase3_schema import ensure_phase3_schema
 from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.phase8_schema import ensure_phase8_schema
+from vorvik_shared.phase12c_schema import ensure_phase12c_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
 logger = logging.getLogger("vorvik.operations")
@@ -873,6 +874,7 @@ async def list_housekeeping(
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
+    await ensure_phase12c_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop_id = await _resolve_property_id(session, ctx, property_id)
     rows = (
@@ -880,7 +882,8 @@ async def list_housekeeping(
             text(
                 """
                 SELECT code, room, room_type, task_type, subtitle, priority,
-                       assigned_staff, status, category
+                       assigned_staff, status, category,
+                       COALESCE(completion_photo_url, '') AS completion_photo_url
                 FROM ops.housekeeping_tasks
                 WHERE organization_id = :org AND property_id = :pid
                 ORDER BY created_at DESC
@@ -900,6 +903,7 @@ async def list_housekeeping(
             "assignedStaff": r["assigned_staff"],
             "status": r["status"],
             "category": r["category"],
+            "completionPhotoUrl": r["completion_photo_url"] or "",
         }
         for r in rows
     ]
@@ -991,29 +995,71 @@ async def assign_housekeeping_task(
     return {"id": code, "assignedStaff": body.staffName, "status": "Cleaning"}
 
 
+class AmenityUsageInput(BaseModel):
+    itemName: str = Field(min_length=1, max_length=120)
+    qtyUsed: int = Field(ge=1, le=50, default=1)
+    chargedToFolio: bool = False
+
+
+class CompleteHousekeepingRequest(BaseModel):
+    photoBase64: str | None = Field(default=None, max_length=1_200_000)
+    amenitiesUsed: list[AmenityUsageInput] = Field(default_factory=list)
+
+
 @app.post("/api/v1/housekeeping/{code}/complete")
 async def complete_housekeeping_task(
     code: str,
+    body: CompleteHousekeepingRequest | None = Body(default=None),
     ctx: TenantContext = Depends(require_permission("operations:housekeeping")),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Completing housekeeping marks the physical room Inspected & unlocks Front Desk check-in immediately."""
+    """Completing housekeeping marks the physical room Inspected, saves optional photo proof & amenity audit, & unlocks check-in."""
+    await ensure_phase12c_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
+    photo_url = (body.photoBase64 or "").strip() if body else ""
     row = (
         await session.execute(
             text(
                 """
                 UPDATE ops.housekeeping_tasks
-                SET status = 'Inspected', category = 'inspections'
+                SET status = 'Inspected',
+                    category = 'inspections',
+                    completion_photo_url = CASE WHEN :photo <> '' THEN :photo ELSE completion_photo_url END
                 WHERE organization_id = :org AND code = :code
                 RETURNING property_id, room
                 """
             ),
-            {"org": ctx.organization_id, "code": code},
+            {"org": ctx.organization_id, "code": code, "photo": photo_url},
         )
     ).mappings().first()
     if not row:
         raise HTTPException(status_code=404, detail="Housekeeping task not found")
+
+    amenities_logged = 0
+    if body and body.amenitiesUsed:
+        for am in body.amenitiesUsed:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO ops.room_amenity_logs (
+                        organization_id, property_id, room_number, housekeeping_task_code,
+                        item_name, qty_used, charged_to_folio, logged_by
+                    )
+                    VALUES (:org, :pid, :rm, :hkc, :iname, :qty, :chg, :by)
+                    """
+                ),
+                {
+                    "org": ctx.organization_id,
+                    "pid": str(row["property_id"]),
+                    "rm": row["room"],
+                    "hkc": code,
+                    "iname": am.itemName.strip(),
+                    "qty": am.qtyUsed,
+                    "chg": am.chargedToFolio,
+                    "by": ctx.email,
+                },
+            )
+            amenities_logged += 1
 
     await session.execute(
         text("UPDATE prop.rooms SET housekeeping = 'Inspected' WHERE property_id = :pid AND room_number = :rm"),
@@ -1030,7 +1076,52 @@ async def complete_housekeeping_task(
     )
     await session.commit()
     await cache_delete_prefix(f"rooms:{ctx.organization_id}")
-    return {"id": code, "room": row["room"], "status": "Inspected"}
+    return {
+        "id": code,
+        "room": row["room"],
+        "status": "Inspected",
+        "photoSaved": bool(photo_url),
+        "amenitiesLogged": amenities_logged,
+    }
+
+
+@app.get("/api/v1/housekeeping/amenities")
+async def list_housekeeping_amenities(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("operations:housekeeping")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase12c_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, room_number, housekeeping_task_code, item_name, qty_used,
+                       charged_to_folio, logged_by, created_at
+                FROM ops.room_amenity_logs
+                WHERE organization_id = :org AND property_id = :pid
+                ORDER BY created_at DESC
+                LIMIT 100
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    return [
+        {
+            "id": str(r["id"]),
+            "roomNumber": r["room_number"],
+            "taskCode": r["housekeeping_task_code"],
+            "itemName": r["item_name"],
+            "qtyUsed": int(r["qty_used"]),
+            "chargedToFolio": bool(r["charged_to_folio"]),
+            "loggedBy": r["logged_by"],
+            "createdAt": r["created_at"].isoformat() if r["created_at"] else "",
+        }
+        for r in rows
+    ]
 
 
 # ---------------------------------------------------------------------------

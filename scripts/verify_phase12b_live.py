@@ -220,6 +220,9 @@ def main() -> int:
                 "email": b_email,
                 "password": "QaIsolation!2026",
                 "hotel_name": f"QA POS Iso {uuid4().hex[:4]}",
+                "city": "Galle",
+                "country": "Sri Lanka",
+                "currency_code": "USD",
             },
         )
         assert st in (200, 201)

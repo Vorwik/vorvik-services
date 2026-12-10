@@ -332,29 +332,28 @@ async def download_ar_statement_pdf(
     ]
     lines = [
         {
-            "date": it["stayDates"][:24],
-            "label": f"{it['folioCode']} · {it['guestName']} ({it['roomLabel']}) [{it['agingBucket']}]",
+            "chargeDate": it["stayDates"][:10],
+            "label": f"{it['folioCode']} - {it['guestName']} ({it['roomLabel']}) [{it['agingBucket']}]",
             "amount": it["balanceDue"],
-            "is_credit": False,
+            "isCredit": False,
         }
         for it in rows
     ]
     total_due = round(sum(it["balanceDue"] for it in rows), 2)
     pdf_bytes = render_folio_invoice_pdf(
-        property_name=prop["legal_name"] or prop["name"],
+        property_name=prop["name"],
+        legal_name=prop["legal_name"] or prop["name"],
+        tax_id=prop["tax_id"] or "",
         property_address=prop["address"] or "",
-        property_tax_id=prop["tax_id"] or "",
         folio_code=f"AR-STMT-{date.today().strftime('%Y%m%d')}",
         reservation_id="CITY-LEDGER",
         guest_name=account.strip() if account else "All Open Corporate & City Ledger Balances",
         room_label=f"{len(rows)} Open Folios",
         stay_dates=f"As of {date.today().isoformat()}",
+        status="Open" if total_due > 0 else "Settled",
         currency_code=ar["currencyCode"],
-        items=lines,
-        subtotal=total_due,
-        tax_amount=0.0,
+        charges=lines,
         total_amount=total_due,
-        paid_amount=0.0,
         balance_amount=total_due,
         window_label="Accounts Receivable / City Ledger Statement",
     )
