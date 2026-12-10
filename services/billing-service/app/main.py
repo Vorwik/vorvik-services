@@ -308,13 +308,21 @@ async def _recalculate_folio_totals(session: AsyncSession, org_id: str, folio_id
                 w1_charges += amt
 
     total_charges = to_money(total_charges)
+    if total_charges == Decimal("0.00"):
+        hdr_row = (
+            await session.execute(
+                text("SELECT total_amount FROM bil.folios WHERE id = :fid"),
+                {"fid": folio_id},
+            )
+        ).first()
+        if hdr_row and hdr_row[0]:
+            total_charges = to_money(hdr_row[0])
     balance = to_money(max(Decimal("0.00"), total_charges - total_credits))
     w1_bal = to_money(max(Decimal("0.00"), w1_charges - w1_credits))
     w2_bal = to_money(max(Decimal("0.00"), w2_charges - w2_credits))
 
-    if total_charges == Decimal("0.00"):
-        new_status = "Open"
-    elif balance == Decimal("0.00"):
+    is_fully_paid = balance == Decimal("0.00") and (total_charges > Decimal("0.00") or total_credits > Decimal("0.00"))
+    if is_fully_paid:
         new_status = "Settled"
     elif total_credits > Decimal("0.00"):
         new_status = "Partial"
@@ -342,7 +350,7 @@ async def _recalculate_folio_totals(session: AsyncSession, org_id: str, folio_id
                 ),
                 {"bal": balance, "org": org_id, "rcode": reservation_id},
             )
-            pay_st = "Paid" if balance == Decimal("0.00") and total_charges > 0 else ("Deposit" if total_credits > 0 else "Pending")
+            pay_st = "Paid" if is_fully_paid else ("Deposit" if total_credits > Decimal("0.00") else "Pending")
             await session.execute(
                 text(
                     "UPDATE res.reservations SET paid_amount = :paid, payment_status = :pst "
