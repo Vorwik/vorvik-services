@@ -414,6 +414,7 @@ async def list_group_bookings(
                 """
                 SELECT
                     group_code,
+                    MIN(guests_label) AS group_label,
                     MIN(check_in_date) AS check_in,
                     MAX(check_out_date) AS check_out,
                     COUNT(*) AS rooms_count,
@@ -436,6 +437,7 @@ async def list_group_bookings(
     return [
         {
             "groupCode": r["group_code"],
+            "groupName": (str(r["group_label"] or "").replace("Group · ", "").strip() or r["group_code"]),
             "checkInDate": r["check_in"].isoformat() if r["check_in"] else None,
             "checkOutDate": r["check_out"].isoformat() if r["check_out"] else None,
             "roomsCount": int(r["rooms_count"]),
@@ -447,6 +449,100 @@ async def list_group_bookings(
         }
         for r in rows
     ]
+
+
+@router.get("/api/v1/reservations/groups/{group_code}")
+async def get_group_booking_detail(
+    group_code: str,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("reservations:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Return full room-by-room breakdown for a multi-room group block."""
+    await ensure_phase11cd_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+
+    gc = group_code.strip().upper()
+    params: dict[str, Any] = {"org": str(ctx.organization_id), "gc": gc}
+    prop_clause = ""
+    if property_id:
+        prop_clause = "AND property_id = :pid"
+        params["pid"] = property_id
+
+    rows = (
+        await session.execute(
+            text(
+                f"""
+                SELECT
+                    id, code, guest_name, guests_label, email, phone,
+                    room_number, room_type, check_in_date, check_out_date,
+                    nights, nightly_rate, tax_amount, paid_amount, total_amount,
+                    currency, payment_status, booking_status
+                FROM res.reservations
+                WHERE organization_id = :org AND group_code = :gc {prop_clause}
+                ORDER BY room_number ASC, code ASC
+                """
+            ),
+            params,
+        )
+    ).mappings().all()
+
+    if not rows:
+        raise HTTPException(status_code=404, detail="Group booking not found.")
+
+    rooms_detail = []
+    total_amt = 0.0
+    total_paid = 0.0
+    checked_in = 0
+    pending = 0
+    for r in rows:
+        tot = float(r["total_amount"] or (float(r["nightly_rate"] or 0) * int(r["nights"] or 1)))
+        paid = float(r["paid_amount"] or 0)
+        total_amt += tot
+        total_paid += paid
+        if r["booking_status"] == "Checked In":
+            checked_in += 1
+        elif r["booking_status"] == "Confirmed":
+            pending += 1
+        rooms_detail.append(
+            {
+                "id": str(r["id"]),
+                "code": r["code"],
+                "guestName": r["guest_name"],
+                "email": r["email"] or "",
+                "phone": r["phone"] or "",
+                "roomNumber": r["room_number"],
+                "roomType": r["room_type"] or "Standard",
+                "checkInDate": r["check_in_date"].isoformat() if r["check_in_date"] else None,
+                "checkOutDate": r["check_out_date"].isoformat() if r["check_out_date"] else None,
+                "nights": int(r["nights"] or 1),
+                "nightlyRate": round(float(r["nightly_rate"] or 0), 2),
+                "totalAmount": round(tot, 2),
+                "paidAmount": round(paid, 2),
+                "balanceDue": round(max(0.0, tot - paid), 2),
+                "currency": r["currency"] or "USD",
+                "paymentStatus": r["payment_status"] or "Pending",
+                "bookingStatus": r["booking_status"] or "Confirmed",
+            }
+        )
+
+    first = rows[0]
+    group_name = str(first["guests_label"] or "").replace("Group · ", "").strip() or gc
+    return {
+        "groupCode": gc,
+        "groupName": group_name,
+        "checkInDate": min((r["checkInDate"] for r in rooms_detail if r["checkInDate"]), default=None),
+        "checkOutDate": max((r["checkOutDate"] for r in rooms_detail if r["checkOutDate"]), default=None),
+        "nights": int(first["nights"] or 1),
+        "currency": first["currency"] or "USD",
+        "roomsCount": len(rooms_detail),
+        "checkedInCount": checked_in,
+        "pendingCount": pending,
+        "totalAmount": round(total_amt, 2),
+        "paidAmount": round(total_paid, 2),
+        "balanceDue": round(max(0.0, total_amt - total_paid), 2),
+        "rooms": rooms_detail,
+    }
 
 
 @router.post("/api/v1/reservations/groups/{group_code}/checkin")
