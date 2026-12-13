@@ -36,6 +36,7 @@
     { "source": "/api/v1/superadmin/:path*", "destination": "/api/identity.py" },
     { "source": "/api/v1/billing-plan/:path*", "destination": "/api/identity.py" },
     { "source": "/api/v1/public/packages", "destination": "/api/identity.py" },
+    { "source": "/api/v1/public/sales-config", "destination": "/api/identity.py" },
     { "source": "/api/v1/public/inquiries", "destination": "/api/identity.py" },
     { "source": "/api/v1/public/telemetry", "destination": "/api/identity.py" },
 

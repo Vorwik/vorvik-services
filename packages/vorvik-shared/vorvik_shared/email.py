@@ -288,3 +288,49 @@ async def send_sales_inquiry_notification_email(
             "Reply directly to this email to respond to the hotel contact.",
         ),
     )
+
+
+async def send_auth_pin_email(
+    *,
+    to_email: str,
+    full_name: str,
+    pin_code: str,
+    purpose: str,
+) -> dict[str, Any]:
+    """Send a 6-digit security PIN for email verification, password reset, or passwordless sign-in."""
+    e = html.escape
+    if purpose == "password_reset":
+        title = "Reset Your VORWIK Password"
+        subtitle = "6-Digit Password Reset Code"
+        intro = "Use the 6-digit verification PIN below to reset your VORWIK account password:"
+        subj = f"{pin_code} is your VORWIK password reset PIN"
+    elif purpose == "signin_pin":
+        title = "Your VORWIK Sign-In Code"
+        subtitle = "One-Time Email PIN Login"
+        intro = "Enter this 6-digit PIN to sign in to your VORWIK account:"
+        subj = f"{pin_code} is your VORWIK sign-in PIN"
+    else:
+        title = "Verify Your VORWIK Email"
+        subtitle = "6-Digit Account Verification PIN"
+        intro = "Welcome to VORWIK! Enter this 6-digit PIN to verify your email and continue setting up your hotel:"
+        subj = f"{pin_code} — Verify your VORWIK account"
+
+    body = f"""
+      <p style="margin:0 0 12px;">Hi <strong>{e(full_name or "there")}</strong>,</p>
+      <p style="margin:0 0 18px;">{e(intro)}</p>
+      <div style="margin:20px 0;padding:18px;text-align:center;background:#eef6f1;border:1px solid #cce3d5;border-radius:10px;">
+        <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.14em;color:#5a6b62;margin-bottom:6px;">6-Digit Security PIN</div>
+        <div style="font-family:monospace;font-size:32px;font-weight:700;letter-spacing:0.28em;color:#066839;">{e(pin_code)}</div>
+      </div>
+      <p style="margin:0;font-size:12px;color:#5a6b62;">This code expires in 15 minutes. If you did not request this, you can safely ignore this email.</p>
+    """
+    return await send_email(
+        to=to_email,
+        subject=subj,
+        html_body=_shell(
+            title,
+            subtitle,
+            body,
+            "VORWIK Security · Never share this 6-digit PIN with anyone.",
+        ),
+    )

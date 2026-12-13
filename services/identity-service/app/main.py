@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
 import re
 import secrets
+import sys
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Query, Request, Response, status
@@ -19,7 +22,7 @@ from vorvik_shared.cache import check_rate_limit
 from vorvik_shared.config import get_settings
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import write_outbox_event
-from vorvik_shared.email import send_sales_inquiry_notification_email, send_staff_invitation_email
+from vorvik_shared.email import send_auth_pin_email, send_sales_inquiry_notification_email, send_staff_invitation_email
 from vorvik_shared.entitlements import (
     DEFAULT_PLATFORM_ORG_ID,
     FEATURE_LABELS,
@@ -31,6 +34,7 @@ from vorvik_shared.entitlements import (
 )
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase6_schema import ensure_phase6_schema
+from vorvik_shared.phase13_auth_sales_schema import ensure_phase13_schema
 from vorvik_shared.phase12c_schema import ensure_phase12c_schema
 from vorvik_shared.security import (
     ROLE_PERMISSIONS,
@@ -191,6 +195,7 @@ async def init_iam_schema() -> None:
                     },
                 )
         await ensure_phase6_schema(session)
+        await ensure_phase13_schema(session)
         # Bootstrap VORWIK Platform Superadmin idempotently
         sa_email = os.getenv("SUPERADMIN_EMAIL", "superadmin@vorwik.com").strip().lower()
         sa_exists = (
@@ -228,6 +233,15 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="VORWIK Identity & Access Service", version="2.0.0", lifespan=lifespan)
 setup_observability(app, "identity-service")
+
+_ext_spec = importlib.util.spec_from_file_location(
+    "vorvik_identity_auth_sales_ext", Path(__file__).resolve().parent / "auth_sales_ext.py"
+)
+assert _ext_spec is not None and _ext_spec.loader is not None
+_ext_mod = importlib.util.module_from_spec(_ext_spec)
+sys.modules["vorvik_identity_auth_sales_ext"] = _ext_mod
+_ext_spec.loader.exec_module(_ext_mod)
+app.include_router(_ext_mod.router)
 
 _iam_schema_ready = False
 
@@ -351,209 +365,11 @@ async def signup_hotel(
     response: Response,
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Commercial self-serve hotel onboarding: creates Organization, Owner user, and initial Property atomically."""
-    client_ip = _client_ip(request)
-    rl = await check_rate_limit(f"ratelimit:signup:{client_ip}", limit=10, window_seconds=300)
-    if not rl.allowed:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many signup attempts. Please retry later.",
-        )
-
-    email = body.email.lower().strip()
-    exists = await session.execute(text("SELECT id FROM iam.users WHERE email = :email"), {"email": email})
-    if exists.first():
-        raise HTTPException(status_code=409, detail="Email is already registered")
-
-    tax_mode = body.tax_mode.lower()
-    if tax_mode not in ("exclusive", "inclusive"):
-        raise HTTPException(status_code=422, detail="tax_mode must be 'exclusive' or 'inclusive'")
-
-    org_id = str(uuid4())
-    user_id = str(uuid4())
-    prop_id = str(uuid4())
-    base_slug = _slugify(body.hotel_name)
-    slug = base_slug
-    slug_exists = await session.execute(text("SELECT 1 FROM prop.properties WHERE slug = :slug"), {"slug": slug})
-    if slug_exists.first():
-        slug = f"{base_slug}-{secrets.token_hex(2)}"
-
-    currency_code = body.currency_code.upper().strip()
-    currency_symbols = {
-        "USD": "USD ($)",
-        "EUR": "EUR (€)",
-        "GBP": "GBP (£)",
-        "CHF": "CHF (Fr)",
-        "LKR": "LKR (Rs)",
-        "INR": "INR (₹)",
-        "AED": "AED (د.إ)",
-        "AUD": "AUD (A$)",
-        "CAD": "CAD (C$)",
-        "SGD": "SGD (S$)",
-    }
-    currency_label = currency_symbols.get(currency_code, currency_code)
-
-    pw_hash = hash_password(body.password)
-
-    # Create Owner account
-    await session.execute(
-        text(
-            """
-            INSERT INTO iam.users (
-                id, organization_id, code, full_name, email, password_hash,
-                role, properties_label, property_ids, status, last_active, is_active
-            )
-            VALUES (
-                :id, :org_id, 'ST-01', :full_name, :email, :pw_hash,
-                'Owner', :prop_label, '["*"]'::jsonb, 'Active', 'Just now', TRUE
-            )
-            """
-        ),
-        {
-            "id": user_id,
-            "org_id": org_id,
-            "full_name": body.full_name.strip(),
-            "email": email,
-            "pw_hash": pw_hash,
-            "prop_label": body.hotel_name.strip(),
-        },
+    """Blocked direct hotel signup: users must create & verify a personal account first, then call /auth/setup-hotel."""
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Create a personal account and verify your 6-digit email PIN first before setting up a hotel.",
     )
-
-    # Create initial commercial Property row
-    await session.execute(
-        text(
-            """
-            INSERT INTO prop.properties (
-                id, organization_id, slug, name, legal_name, tax_id, address,
-                rooms_count, city, country, timezone, check_in_time, check_out_time,
-                currency, currency_code, tax_mode, vat_rate, tax_rate_pct,
-                service_charge_pct, city_tax, channel_sync, auto_assign_hk,
-                booking_enabled, onboarding_completed
-            )
-            VALUES (
-                :id, :org_id, :slug, :name, :legal_name, :tax_id, :address,
-                0, :city, :country, :tz, :ci, :co,
-                :currency_label, :currency_code, :tax_mode, :vat_rate, :tax_rate_pct,
-                :svc_pct, '0.00', FALSE, TRUE,
-                TRUE, FALSE
-            )
-            """
-        ),
-        {
-            "id": prop_id,
-            "org_id": org_id,
-            "slug": slug,
-            "name": body.hotel_name.strip(),
-            "legal_name": (body.legal_name or body.hotel_name).strip(),
-            "tax_id": body.tax_id.strip(),
-            "address": body.address.strip(),
-            "city": body.city.strip(),
-            "country": body.country.strip(),
-            "tz": body.timezone.strip() or "UTC",
-            "ci": body.check_in_time.strip(),
-            "co": body.check_out_time.strip(),
-            "currency_label": currency_label,
-            "currency_code": currency_code,
-            "tax_mode": tax_mode,
-            "vat_rate": str(body.tax_rate_pct),
-            "tax_rate_pct": body.tax_rate_pct,
-            "svc_pct": body.service_charge_pct,
-        },
-    )
-
-    raw_refresh, refresh_hash = generate_refresh_token()
-    settings = get_settings()
-    await session.execute(
-        text(
-            """
-            INSERT INTO iam.refresh_sessions (user_id, family_id, token_hash, expires_at)
-            VALUES (:user_id, :family_id, :token_hash, :expires_at)
-            """
-        ),
-        {
-            "user_id": user_id,
-            "family_id": str(uuid4()),
-            "token_hash": refresh_hash,
-            "expires_at": datetime.now(timezone.utc)
-            + timedelta(days=settings.refresh_token_expire_days),
-        },
-    )
-
-    await record_audit_log(
-        session,
-        organization_id=org_id,
-        actor_id=user_id,
-        actor_email=email,
-        actor_role="Owner",
-        property_id=prop_id,
-        action="hotel.signed_up",
-        entity_ref=slug,
-        metadata={"hotel_name": body.hotel_name.strip(), "currency": currency_code, "city": body.city.strip()},
-        ip_address=client_ip,
-    )
-
-    # Auto-provision 14-day Pro Trial subscription (Phase 6)
-    await session.execute(
-        text(
-            """
-            INSERT INTO iam.org_subscriptions (
-                organization_id, package_code, status, trial_ends_at, billing_notes, updated_by
-            )
-            VALUES (
-                :org, 'pro', 'Trial', NOW() + INTERVAL '14 days',
-                '14-day Pro trial started at hotel signup', 'system'
-            )
-            ON CONFLICT (organization_id) DO NOTHING
-            """
-        ),
-        {"org": org_id},
-    )
-    await session.execute(
-        text(
-            """
-            INSERT INTO iam.web_analytics_events (event_type, path, device_type, metadata)
-            VALUES ('signup', '/signup', 'desktop', CAST(:meta AS jsonb))
-            """
-        ),
-        {"meta": __import__("json").dumps({"hotel": body.hotel_name.strip(), "currency": currency_code})},
-    )
-
-    await session.commit()
-    entitlements = await get_org_entitlements(session, org_id)
-
-    access_token = create_access_token(
-        user_id=user_id,
-        email=email,
-        full_name=body.full_name.strip(),
-        organization_id=org_id,
-        role="Owner",
-        property_ids=["*"],
-    )
-    _set_refresh_cookie(response, raw_refresh)
-    return {
-        "access_token": access_token,
-        "token_type": "bearer",
-        "user": _user_payload(
-            user_id=user_id,
-            email=email,
-            full_name=body.full_name.strip(),
-            role="Owner",
-            organization_id=org_id,
-            property_ids=["*"],
-        ),
-        "entitlements": entitlements,
-        "property": {
-            "id": prop_id,
-            "slug": slug,
-            "name": body.hotel_name.strip(),
-            "city": body.city.strip(),
-            "country": body.country.strip(),
-            "currencyCode": currency_code,
-            "taxMode": tax_mode,
-            "taxRatePct": float(body.tax_rate_pct),
-            "onboardingCompleted": False,
-        },
-    }
 
 
 @app.post("/api/v1/auth/register", status_code=status.HTTP_201_CREATED)
@@ -562,79 +378,10 @@ async def register(
     response: Response,
     session: AsyncSession = Depends(get_db_session),
 ):
-    exists = await session.execute(
-        text("SELECT id FROM iam.users WHERE email = :email"), {"email": body.email.lower()}
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Direct unverified registration is disabled. Use /signup to create & verify your personal account first.",
     )
-    if exists.first():
-        raise HTTPException(status_code=409, detail="Email already registered")
-
-    org_id = str(uuid4())
-    user_id = str(uuid4())
-    pw_hash = hash_password(body.password)
-
-    await session.execute(
-        text(
-            """
-            INSERT INTO iam.users (
-                id, organization_id, code, full_name, email, password_hash,
-                role, properties_label, property_ids
-            )
-            VALUES (
-                :id, :org_id, 'ST-01', :full_name, :email, :pw_hash,
-                'Owner', :org_name, '["*"]'::jsonb
-            )
-            """
-        ),
-        {
-            "id": user_id,
-            "org_id": org_id,
-            "full_name": body.full_name.strip(),
-            "email": body.email.lower(),
-            "pw_hash": pw_hash,
-            "org_name": body.organization_name,
-        },
-    )
-
-    raw_refresh, refresh_hash = generate_refresh_token()
-    settings = get_settings()
-    await session.execute(
-        text(
-            """
-            INSERT INTO iam.refresh_sessions (user_id, family_id, token_hash, expires_at)
-            VALUES (:user_id, :family_id, :token_hash, :expires_at)
-            """
-        ),
-        {
-            "user_id": user_id,
-            "family_id": str(uuid4()),
-            "token_hash": refresh_hash,
-            "expires_at": datetime.now(timezone.utc)
-            + timedelta(days=settings.refresh_token_expire_days),
-        },
-    )
-    await session.commit()
-
-    access_token = create_access_token(
-        user_id=user_id,
-        email=body.email.lower(),
-        full_name=body.full_name.strip(),
-        organization_id=org_id,
-        role="Owner",
-        property_ids=["*"],
-    )
-    _set_refresh_cookie(response, raw_refresh)
-    return {
-        "access_token": access_token,
-        "token_type": "bearer",
-        "user": _user_payload(
-            user_id=user_id,
-            email=body.email.lower(),
-            full_name=body.full_name.strip(),
-            role="Owner",
-            organization_id=org_id,
-            property_ids=["*"],
-        ),
-    }
 
 
 @app.post("/api/v1/auth/login")
@@ -660,11 +407,13 @@ async def login(
             },
         )
 
+    await ensure_phase13_schema(session)
     row = (
         await session.execute(
             text(
                 """
-                SELECT id, organization_id, full_name, email, password_hash, role, property_ids, is_active
+                SELECT id, organization_id, full_name, email, password_hash, role, property_ids,
+                       is_active, COALESCE(email_verified, TRUE) AS email_verified
                 FROM iam.users WHERE email = :email
                 """
             ),
@@ -677,6 +426,32 @@ async def login(
 
     if not row["is_active"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated")
+
+    if not bool(row["email_verified"]):
+        pin = await _ext_mod.issue_auth_pin(
+            session, user_id=str(row["id"]), email=row["email"], purpose="verify_email"
+        )
+        await session.commit()
+        await send_auth_pin_email(
+            to_email=row["email"],
+            full_name=row["full_name"],
+            pin_code=pin,
+            purpose="verify_email",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="EMAIL_NOT_VERIFIED",
+        )
+
+    prop_count = int(
+        (
+            await session.execute(
+                text("SELECT COUNT(*) FROM prop.properties WHERE organization_id = :org"),
+                {"org": str(row["organization_id"])},
+            )
+        ).scalar()
+        or 0
+    )
 
     raw_refresh, refresh_hash = generate_refresh_token()
     settings = get_settings()
@@ -714,6 +489,8 @@ async def login(
     return {
         "access_token": access_token,
         "token_type": "bearer",
+        "hasProperty": prop_count > 0 or row["role"] == "Superadmin",
+        "needsHotelSetup": prop_count == 0 and row["role"] != "Superadmin",
         "user": _user_payload(
             user_id=str(row["id"]),
             email=row["email"],
@@ -818,6 +595,8 @@ async def accept_invite(
     return {
         "access_token": access_token,
         "token_type": "bearer",
+        "hasProperty": prop_count > 0 or row["role"] == "Superadmin",
+        "needsHotelSetup": prop_count == 0 and row["role"] != "Superadmin",
         "user": _user_payload(
             user_id=str(rec["user_id"]),
             email=rec["email"],
