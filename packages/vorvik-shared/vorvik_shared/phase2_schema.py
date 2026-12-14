@@ -96,6 +96,37 @@ PHASE2_DDL: tuple[str, ...] = (
 )
 
 
+_PHASE2_READY = False
+
+
 async def ensure_phase2_schema(session: AsyncSession) -> None:
+    """Idempotently ensure Phase 2 schema without taking DDL locks when already migrated."""
+    global _PHASE2_READY
+    if _PHASE2_READY:
+        return
+    ready = (
+        await session.execute(
+            text(
+                """
+                SELECT (
+                    to_regclass('prop.room_blocks') IS NOT NULL
+                    AND to_regclass('ops.maintenance_tickets') IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'gst' AND table_name = 'guests' AND column_name = 'do_not_rent'
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'res' AND table_name = 'reservations' AND column_name = 'checked_out_at'
+                    )
+                )
+                """
+            )
+        )
+    ).scalar()
+    if ready:
+        _PHASE2_READY = True
+        return
     for sql in PHASE2_DDL:
         await session.execute(text(sql))
+    _PHASE2_READY = True

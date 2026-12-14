@@ -17,7 +17,7 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.audit import record_audit_log
@@ -45,63 +45,102 @@ def _client_ip(request: Request) -> str:
     return forwarded or (request.client.host if request.client else "unknown")
 
 
+def _is_res_conflict_db_error(exc: BaseException) -> bool:
+    """Return True when SQLAlchemy/asyncpg raises an exclusion, unique, deadlock, or serialization conflict."""
+    orig = getattr(exc, "orig", None)
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None) or ""
+    if str(sqlstate) in {"23P01", "23505", "40P01", "40001"}:
+        return True
+    err_msg = str(exc).lower()
+    return any(
+        tok in err_msg
+        for tok in (
+            "excl_res_no_double_booking",
+            "23p01",
+            "40p01",
+            "deadlock detected",
+            "could not serialize access",
+            "duplicate key value",
+        )
+    )
+
+
 async def init_reservation_schema() -> None:
     async with AsyncSessionLocal() as session:
-        for ddl in [
-            """
-            CREATE TABLE IF NOT EXISTS res.reservations (
-                id                  UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-                organization_id     UUID NOT NULL,
-                property_id         UUID NOT NULL,
-                code                VARCHAR(32) NOT NULL UNIQUE,
-                guest_name          VARCHAR(160) NOT NULL,
-                guests_label        VARCHAR(64) NOT NULL DEFAULT '2 Adults',
-                email               VARCHAR(255) NOT NULL,
-                phone               VARCHAR(64) NOT NULL DEFAULT '',
-                room_number         VARCHAR(32) NOT NULL,
-                room_type           VARCHAR(80) NOT NULL,
-                check_in_date       DATE NOT NULL,
-                check_out_date      DATE NOT NULL,
-                dates_short         VARCHAR(32) NOT NULL,
-                dates_full          VARCHAR(32) NOT NULL,
-                nights              INT NOT NULL CHECK (nights > 0),
-                nightly_rate        NUMERIC(12, 2) NOT NULL CHECK (nightly_rate >= 0),
-                tax_amount          NUMERIC(12, 2) NOT NULL DEFAULT 0,
-                paid_amount         NUMERIC(12, 2) NOT NULL DEFAULT 0,
-                currency            CHAR(3) NOT NULL DEFAULT 'USD',
-                channel             VARCHAR(32) NOT NULL,
-                payment_status      VARCHAR(32) NOT NULL,
-                booking_status      VARCHAR(32) NOT NULL,
-                overview_status     VARCHAR(32) NOT NULL,
-                cancellation_reason TEXT,
-                created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                CONSTRAINT chk_valid_stay_dates CHECK (check_out_date > check_in_date)
+        base_ready = (
+            await session.execute(
+                text(
+                    """
+                    SELECT (
+                        to_regclass('res.reservations') IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'res' AND table_name = 'reservations' AND column_name = 'stay_range'
+                        )
+                        AND EXISTS (
+                            SELECT 1 FROM pg_constraint WHERE conname = 'excl_res_no_double_booking'
+                        )
+                    )
+                    """
+                )
             )
-            """,
-            "CREATE SEQUENCE IF NOT EXISTS res.reservation_code_seq START WITH 8860",
-            """
-            ALTER TABLE res.reservations
-            ADD COLUMN IF NOT EXISTS stay_range DATERANGE
-            GENERATED ALWAYS AS (daterange(check_in_date, check_out_date, '[)')) STORED
-            """,
-            """
-            DO $$
-            BEGIN
-                IF NOT EXISTS (
-                    SELECT 1 FROM pg_constraint WHERE conname = 'excl_res_no_double_booking'
-                ) THEN
-                    ALTER TABLE res.reservations
-                    ADD CONSTRAINT excl_res_no_double_booking
-                    EXCLUDE USING gist (
-                        property_id WITH =,
-                        room_number WITH =,
-                        stay_range WITH &&
-                    ) WHERE (booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show'));
-                END IF;
-            END$$
-            """,
-        ]:
-            await session.execute(text(ddl))
+        ).scalar()
+        if not base_ready:
+            for ddl in [
+                """
+                CREATE TABLE IF NOT EXISTS res.reservations (
+                    id                  UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                    organization_id     UUID NOT NULL,
+                    property_id         UUID NOT NULL,
+                    code                VARCHAR(32) NOT NULL UNIQUE,
+                    guest_name          VARCHAR(160) NOT NULL,
+                    guests_label        VARCHAR(64) NOT NULL DEFAULT '2 Adults',
+                    email               VARCHAR(255) NOT NULL,
+                    phone               VARCHAR(64) NOT NULL DEFAULT '',
+                    room_number         VARCHAR(32) NOT NULL,
+                    room_type           VARCHAR(80) NOT NULL,
+                    check_in_date       DATE NOT NULL,
+                    check_out_date      DATE NOT NULL,
+                    dates_short         VARCHAR(32) NOT NULL,
+                    dates_full          VARCHAR(32) NOT NULL,
+                    nights              INT NOT NULL CHECK (nights > 0),
+                    nightly_rate        NUMERIC(12, 2) NOT NULL CHECK (nightly_rate >= 0),
+                    tax_amount          NUMERIC(12, 2) NOT NULL DEFAULT 0,
+                    paid_amount         NUMERIC(12, 2) NOT NULL DEFAULT 0,
+                    currency            CHAR(3) NOT NULL DEFAULT 'USD',
+                    channel             VARCHAR(32) NOT NULL,
+                    payment_status      VARCHAR(32) NOT NULL,
+                    booking_status      VARCHAR(32) NOT NULL,
+                    overview_status     VARCHAR(32) NOT NULL,
+                    cancellation_reason TEXT,
+                    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    CONSTRAINT chk_valid_stay_dates CHECK (check_out_date > check_in_date)
+                )
+                """,
+                "CREATE SEQUENCE IF NOT EXISTS res.reservation_code_seq START WITH 8860",
+                """
+                ALTER TABLE res.reservations
+                ADD COLUMN IF NOT EXISTS stay_range DATERANGE
+                GENERATED ALWAYS AS (daterange(check_in_date, check_out_date, '[)')) STORED
+                """,
+                """
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_constraint WHERE conname = 'excl_res_no_double_booking'
+                    ) THEN
+                        ALTER TABLE res.reservations
+                        ADD CONSTRAINT excl_res_no_double_booking
+                        EXCLUDE USING gist (
+                            property_id WITH =,
+                            room_number WITH =,
+                            stay_range WITH &&
+                        ) WHERE (booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show'));
+                    END IF;
+                END$$
+                """,
+            ]:
+                await session.execute(text(ddl))
         await ensure_phase2_schema(session)
         await ensure_phase5_schema(session)
         await ensure_phase12a_schema(session)
@@ -953,6 +992,32 @@ async def create_reservation(
         ]
     )
 
+    # Serialize concurrent bookings on the exact same (property, room) to prevent GiST exclusion deadlocks (40P01)
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:lkey))"),
+        {"lkey": f"res:{prop_id}:{resolved_room_num}"},
+    )
+    overlap = (
+        await session.execute(
+            text(
+                """
+                SELECT code FROM res.reservations
+                WHERE property_id = :pid
+                  AND room_number = :rn
+                  AND booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
+                  AND stay_range && daterange(:ci, :co, '[)')
+                LIMIT 1
+                """
+            ),
+            {"pid": prop_id, "rn": resolved_room_num, "ci": check_in, "co": check_out},
+        )
+    ).first()
+    if overlap:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Room {resolved_room_num} is already booked for overlapping stay dates ({dates_full})",
+        )
+
     try:
         await session.execute(
             text(
@@ -1010,15 +1075,14 @@ async def create_reservation(
                 "cc": p12a_ctx["corporateCode"],
             },
         )
-    except IntegrityError as exc:
+    except (IntegrityError, DBAPIError) as exc:
         await session.rollback()
-        err_msg = str(exc)
-        if "excl_res_no_double_booking" in err_msg or "23P01" in err_msg:
+        if _is_res_conflict_db_error(exc):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Room {resolved_room_num} is already booked for overlapping stay dates ({dates_full})",
             ) from exc
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Reservation conflict detected") from exc
+        raise
 
     # 4. Increment promo usage if applied
     if quote.promo_applied:
@@ -1050,7 +1114,6 @@ async def create_reservation(
         if guest_row["do_not_rent"]:
             dnr_warning = guest_row["dnr_reason"] or "Guest is flagged Do-Not-Rent (DNR)"
     else:
-        g_cnt = (await session.execute(text("SELECT COUNT(*) FROM gst.guests"))).scalar() or 0
         initials = "".join(p[0].upper() for p in body.guestName.strip().split()[:2]) or "GS"
         await session.execute(
             text(
@@ -1070,7 +1133,7 @@ async def create_reservation(
             ),
             {
                 "org": ctx.organization_id,
-                "gcode": f"G-{g_cnt + 101:04d}",
+                "gcode": f"G-{secrets.token_hex(3).upper()}",
                 "init": initials,
                 "gn": body.guestName.strip(),
                 "em": body.email.strip(),
@@ -1314,6 +1377,10 @@ async def move_reservation_room(
     if ooo_hit:
         raise HTTPException(status_code=409, detail=f"Target room {target['room_number']} is blocked for those dates: {ooo_hit[0]}")
 
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:lkey))"),
+        {"lkey": f"res:{prop_id}:{target['room_number']}"},
+    )
     try:
         await session.execute(
             text(
@@ -1330,12 +1397,14 @@ async def move_reservation_room(
                 "id": str(res["id"]),
             },
         )
-    except IntegrityError as exc:
+    except (IntegrityError, DBAPIError) as exc:
         await session.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail=f"Cannot move to {target['room_number']}: overlapping reservation exists",
-        ) from exc
+        if _is_res_conflict_db_error(exc):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot move to {target['room_number']}: overlapping reservation exists",
+            ) from exc
+        raise
 
     # Sync Front Desk & Room statuses
     await session.execute(
@@ -2052,6 +2121,26 @@ async def public_direct_book(
         try:
             async with session.begin_nested():
                 await session.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:lkey))"),
+                    {"lkey": f"res:{prop_id}:{cand['room_number']}"},
+                )
+                overlap = (
+                    await session.execute(
+                        text(
+                            """
+                            SELECT 1 FROM res.reservations
+                            WHERE property_id = :pid AND room_number = :rn
+                              AND booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
+                              AND stay_range && daterange(:ci, :co, '[)')
+                            LIMIT 1
+                            """
+                        ),
+                        {"pid": prop_id, "rn": cand["room_number"], "ci": body.checkInDate, "co": body.checkOutDate},
+                    )
+                ).first()
+                if overlap:
+                    continue
+                await session.execute(
                     text(
                         """
                         INSERT INTO res.reservations (
@@ -2104,8 +2193,10 @@ async def public_direct_book(
             assigned_room = cand["room_number"]
             assigned_hk = cand["housekeeping"] or "Inspected"
             break
-        except IntegrityError:
-            continue
+        except (IntegrityError, DBAPIError) as exc:
+            if _is_res_conflict_db_error(exc):
+                continue
+            raise
 
     if not assigned_room:
         await session.rollback()
@@ -2128,7 +2219,6 @@ async def public_direct_book(
         )
     ).first()
     if not guest_exists:
-        g_cnt = (await session.execute(text("SELECT COUNT(*) FROM gst.guests"))).scalar() or 0
         initials = "".join(p[0].upper() for p in body.guestName.strip().split()[:2]) or "GS"
         await session.execute(
             text(
@@ -2148,7 +2238,7 @@ async def public_direct_book(
             ),
             {
                 "org": org_id,
-                "gcode": f"G-{g_cnt + 101:04d}",
+                "gcode": f"G-{secrets.token_hex(3).upper()}",
                 "init": initials,
                 "gn": body.guestName.strip(),
                 "em": str(body.email).strip(),

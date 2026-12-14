@@ -10,6 +10,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.audit import record_audit_log
@@ -160,6 +161,11 @@ async def create_day_use_reservation(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid useDate format (YYYY-MM-DD).")
 
+    # Serialize concurrent bookings on this room before conflict check
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:lkey))"),
+        {"lkey": f"res:{prop['id']}:{body.roomNumber.strip()}"},
+    )
     conflicts = await _find_conflicting_rooms(
         session, str(ctx.organization_id), str(prop["id"]), [body.roomNumber], ud, ud + timedelta(days=1)
     )
@@ -175,46 +181,53 @@ async def create_day_use_reservation(
     dfull = f"{ud.isoformat()} {body.startTime}-{body.endTime}"
     curr = str(prop["currency_code"] or "USD")[:3]
 
-    await session.execute(
-        text(
-            """
-            INSERT INTO res.reservations (
-                id, organization_id, property_id, code, guest_name, guests_label,
-                email, phone, room_number, room_type, check_in_date, check_out_date,
-                dates_short, dates_full, nights, nightly_rate, tax_amount, paid_amount,
-                total_amount, currency, channel, payment_status, booking_status, overview_status,
-                stay_type, day_use_start_time, day_use_end_time
-            )
-            VALUES (
-                :id, :org, :pid, :code, :gn, :gl,
-                :em, :ph, :rm, :rt, :ud, :ud_next,
-                :ds, :df, 1, :rate, 0, 0,
-                :rate, :curr, 'Day-Use', 'Pending', 'Confirmed', 'Arriving',
-                'day_use', :st, :et
-            )
-            """
-        ),
-        {
-            "id": rid,
-            "org": str(ctx.organization_id),
-            "pid": str(prop["id"]),
-            "code": code,
-            "gn": body.guestName.strip(),
-            "gl": body.guestsLabel.strip(),
-            "em": body.email.strip(),
-            "ph": body.phone.strip(),
-            "rm": body.roomNumber.strip(),
-            "rt": body.roomType.strip(),
-            "ud": ud,
-            "ud_next": ud + timedelta(days=1),
-            "ds": dshort[:32],
-            "df": dfull[:32],
-            "rate": round(body.rate, 2),
-            "curr": curr,
-            "st": body.startTime.strip(),
-            "et": body.endTime.strip(),
-        },
-    )
+    try:
+        await session.execute(
+            text(
+                """
+                INSERT INTO res.reservations (
+                    id, organization_id, property_id, code, guest_name, guests_label,
+                    email, phone, room_number, room_type, check_in_date, check_out_date,
+                    dates_short, dates_full, nights, nightly_rate, tax_amount, paid_amount,
+                    total_amount, currency, channel, payment_status, booking_status, overview_status,
+                    stay_type, day_use_start_time, day_use_end_time
+                )
+                VALUES (
+                    :id, :org, :pid, :code, :gn, :gl,
+                    :em, :ph, :rm, :rt, :ud, :ud_next,
+                    :ds, :df, 1, :rate, 0, 0,
+                    :rate, :curr, 'Day-Use', 'Pending', 'Confirmed', 'Arriving',
+                    'day_use', :st, :et
+                )
+                """
+            ),
+            {
+                "id": rid,
+                "org": str(ctx.organization_id),
+                "pid": str(prop["id"]),
+                "code": code,
+                "gn": body.guestName.strip(),
+                "gl": body.guestsLabel.strip(),
+                "em": body.email.strip(),
+                "ph": body.phone.strip(),
+                "rm": body.roomNumber.strip(),
+                "rt": body.roomType.strip(),
+                "ud": ud,
+                "ud_next": ud + timedelta(days=1),
+                "ds": dshort[:32],
+                "df": dfull[:32],
+                "rate": round(body.rate, 2),
+                "curr": curr,
+                "st": body.startTime.strip(),
+                "et": body.endTime.strip(),
+            },
+        )
+    except (IntegrityError, DBAPIError) as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Room {body.roomNumber.strip()} is already booked for {ud.isoformat()}.",
+        ) from exc
     # Auto-create open folio in bil.folios + itemized Room Charge line so it appears in Window 1 & Legal Tax PDF
     folio_id = str(uuid4())
     folio_code = f"FOL-{code.replace('DAY-', 'D')}"
@@ -310,6 +323,12 @@ async def create_group_booking(
     if len(set(requested_nums)) != len(requested_nums):
         raise HTTPException(status_code=400, detail="Duplicate room numbers in group booking request.")
 
+    # Lock all requested rooms in deterministic sorted order to prevent deadlocks
+    for rn in sorted(requested_nums):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:lkey))"),
+            {"lkey": f"res:{prop['id']}:{rn}"},
+        )
     conflicts = await _find_conflicting_rooms(
         session, str(ctx.organization_id), str(prop["id"]), requested_nums, ci, co
     )
@@ -328,47 +347,54 @@ async def create_group_booking(
     for rm in body.rooms:
         rid = str(uuid4())
         code = f"VRV-{secrets.token_hex(3).upper()}"
-        await session.execute(
-            text(
-                """
-                INSERT INTO res.reservations (
-                    id, organization_id, property_id, code, guest_name, guests_label,
-                    email, phone, room_number, room_type, check_in_date, check_out_date,
-                    dates_short, dates_full, nights, nightly_rate, tax_amount, paid_amount,
-                    total_amount, currency, channel, payment_status, booking_status, overview_status,
-                    stay_type, group_code
-                )
-                VALUES (
-                    :id, :org, :pid, :code, :gn, :gl,
-                    :em, :ph, :rm, :rt, :ci, :co,
-                    :ds, :df, :n, :rate, 0, 0,
-                    :tot, :curr, 'Group', 'Pending', 'Confirmed', 'Arriving',
-                    'overnight', :gc
-                )
-                """
-            ),
-            {
-                "id": rid,
-                "org": str(ctx.organization_id),
-                "pid": str(prop["id"]),
-                "code": code,
-                "gn": f"{rm.guestName.strip()} ({body.groupName.strip()})"[:155],
-                "gl": f"Group · {body.groupName.strip()}"[:60],
-                "em": body.leadEmail.strip(),
-                "ph": body.leadPhone.strip(),
-                "rm": rm.roomNumber.strip(),
-                "rt": rm.roomType.strip(),
-                "ci": ci,
-                "co": co,
-                "ds": dshort[:32],
-                "df": dfull[:32],
-                "n": nights,
-                "rate": round(rm.nightlyRate, 2),
-                "tot": round(rm.nightlyRate * nights, 2),
-                "curr": curr,
-                "gc": group_code,
-            },
-        )
+        try:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO res.reservations (
+                        id, organization_id, property_id, code, guest_name, guests_label,
+                        email, phone, room_number, room_type, check_in_date, check_out_date,
+                        dates_short, dates_full, nights, nightly_rate, tax_amount, paid_amount,
+                        total_amount, currency, channel, payment_status, booking_status, overview_status,
+                        stay_type, group_code
+                    )
+                    VALUES (
+                        :id, :org, :pid, :code, :gn, :gl,
+                        :em, :ph, :rm, :rt, :ci, :co,
+                        :ds, :df, :n, :rate, 0, 0,
+                        :tot, :curr, 'Group', 'Pending', 'Confirmed', 'Arriving',
+                        'overnight', :gc
+                    )
+                    """
+                ),
+                {
+                    "id": rid,
+                    "org": str(ctx.organization_id),
+                    "pid": str(prop["id"]),
+                    "code": code,
+                    "gn": f"{rm.guestName.strip()} ({body.groupName.strip()})"[:155],
+                    "gl": f"Group · {body.groupName.strip()}"[:60],
+                    "em": body.leadEmail.strip(),
+                    "ph": body.leadPhone.strip(),
+                    "rm": rm.roomNumber.strip(),
+                    "rt": rm.roomType.strip(),
+                    "ci": ci,
+                    "co": co,
+                    "ds": dshort[:32],
+                    "df": dfull[:32],
+                    "n": nights,
+                    "rate": round(rm.nightlyRate, 2),
+                    "tot": round(rm.nightlyRate * nights, 2),
+                    "curr": curr,
+                    "gc": group_code,
+                },
+            )
+        except (IntegrityError, DBAPIError) as exc:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Room {rm.roomNumber.strip()} is already booked for {ci.isoformat()} to {co.isoformat()}.",
+            ) from exc
         # Auto-create open folio in bil.folios + itemized Room Charge line for each group room
         f_id = str(uuid4())
         f_code = f"FOL-{code.replace('VRV-', '')}"

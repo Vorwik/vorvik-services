@@ -37,6 +37,32 @@ PHASE5_DDL: tuple[str, ...] = (
 )
 
 
+_PHASE5_READY = False
+
+
 async def ensure_phase5_schema(session: AsyncSession) -> None:
+    """Idempotently ensure Phase 5 OTA iCal schema without taking DDL locks when ready."""
+    global _PHASE5_READY
+    if _PHASE5_READY:
+        return
+    ready = (
+        await session.execute(
+            text(
+                """
+                SELECT (
+                    to_regclass('res.channel_connections') IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'prop' AND table_name = 'room_blocks' AND column_name = 'channel_connection_id'
+                    )
+                )
+                """
+            )
+        )
+    ).scalar()
+    if ready:
+        _PHASE5_READY = True
+        return
     for sql in PHASE5_DDL:
         await session.execute(text(sql))
+    _PHASE5_READY = True
