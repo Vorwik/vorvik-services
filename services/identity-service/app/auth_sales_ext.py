@@ -9,6 +9,7 @@ import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from urllib.parse import quote
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -20,8 +21,8 @@ from vorvik_shared.audit import record_audit_log
 from vorvik_shared.cache import check_rate_limit
 from vorvik_shared.config import get_settings
 from vorvik_shared.database import get_db_session
-from vorvik_shared.email import send_auth_pin_email
-from vorvik_shared.entitlements import get_org_entitlements
+from vorvik_shared.email import send_auth_pin_email, send_hotel_signin_link_email
+from vorvik_shared.entitlements import get_org_entitlements, invalidate_org_entitlements
 from vorvik_shared.phase13_auth_sales_schema import ensure_phase13_schema
 from vorvik_shared.phase15_iam_models import ensure_org_staff_policy, ensure_phase15_schema
 from vorvik_shared.security import (
@@ -291,180 +292,29 @@ class SetupHotelRequest(BaseModel):
 
 @router.post("/api/v1/auth/signup-person", status_code=status.HTTP_201_CREATED)
 async def signup_person(
-    body: PersonSignupRequest,
-    request: Request,
-    session: AsyncSession = Depends(get_db_session),
+    _body: PersonSignupRequest,
 ):
-    """Step 1: Register an individual account first and send a 6-digit email verification PIN."""
-    await ensure_phase13_schema(session)
-    client_ip = _client_ip(request)
-    rl = await check_rate_limit(f"ratelimit:signup-person:{client_ip}", limit=15, window_seconds=300)
-    if not rl.allowed:
-        raise HTTPException(status_code=429, detail="Too many signup attempts. Please wait a few minutes.")
-
-    email = body.email.lower().strip()
-    existing = (
-        await session.execute(
-            text("SELECT id, email_verified, full_name FROM iam.users WHERE email = :em"),
-            {"em": email},
-        )
-    ).mappings().first()
-
-    pw_hash = hash_password(body.password)
-    if existing:
-        if bool(existing["email_verified"]):
-            raise HTTPException(status_code=409, detail="Email is already registered. Please sign in instead.")
-        user_id = str(existing["id"])
-        await session.execute(
-            text("UPDATE iam.users SET full_name = :fn, password_hash = :pw WHERE id = :id"),
-            {"fn": body.full_name.strip(), "pw": pw_hash, "id": user_id},
-        )
-    else:
-        user_id = str(uuid4())
-        org_id = str(uuid4())
-        await session.execute(
-            text(
-                """
-                INSERT INTO iam.users (
-                    id, organization_id, code, full_name, email, password_hash,
-                    role, properties_label, property_ids, status, last_active, is_active, email_verified
-                )
-                VALUES (
-                    :id, :org_id, 'ST-01', :fn, :em, :pw,
-                    'Owner', 'Pending Hotel Setup', '["*"]'::jsonb, 'Active', 'Just now', TRUE, FALSE
-                )
-                """
-            ),
-            {"id": user_id, "org_id": org_id, "fn": body.full_name.strip(), "em": email, "pw": pw_hash},
-        )
-
-    pin = await issue_auth_pin(session, user_id=user_id, email=email, purpose="verify_email")
-    await session.commit()
-
-    delivery = await send_auth_pin_email(
-        to_email=email,
-        full_name=body.full_name.strip(),
-        pin_code=pin,
-        purpose="verify_email",
+    """Blocked free self-signup: hotels register via sales inquiry and receive an Admin-provisioned login."""
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Public self-registration is disabled. Submit a hotel registration request or talk to VORWIK Sales to receive your provisioned login & setup link.",
     )
-    return {
-        "status": "verification_required",
-        "email": email,
-        "requiresEmailVerification": True,
-        "emailDelivery": {"sent": delivery.get("sent", False), "mode": delivery.get("mode")},
-        "message": f"We sent a 6-digit verification PIN to {email}. Enter it below to verify your account.",
-    }
 
 
 @router.post("/api/v1/auth/resend-verification-pin")
-async def resend_verification_pin(
-    body: EmailOnlyRequest,
-    request: Request,
-    session: AsyncSession = Depends(get_db_session),
-):
-    await ensure_phase13_schema(session)
-    email = body.email.lower().strip()
-    rl = await check_rate_limit(f"ratelimit:resend-pin:{_client_ip(request)}:{email}", limit=5, window_seconds=120)
-    if not rl.allowed:
-        raise HTTPException(status_code=429, detail="Please wait a minute before requesting another PIN.")
-
-    user = (
-        await session.execute(
-            text("SELECT id, full_name, email_verified FROM iam.users WHERE email = :em AND is_active = TRUE"),
-            {"em": email},
-        )
-    ).mappings().first()
-    if user and not bool(user["email_verified"]):
-        pin = await issue_auth_pin(session, user_id=str(user["id"]), email=email, purpose="verify_email")
-        await session.commit()
-        await send_auth_pin_email(
-            to_email=email,
-            full_name=user["full_name"],
-            pin_code=pin,
-            purpose="verify_email",
-        )
-    return {"status": "sent", "message": f"If {email} requires verification, a new 6-digit PIN has been sent."}
+async def resend_verification_pin(_body: EmailOnlyRequest):
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Public self-registration is disabled. Contact VORWIK Sales for hotel account provisioning.",
+    )
 
 
 @router.post("/api/v1/auth/verify-email-pin")
-async def verify_email_pin(
-    body: VerifyPinRequest,
-    request: Request,
-    response: Response,
-    session: AsyncSession = Depends(get_db_session),
-):
-    """Step 2: Verify 6-digit Email PIN -> activates session and checks whether hotel setup is still needed."""
-    await ensure_phase13_schema(session)
-    email = body.email.lower().strip()
-    rl = await check_rate_limit(f"ratelimit:verify-pin:{_client_ip(request)}:{email}", limit=12, window_seconds=120)
-    if not rl.allowed:
-        raise HTTPException(status_code=429, detail="Too many verification attempts. Please retry shortly.")
-
-    user_id = await verify_auth_pin(session, email=email, purpose="verify_email", pin_code=body.pin)
-    row = (
-        await session.execute(
-            text(
-                """
-                UPDATE iam.users
-                SET email_verified = TRUE, email_verified_at = NOW(), last_active = 'Just now'
-                WHERE id = :uid
-                RETURNING id, organization_id, full_name, email, role, property_ids
-                """
-            ),
-            {"uid": user_id},
-        )
-    ).mappings().first()
-    if not row:
-        raise HTTPException(status_code=404, detail="User not found")
-
-    org_id = str(row["organization_id"])
-    prop_count = int(
-        (await session.execute(text("SELECT COUNT(*) FROM prop.properties WHERE organization_id = :org"), {"org": org_id})).scalar()
-        or 0
+async def verify_email_pin(_body: VerifyPinRequest):
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Public self-registration is disabled. Sign in with the email and password provided by your VORWIK administrator.",
     )
-
-    raw_refresh, refresh_hash = generate_refresh_token()
-    settings = get_settings()
-    await session.execute(
-        text(
-            "INSERT INTO iam.refresh_sessions (user_id, family_id, token_hash, expires_at) "
-            "VALUES (:uid, :fid, :th, :exp)"
-        ),
-        {
-            "uid": user_id,
-            "fid": str(uuid4()),
-            "th": refresh_hash,
-            "exp": datetime.now(timezone.utc) + timedelta(days=settings.refresh_token_expire_days),
-        },
-    )
-    await session.commit()
-
-    prop_ids = list(row["property_ids"] or ["*"])
-    access_token = create_access_token(
-        user_id=user_id,
-        email=row["email"],
-        full_name=row["full_name"],
-        organization_id=org_id,
-        role=row["role"],
-        property_ids=prop_ids,
-    )
-    _set_refresh_cookie(response, raw_refresh)
-    entitlements = await get_org_entitlements(session, org_id)
-    return {
-        "access_token": access_token,
-        "token_type": "bearer",
-        "needsHotelSetup": prop_count == 0,
-        "user": _user_payload(
-            user_id=user_id,
-            email=row["email"],
-            full_name=row["full_name"],
-            role=row["role"],
-            organization_id=org_id,
-            property_ids=prop_ids,
-            email_verified=True,
-        ),
-        "entitlements": entitlements,
-    }
 
 
 @router.post("/api/v1/auth/setup-hotel", status_code=status.HTTP_201_CREATED)
@@ -474,8 +324,37 @@ async def setup_hotel_workspace(
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Step 3: Create the hotel workspace ONLY after a verified personal account exists."""
+    """First-Login Step: Create initial hotel workspace strictly for Superadmin-provisioned organizations."""
     await ensure_phase13_schema(session)
+    org_id = str(ctx.organization_id)
+    if org_id == DEFAULT_ORG_ID:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Demo sandbox workspace cannot be overwritten.",
+        )
+
+    sub = (
+        await session.execute(
+            text("SELECT organization_id, status FROM iam.org_subscriptions WHERE organization_id = :org"),
+            {"org": org_id},
+        )
+    ).mappings().first()
+    if not sub:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your organization must be provisioned by VORWIK Admin before setting up a hotel.",
+        )
+
+    existing_props = int(
+        (await session.execute(text("SELECT COUNT(*) FROM prop.properties WHERE organization_id = :org"), {"org": org_id})).scalar()
+        or 0
+    )
+    if existing_props > 0:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Initial hotel setup is already complete. Edit your details in Settings or manage rooms in Rooms.",
+        )
+
     user = (
         await session.execute(
             text("SELECT id, email_verified, organization_id FROM iam.users WHERE id = :uid"),
@@ -485,14 +364,13 @@ async def setup_hotel_workspace(
     if not user or not bool(user["email_verified"]):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Verify your personal email with your 6-digit PIN before setting up a hotel.",
+            detail="Your account must be active and verified by VORWIK Admin before setting up a hotel.",
         )
 
     tax_mode = body.tax_mode.lower()
     if tax_mode not in ("exclusive", "inclusive"):
         raise HTTPException(status_code=422, detail="tax_mode must be 'exclusive' or 'inclusive'")
 
-    org_id = str(user["organization_id"])
     prop_id = str(uuid4())
     base_slug = _slugify(body.hotel_name)
     slug = base_slug
@@ -558,7 +436,8 @@ async def setup_hotel_workspace(
                 :org, :uid, 'ST-01', 'Owner', :pl, '["*"]'::jsonb,
                 'email', 'Active', 'Just now', TRUE
             )
-            ON CONFLICT (organization_id, user_id) DO NOTHING
+            ON CONFLICT (organization_id, user_id) DO UPDATE
+            SET properties_label = EXCLUDED.properties_label
             """
         ),
         {"org": org_id, "uid": str(ctx.user_id), "pl": body.hotel_name.strip()},
@@ -714,3 +593,327 @@ async def reset_password_with_pin(
     )
     await session.commit()
     return {"status": "password_reset", "message": "Password updated successfully. You can now sign in."}
+
+
+# ---------------------------------------------------------------------------
+# 5. Superadmin Provisioning: Register Hotel Account, Send Sign-In Link & Issue/Reset Password
+# ---------------------------------------------------------------------------
+class ProvisionHotelTenantRequest(BaseModel):
+    ownerFullName: str = Field(min_length=2, max_length=160)
+    ownerEmail: EmailStr
+    hotelLabel: str = Field(default="Pending First-Login Setup", max_length=160)
+    packageCode: str = Field(default="pro", max_length=32)
+    status: str = Field(default="Active", max_length=32)
+    customMonthlyPrice: Decimal | None = Field(default=None, ge=Decimal("0"))
+    customMaxProperties: int | None = Field(default=None, ge=1, le=500)
+    customMaxRooms: int | None = Field(default=None, ge=1, le=10000)
+    customMaxStaff: int | None = Field(default=None, ge=1, le=5000)
+    billingNotes: str = Field(default="", max_length=500)
+    temporaryPassword: str | None = Field(default=None, min_length=8, max_length=128)
+    sendSignInLinkEmail: bool = True
+    includePasswordInEmail: bool = False
+    inquiryId: str | None = None
+
+
+class SendSignInLinkRequest(BaseModel):
+    includePassword: bool = False
+    temporaryPassword: str | None = Field(default=None, min_length=8, max_length=128)
+
+
+class SuperadminResetPasswordRequest(BaseModel):
+    newPassword: str | None = Field(default=None, min_length=8, max_length=128)
+
+
+@router.post("/api/v1/superadmin/tenants/provision", status_code=status.HTTP_201_CREATED)
+async def superadmin_provision_hotel_tenant(
+    body: ProvisionHotelTenantRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_superadmin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Superadmin registers an approved hotel workspace, sets plan/room limits, and issues sign-in link + password."""
+    await ensure_phase13_schema(session)
+    await ensure_phase15_schema(session)
+
+    pkg_code = body.packageCode.strip().lower()
+    pkg = (
+        await session.execute(
+            text("SELECT code, name, max_rooms FROM iam.billing_packages WHERE code = :c"),
+            {"c": pkg_code},
+        )
+    ).mappings().first()
+    if not pkg:
+        raise HTTPException(status_code=404, detail=f"Billing package '{pkg_code}' not found")
+    if body.status not in ("Active", "Trial", "Past Due", "Suspended"):
+        raise HTTPException(status_code=422, detail="status must be Active, Trial, Past Due, or Suspended")
+
+    email = body.ownerEmail.lower().strip()
+    dup = (
+        await session.execute(text("SELECT id FROM iam.users WHERE LOWER(email) = LOWER(:em)"), {"em": email})
+    ).first()
+    if dup:
+        raise HTTPException(
+            status_code=409,
+            detail=f"An account for {email} already exists. Use a different owner email for this hotel workspace.",
+        )
+
+    org_id = str(uuid4())
+    user_id = str(uuid4())
+    hotel_label = body.hotelLabel.strip() or "Pending First-Login Setup"
+    temp_pw = (body.temporaryPassword or "").strip() or f"VWK-{secrets.token_hex(3).upper()}!8"
+    pw_hash = hash_password(temp_pw)
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO iam.users (
+                id, organization_id, code, full_name, email, password_hash,
+                role, properties_label, property_ids, status, last_active, is_active, email_verified, email_verified_at, is_kiosk
+            )
+            VALUES (
+                :id, :org_id, 'ST-01', :fn, :em, :pw,
+                'Owner', :pl, '["*"]'::jsonb, 'Active', 'Provisioned', TRUE, TRUE, NOW(), FALSE
+            )
+            """
+        ),
+        {
+            "id": user_id,
+            "org_id": org_id,
+            "fn": body.ownerFullName.strip(),
+            "em": email,
+            "pw": pw_hash,
+            "pl": hotel_label,
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO iam.org_memberships (
+                organization_id, user_id, staff_code, role, properties_label, property_ids,
+                auth_mode, status, last_active, is_active
+            )
+            VALUES (
+                :org, :uid, 'ST-01', 'Owner', :pl, '["*"]'::jsonb,
+                'email', 'Active', 'Provisioned', TRUE
+            )
+            """
+        ),
+        {"org": org_id, "uid": user_id, "pl": hotel_label},
+    )
+    await ensure_org_staff_policy(session, org_id)
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO iam.org_subscriptions (
+                organization_id, package_code, status, custom_monthly_price,
+                custom_max_properties, custom_max_rooms, custom_max_staff,
+                billing_notes, updated_by, updated_at
+            )
+            VALUES (
+                :org, :pkg, :st, :cprice, :cp, :cr, :cs, :notes, :by, NOW()
+            )
+            """
+        ),
+        {
+            "org": org_id,
+            "pkg": pkg_code,
+            "st": body.status,
+            "cprice": body.customMonthlyPrice,
+            "cp": body.customMaxProperties,
+            "cr": body.customMaxRooms,
+            "cs": body.customMaxStaff,
+            "notes": body.billingNotes.strip() or f"Provisioned by {ctx.email}",
+            "by": ctx.email,
+        },
+    )
+
+    if body.inquiryId:
+        await session.execute(
+            text(
+                """
+                UPDATE iam.sales_inquiries
+                SET status = 'Won', organization_id = :org, updated_at = NOW()
+                WHERE CAST(id AS text) = :iid
+                """
+            ),
+            {"org": org_id, "iid": body.inquiryId.strip()},
+        )
+
+    await record_audit_log(
+        session,
+        organization_id=org_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role="Superadmin",
+        action="superadmin.tenant_provisioned",
+        entity_ref=email,
+        metadata={
+            "package": pkg_code,
+            "status": body.status,
+            "customMaxRooms": body.customMaxRooms,
+            "hotelLabel": hotel_label,
+        },
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    await invalidate_org_entitlements(org_id)
+    ent = await get_org_entitlements(session, org_id)
+
+    settings = get_settings()
+    signin_link = f"{settings.public_app_url.rstrip('/')}/login?next=/onboarding&email={quote(email)}"
+    email_delivery = {"sent": False, "mode": "not_requested"}
+    if body.sendSignInLinkEmail:
+        email_delivery = await send_hotel_signin_link_email(
+            to_email=email,
+            full_name=body.ownerFullName.strip(),
+            hotel_label=hotel_label,
+            package_name=ent.get("packageName", pkg["name"]),
+            max_rooms=int(ent.get("maxRooms") or pkg["max_rooms"]),
+            signin_url=signin_link,
+            include_password=body.includePasswordInEmail,
+            temporary_password=temp_pw if body.includePasswordInEmail else "",
+        )
+
+    return {
+        "organizationId": org_id,
+        "ownerEmail": email,
+        "ownerFullName": body.ownerFullName.strip(),
+        "hotelLabel": hotel_label,
+        "temporaryPassword": temp_pw,
+        "signInLink": signin_link,
+        "entitlements": ent,
+        "emailDelivery": email_delivery,
+    }
+
+
+@router.post("/api/v1/superadmin/tenants/{org_id}/send-signin-link")
+async def superadmin_send_signin_link(
+    org_id: str,
+    body: SendSignInLinkRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_superadmin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase13_schema(session)
+    owner = (
+        await session.execute(
+            text(
+                """
+                SELECT u.id, u.email, u.full_name, u.properties_label,
+                       (SELECT p.name FROM prop.properties p WHERE p.organization_id = u.organization_id ORDER BY p.created_at ASC LIMIT 1) AS prop_name,
+                       (SELECT COUNT(*) FROM prop.properties p2 WHERE p2.organization_id = u.organization_id) AS prop_count
+                FROM iam.users u
+                WHERE CAST(u.organization_id AS text) = :org
+                ORDER BY CASE u.role WHEN 'Owner' THEN 0 ELSE 1 END, u.created_at ASC
+                LIMIT 1
+                """
+            ),
+            {"org": org_id},
+        )
+    ).mappings().first()
+    if not owner:
+        raise HTTPException(status_code=404, detail="Hotel owner account not found for this organization")
+
+    temp_pw = ""
+    if body.includePassword and body.temporaryPassword:
+        temp_pw = body.temporaryPassword.strip()
+        await session.execute(
+            text("UPDATE iam.users SET password_hash = :pw, email_verified = TRUE WHERE id = :uid"),
+            {"pw": hash_password(temp_pw), "uid": str(owner["id"])},
+        )
+        await session.commit()
+
+    ent = await get_org_entitlements(session, org_id)
+    settings = get_settings()
+    needs_setup = int(owner["prop_count"] or 0) == 0
+    next_qs = "next=/onboarding&" if needs_setup else ""
+    signin_link = f"{settings.public_app_url.rstrip('/')}/login?{next_qs}email={quote(owner['email'])}"
+    hotel_label = owner["prop_name"] or owner["properties_label"] or "Your Hotel"
+
+    delivery = await send_hotel_signin_link_email(
+        to_email=owner["email"],
+        full_name=owner["full_name"],
+        hotel_label=hotel_label,
+        package_name=ent.get("packageName", "VORWIK"),
+        max_rooms=int(ent.get("maxRooms") or 30),
+        signin_url=signin_link,
+        include_password=Boolean_include(body.includePassword, temp_pw),
+        temporary_password=temp_pw,
+    )
+    await record_audit_log(
+        session,
+        organization_id=org_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role="Superadmin",
+        action="superadmin.signin_link_sent",
+        entity_ref=owner["email"],
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"sentTo": owner["email"], "signInLink": signin_link, "emailDelivery": delivery}
+
+
+def Boolean_include(flag: bool, pw: str) -> bool:
+    return bool(flag and pw)
+
+
+@router.post("/api/v1/superadmin/tenants/{org_id}/reset-password")
+async def superadmin_reset_tenant_password(
+    org_id: str,
+    body: SuperadminResetPasswordRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_superadmin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase13_schema(session)
+    owner = (
+        await session.execute(
+            text(
+                """
+                SELECT id, email, full_name
+                FROM iam.users
+                WHERE CAST(organization_id AS text) = :org
+                ORDER BY CASE role WHEN 'Owner' THEN 0 ELSE 1 END, created_at ASC
+                LIMIT 1
+                """
+            ),
+            {"org": org_id},
+        )
+    ).mappings().first()
+    if not owner:
+        raise HTTPException(status_code=404, detail="Hotel owner account not found")
+
+    new_pw = (body.newPassword or "").strip() or f"VWK-{secrets.token_hex(3).upper()}!8"
+    await session.execute(
+        text(
+            """
+            UPDATE iam.users
+            SET password_hash = :pw, email_verified = TRUE, email_verified_at = COALESCE(email_verified_at, NOW()), is_active = TRUE
+            WHERE id = :uid
+            """
+        ),
+        {"pw": hash_password(new_pw), "uid": str(owner["id"])},
+    )
+    await session.execute(
+        text("UPDATE iam.refresh_sessions SET revoked_at = NOW() WHERE user_id = :uid AND revoked_at IS NULL"),
+        {"uid": str(owner["id"])},
+    )
+    await record_audit_log(
+        session,
+        organization_id=org_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role="Superadmin",
+        action="superadmin.tenant_password_issued",
+        entity_ref=owner["email"],
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    settings = get_settings()
+    return {
+        "ownerEmail": owner["email"],
+        "temporaryPassword": new_pw,
+        "signInLink": f"{settings.public_app_url.rstrip('/')}/login?next=/onboarding&email={quote(owner['email'])}",
+    }

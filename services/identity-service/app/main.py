@@ -477,6 +477,11 @@ async def login(
     membership = await _iam_ext_mod.resolve_active_membership(session, str(row["id"]))
     active_org_id = str(membership["organization_id"]) if membership else str(row["organization_id"])
     active_role = str(membership["role"]) if membership else str(row["role"])
+    if active_org_id == DEFAULT_ORG_ID and active_role != "Superadmin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public sandbox demo access has been disabled so The Alder House cannot be used as a free live workspace. Request registration or contact VORWIK Sales.",
+        )
     prop_ids = list((membership["property_ids"] if membership else row["property_ids"]) or ["*"])
     extra_perms = list(membership["extra_permissions"] or []) if membership else []
     priv_keys = list(membership["privilege_keys"] or []) if membership else []
@@ -784,6 +789,14 @@ async def refresh_session(
     membership = await _iam_ext_mod.resolve_active_membership(session, str(rec["user_id"]), preferred_org_id=preferred_org)
     active_org_id = str(membership["organization_id"]) if membership else str(rec["organization_id"])
     active_role = str(membership["role"]) if membership else str(rec["role"])
+    if active_org_id == DEFAULT_ORG_ID and active_role != "Superadmin":
+        await session.execute(
+            text("UPDATE iam.refresh_sessions SET revoked_at = NOW() WHERE user_id = :uid"),
+            {"uid": str(rec["user_id"])},
+        )
+        await session.commit()
+        _clear_refresh_cookie(response)
+        raise HTTPException(status_code=401, detail="Sandbox demo session expired; public demo is disabled.")
     prop_ids = list((membership["property_ids"] if membership else rec["property_ids"]) or ["*"])
     extra_perms = list(membership["extra_permissions"] or []) if membership else []
     priv_keys = list(membership["privilege_keys"] or []) if membership else []
@@ -2203,24 +2216,34 @@ async def superadmin_list_tenants(
     _ctx: TenantContext = Depends(require_superadmin),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """List all tenant hotel organizations, live usage, and billing subscription state."""
+    """List all tenant hotel organizations (including pending first-login workspaces), live usage & billing state."""
     rows = (
         await session.execute(
             text(
                 """
+                WITH org_ids AS (
+                    SELECT organization_id FROM prop.properties
+                    UNION
+                    SELECT organization_id FROM iam.org_subscriptions
+                )
                 SELECT
-                    p.organization_id,
-                    MIN(p.name) AS primary_hotel,
-                    MIN(p.slug) AS primary_slug,
+                    o.organization_id,
+                    COALESCE(
+                        NULLIF(MIN(p.name), ''),
+                        NULLIF(MIN(u.properties_label), ''),
+                        'Pending First-Login Setup'
+                    ) AS primary_hotel,
+                    COALESCE(MIN(p.slug), '') AS primary_slug,
                     MIN(p.city) AS city,
                     MIN(p.country) AS country,
-                    MIN(p.currency_code) AS currency_code,
+                    COALESCE(MIN(p.currency_code), 'USD') AS currency_code,
                     COUNT(DISTINCT p.id) AS properties_count,
-                    MIN(p.created_at) AS joined_at,
-                    (SELECT u.email FROM iam.users u WHERE u.organization_id = p.organization_id ORDER BY CASE u.role WHEN 'Owner' THEN 0 ELSE 1 END, u.created_at ASC LIMIT 1) AS owner_email,
-                    (SELECT COUNT(*) FROM prop.rooms rm WHERE rm.organization_id = p.organization_id AND rm.is_active = TRUE) AS rooms_used,
-                    (SELECT COUNT(*) FROM iam.users u2 WHERE u2.organization_id = p.organization_id AND u2.is_active = TRUE) AS staff_used,
-                    (SELECT COUNT(*) FROM res.reservations r WHERE r.organization_id = p.organization_id) AS bookings_count,
+                    COALESCE(MIN(p.created_at), MIN(u.created_at), MIN(s.updated_at)) AS joined_at,
+                    (SELECT u1.email FROM iam.users u1 WHERE u1.organization_id = o.organization_id ORDER BY CASE u1.role WHEN 'Owner' THEN 0 ELSE 1 END, u1.created_at ASC LIMIT 1) AS owner_email,
+                    (SELECT u1.full_name FROM iam.users u1 WHERE u1.organization_id = o.organization_id ORDER BY CASE u1.role WHEN 'Owner' THEN 0 ELSE 1 END, u1.created_at ASC LIMIT 1) AS owner_name,
+                    (SELECT COUNT(*) FROM prop.rooms rm WHERE rm.organization_id = o.organization_id AND rm.is_active = TRUE) AS rooms_used,
+                    (SELECT COUNT(*) FROM iam.users u2 WHERE u2.organization_id = o.organization_id AND u2.is_active = TRUE) AS staff_used,
+                    (SELECT COUNT(*) FROM res.reservations r WHERE r.organization_id = o.organization_id) AS bookings_count,
                     s.package_code,
                     s.status AS sub_status,
                     s.custom_monthly_price,
@@ -2233,15 +2256,17 @@ async def superadmin_list_tenants(
                     bp.name AS package_name,
                     bp.monthly_price_usd AS pkg_price,
                     bp.max_rooms AS pkg_max_rooms
-                FROM prop.properties p
-                LEFT JOIN iam.org_subscriptions s ON s.organization_id = p.organization_id
+                FROM org_ids o
+                LEFT JOIN prop.properties p ON p.organization_id = o.organization_id
+                LEFT JOIN iam.users u ON u.organization_id = o.organization_id AND u.role = 'Owner'
+                LEFT JOIN iam.org_subscriptions s ON s.organization_id = o.organization_id
                 LEFT JOIN iam.billing_packages bp ON bp.code = COALESCE(s.package_code, 'pro')
-                WHERE p.organization_id <> :porg
-                GROUP BY p.organization_id, s.package_code, s.status, s.custom_monthly_price,
+                WHERE o.organization_id <> :porg
+                GROUP BY o.organization_id, s.package_code, s.status, s.custom_monthly_price,
                          s.custom_max_properties, s.custom_max_rooms, s.custom_max_staff,
                          s.trial_ends_at, s.current_period_end, s.billing_notes,
                          bp.name, bp.monthly_price_usd, bp.max_rooms
-                ORDER BY MIN(p.created_at) DESC
+                ORDER BY COALESCE(MIN(p.created_at), MIN(s.updated_at)) DESC
                 """
             ),
             {"porg": DEFAULT_PLATFORM_ORG_ID},
@@ -2256,6 +2281,8 @@ async def superadmin_list_tenants(
             "location": ", ".join(x for x in [r["city"], r["country"]] if x),
             "currencyCode": r["currency_code"] or "USD",
             "ownerEmail": r["owner_email"] or "",
+            "ownerName": r["owner_name"] or "",
+            "setupCompleted": int(r["properties_count"] or 0) > 0,
             "isDemoSandbox": str(r["organization_id"]) == DEFAULT_ORG_ID,
             "propertiesCount": int(r["properties_count"] or 0),
             "roomsUsed": int(r["rooms_used"] or 0),

@@ -393,6 +393,11 @@ async def kiosk_login(
         raise HTTPException(status_code=403, detail="Staff Kiosk PIN login is disabled by the hotel owner.")
 
     org_id = str(pol["organization_id"])
+    if org_id == DEFAULT_ORG_ID:
+        raise HTTPException(
+            status_code=403,
+            detail="Public sandbox demo access is disabled. Please register your hotel with VORWIK Sales.",
+        )
     mem = (
         await session.execute(
             text(
@@ -492,6 +497,8 @@ async def switch_organization(
     """Switch active hotel organization cleanly for multi-org Model 1 accounts."""
     await ensure_phase15_schema(session)
     target_org = body.organizationId.strip()
+    if target_org == DEFAULT_ORG_ID and ctx.role != "Superadmin":
+        raise HTTPException(status_code=403, detail="Sandbox workspace access is restricted.")
     mem = (
         await session.execute(
             text(

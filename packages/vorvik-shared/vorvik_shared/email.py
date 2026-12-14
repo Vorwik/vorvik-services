@@ -428,3 +428,63 @@ async def send_auth_pin_email(
             "VORWIK Security · Never share this 6-digit PIN with anyone.",
         ),
     )
+
+
+async def send_hotel_signin_link_email(
+    *,
+    to_email: str,
+    full_name: str,
+    hotel_label: str,
+    package_name: str,
+    max_rooms: int,
+    signin_url: str,
+    include_password: bool = False,
+    temporary_password: str = "",
+) -> dict[str, Any]:
+    """Send hotel onboarding sign-in link to Superadmin-approved hotel owners."""
+    e = html.escape
+    room_limit_label = "Unlimited rooms" if max_rooms >= 9999 else f"Up to {max_rooms} rooms"
+    pw_block = (
+        f"""
+        <div style="margin:14px 0;padding:12px 14px;background:#f7faf8;border:1px solid #d7e2dc;border-radius:8px;font-size:13px;">
+          <div style="color:#5a6b62;font-size:11px;text-transform:uppercase;letter-spacing:0.08em;">Temporary Initial Password</div>
+          <div style="font-family:monospace;font-size:16px;font-weight:700;color:#18392b;margin-top:4px;">{e(temporary_password)}</div>
+        </div>
+        """
+        if include_password and temporary_password
+        else """
+        <p style="margin:12px 0;padding:12px 14px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:13px;color:#92400e;">
+          <strong>Password Security:</strong> Your temporary password is kept private by your VORWIK administrator and will be shared directly with you when activating your hotel.
+        </p>
+        """
+    )
+
+    body = f"""
+      <p style="margin:0 0 14px;">Hi <strong>{e(full_name or "Partner")}</strong>,</p>
+      <p style="margin:0 0 14px;">Your VORWIK PMS account for <strong>{e(hotel_label or "your hotel")}</strong> has been approved and provisioned.</p>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;background:#f7faf8;border:1px solid #dce7e1;border-radius:8px;margin-bottom:16px;">
+        <tr><td style="padding:8px 14px;color:#5a6b62;">Login Email</td><td style="padding:8px 14px;text-align:right;font-family:monospace;font-weight:600;">{e(to_email)}</td></tr>
+        <tr><td style="padding:8px 14px;color:#5a6b62;">Assigned Plan</td><td style="padding:8px 14px;text-align:right;font-weight:700;color:#066839;">{e(package_name)}</td></tr>
+        <tr><td style="padding:8px 14px;color:#5a6b62;">Plan Room Limit</td><td style="padding:8px 14px;text-align:right;font-family:monospace;">{e(room_limit_label)}</td></tr>
+      </table>
+      {pw_block}
+      <p style="margin:0 0 16px;font-size:13px;color:#3d4d44;">
+        On your first sign-in, VORWIK will automatically launch your <strong>Hotel Setup Wizard</strong> so you can configure your hotel profile, add rooms within your plan limit, and invite your team.
+      </p>
+      <div style="text-align:center;margin:20px 0 8px;">
+        <a href="{e(signin_url)}" style="display:inline-block;background:#066839;color:#ffffff;text-decoration:none;font-weight:600;padding:12px 24px;border-radius:6px;font-size:14px;">
+          Sign In &amp; Set Up Your Hotel →
+        </a>
+      </div>
+      <p style="margin:10px 0 0;font-size:11px;color:#5a6b62;word-break:break-all;">Direct Sign-In Link: {e(signin_url)}</p>
+    """
+    return await send_email(
+        to=to_email,
+        subject=f"Your VORWIK PMS Sign-In & Hotel Setup Link ({hotel_label or package_name})",
+        html_body=_shell(
+            "Your Hotel Workspace Is Ready",
+            f"{package_name} · First-Login Hotel Setup",
+            body,
+            "VORWIK PMS · After signing in with the email & password given by our team, you can configure your hotel and add rooms up to your plan limit.",
+        ),
+    )
