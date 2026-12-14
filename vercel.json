@@ -120,5 +120,11 @@
 
     { "source": "/health", "destination": "/api/health.py" },
     { "source": "/", "destination": "/api/health.py" }
+  ],
+  "crons": [
+    {
+      "path": "/api/v1/channels/sync-all",
+      "schedule": "0 0 * * *"
+    }
   ]
 }

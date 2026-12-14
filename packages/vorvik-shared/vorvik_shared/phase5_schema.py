@@ -34,6 +34,20 @@ PHASE5_DDL: tuple[str, ...] = (
         ADD COLUMN IF NOT EXISTS external_uid VARCHAR(255) NOT NULL DEFAULT ''
     """,
     "CREATE INDEX IF NOT EXISTS idx_room_blocks_channel ON prop.room_blocks (channel_connection_id) WHERE channel_connection_id IS NOT NULL",
+    """
+    DO $$
+    BEGIN
+        ALTER TABLE prop.room_blocks DROP CONSTRAINT IF EXISTS excl_room_blocks_no_overlap;
+        ALTER TABLE prop.room_blocks
+            ADD CONSTRAINT excl_room_blocks_no_overlap
+            EXCLUDE USING gist (
+                property_id WITH =,
+                room_number WITH =,
+                block_range WITH &&
+            ) WHERE (is_active = TRUE AND block_type = 'OOO');
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END$$
+    """,
 )
 
 
@@ -54,6 +68,11 @@ async def ensure_phase5_schema(session: AsyncSession) -> None:
                     AND EXISTS (
                         SELECT 1 FROM information_schema.columns
                         WHERE table_schema = 'prop' AND table_name = 'room_blocks' AND column_name = 'channel_connection_id'
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM pg_constraint
+                        WHERE conname = 'excl_room_blocks_no_overlap'
+                          AND pg_get_constraintdef(oid) ILIKE '%block_type%'
                     )
                 )
                 """

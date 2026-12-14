@@ -666,8 +666,8 @@ async def reinstate_reservation(
     row = (
         await session.execute(
             text(
-                "SELECT id, booking_status, property_id, room_number FROM res.reservations "
-                "WHERE organization_id = :org AND code = :code"
+                "SELECT id, booking_status, property_id, room_number, check_in_date, check_out_date "
+                "FROM res.reservations WHERE organization_id = :org AND code = :code FOR UPDATE"
             ),
             {"org": str(ctx.organization_id), "code": code.strip()},
         )
@@ -676,13 +676,54 @@ async def reinstate_reservation(
         raise HTTPException(status_code=404, detail="Reservation not found.")
 
     prev_status = row["booking_status"]
-    await session.execute(
-        text(
-            "UPDATE res.reservations SET booking_status = 'Confirmed', overview_status = 'Arriving' "
-            "WHERE id = :id AND organization_id = :org"
-        ),
-        {"id": str(row["id"]), "org": str(ctx.organization_id)},
-    )
+    if row["property_id"] and row["room_number"] and row["check_in_date"] and row["check_out_date"]:
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:lkey))"),
+            {"lkey": f"res:{row['property_id']}:{row['room_number']}"},
+        )
+        if prev_status in ("Cancelled", "Checked Out", "No-Show"):
+            blk_hit = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT block_type, start_date, end_date, reason
+                        FROM prop.room_blocks
+                        WHERE property_id = :pid AND room_number = :rn AND is_active = TRUE
+                          AND block_range && daterange(:ci, :co, '[)')
+                        LIMIT 1
+                        """
+                    ),
+                    {
+                        "pid": str(row["property_id"]),
+                        "rn": row["room_number"],
+                        "ci": row["check_in_date"],
+                        "co": row["check_out_date"],
+                    },
+                )
+            ).mappings().first()
+            if blk_hit:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Cannot reinstate {code.strip()}: room {row['room_number']} is blocked ({blk_hit['block_type']}) "
+                        f"from {blk_hit['start_date']} to {blk_hit['end_date']}: {blk_hit['reason']}"
+                    ),
+                )
+
+    try:
+        await session.execute(
+            text(
+                "UPDATE res.reservations SET booking_status = 'Confirmed', overview_status = 'Arriving' "
+                "WHERE id = :id AND organization_id = :org"
+            ),
+            {"id": str(row["id"]), "org": str(ctx.organization_id)},
+        )
+    except (IntegrityError, DBAPIError) as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot reinstate {code.strip()}: room {row['room_number']} already has an overlapping booking.",
+        ) from exc
 
     # If reverting an accidental check-in, release the physical room's Occupied status back to Reserved
     if prev_status == "Checked In" and row["room_number"]:

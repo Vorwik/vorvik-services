@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from urllib.parse import urljoin
 from uuid import UUID, uuid4
 
 import httpx
@@ -894,6 +895,8 @@ async def create_reservation(
         nights_val = body.nights or 2
         check_out = check_in + timedelta(days=nights_val)
 
+    await _sync_stale_property_channels(ctx.organization_id, prop_id)
+
     # 1. Enforce OOO / Maintenance / iCal room block collision check
     ooo_hit = (
         await session.execute(
@@ -1517,6 +1520,10 @@ async def update_reservation_nights(
     new_nights = max(1, row["nights"] + body.delta)
     new_co = row["check_in_date"] + timedelta(days=new_nights)
 
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:lkey))"),
+        {"lkey": f"res:{row['property_id']}:{row['room_number']}"},
+    )
     ooo_hit = (
         await session.execute(
             text(
@@ -1546,12 +1553,14 @@ async def update_reservation_nights(
             ),
             {"n": new_nights, "co": new_co, "ds": dates_short, "df": dates_full, "id": str(row["id"])},
         )
-    except IntegrityError as exc:
+    except (IntegrityError, DBAPIError) as exc:
         await session.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Cannot extend stay: room is booked for overlapping dates",
-        ) from exc
+        if _is_res_conflict_db_error(exc):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot extend stay: room is booked for overlapping dates",
+            ) from exc
+        raise
     await write_outbox_event(
         session,
         organization_id=ctx.organization_id,
@@ -1824,6 +1833,7 @@ async def public_hotel_availability(
     prop_id = str(prop["id"])
     org_id = str(prop["organization_id"])
     await require_feature(session, org_id, "direct_booking")
+    await _sync_stale_property_channels(org_id, prop_id)
     await set_tenant_rls_context(session, org_id)
 
     blocked_rows = (
@@ -2006,9 +2016,8 @@ async def public_direct_book(
     prop_id = str(prop["id"])
     org_id = str(prop["organization_id"])
     await require_feature(session, org_id, "direct_booking")
+    await _sync_stale_property_channels(org_id, prop_id)
     await set_tenant_rls_context(session, org_id)
-
-    endpoint_tag = f"POST:/api/v1/public/hotels/{prop['slug']}/book"
     if idempotency_key:
         cached = (
             await session.execute(
@@ -2517,8 +2526,10 @@ async def export_room_ical_feed(
 
     org_id = str(conn["organization_id"])
     prop_id = str(conn["property_id"])
+    conn_id = str(conn["id"])
     room_num = conn["room_number"]
     await set_tenant_rls_context(session, org_id)
+    await ensure_phase5_schema(session)
 
     cutoff = date.today() - timedelta(days=7)
     res_rows = (
@@ -2539,25 +2550,57 @@ async def export_room_ical_feed(
         )
     ).mappings().all()
 
-    # Export Maintenance OOO blocks too (deliberately exclude ICAL blocks to prevent echo loops)
-    ooo_rows = (
+    # Export OOO, other OTA channels' ICAL blocks (excluding THIS connection_id to prevent echo loops), & Stop-Sells
+    blk_rows = (
         await session.execute(
             text(
                 """
-                SELECT id, start_date, end_date
+                SELECT id, block_type, start_date, end_date
                 FROM prop.room_blocks
                 WHERE organization_id = :org
                   AND property_id = :pid
                   AND room_number = :rn
                   AND is_active = TRUE
-                  AND block_type = 'OOO'
+                  AND (
+                      block_type = 'OOO'
+                      OR (block_type = 'ICAL' AND (channel_connection_id IS NULL OR CAST(channel_connection_id AS text) <> :cid))
+                  )
                   AND end_date >= :cutoff
                 ORDER BY start_date ASC
                 """
             ),
-            {"org": org_id, "pid": prop_id, "rn": room_num, "cutoff": cutoff},
+            {"org": org_id, "pid": prop_id, "rn": room_num, "cid": conn_id, "cutoff": cutoff},
         )
     ).mappings().all()
+
+    stop_sell_dates: list[date] = []
+    rm_rt = (
+        await session.execute(
+            text(
+                """
+                SELECT room_type_id FROM prop.rooms
+                WHERE organization_id = :org AND property_id = :pid AND room_number = :rn
+                LIMIT 1
+                """
+            ),
+            {"org": org_id, "pid": prop_id, "rn": room_num},
+        )
+    ).first()
+    if rm_rt and rm_rt[0]:
+        ss_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT stay_date FROM prop.rate_restrictions
+                    WHERE organization_id = :org AND property_id = :pid
+                      AND room_type_id = :rtid AND is_stop_sell = TRUE AND stay_date >= :cutoff
+                    ORDER BY stay_date ASC
+                    """
+                ),
+                {"org": org_id, "pid": prop_id, "rtid": str(rm_rt[0]), "cutoff": cutoff},
+            )
+        ).all()
+        stop_sell_dates = [row[0] for row in ss_rows]
 
     events: list[ICalBlockEvent] = []
     for r in res_rows:
@@ -2569,13 +2612,44 @@ async def export_room_ical_feed(
                 summary="Reserved - VORWIK",
             )
         )
-    for b in ooo_rows:
+    for b in blk_rows:
+        prefix = "ooo" if b["block_type"] == "OOO" else "ext"
+        summary = (
+            "Not Available (Maintenance) - VORWIK"
+            if b["block_type"] == "OOO"
+            else "Not Available (Other Channel) - VORWIK"
+        )
         events.append(
             ICalBlockEvent(
-                uid=f"ooo-{b['id']}",
+                uid=f"{prefix}-{b['id']}",
                 start_date=b["start_date"],
                 end_date=b["end_date"],
-                summary="Not Available (Maintenance) - VORWIK",
+                summary=summary,
+            )
+        )
+    if stop_sell_dates:
+        seg_start = stop_sell_dates[0]
+        seg_prev = stop_sell_dates[0]
+        for sd in stop_sell_dates[1:]:
+            if sd == seg_prev + timedelta(days=1):
+                seg_prev = sd
+            else:
+                events.append(
+                    ICalBlockEvent(
+                        uid=f"stopsell-{room_num}-{seg_start.isoformat()}",
+                        start_date=seg_start,
+                        end_date=seg_prev + timedelta(days=1),
+                        summary="Not Available (Stop Sell) - VORWIK",
+                    )
+                )
+                seg_start = sd
+                seg_prev = sd
+        events.append(
+            ICalBlockEvent(
+                uid=f"stopsell-{room_num}-{seg_start.isoformat()}",
+                start_date=seg_start,
+                end_date=seg_prev + timedelta(days=1),
+                summary="Not Available (Stop Sell) - VORWIK",
             )
         )
 
@@ -2589,7 +2663,8 @@ async def export_room_ical_feed(
         media_type="text/calendar; charset=utf-8",
         headers={
             "Content-Disposition": f'inline; filename="vorwik-{room_num.replace(" ", "-")}.ics"',
-            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+            "Pragma": "no-cache",
         },
     )
 
@@ -2796,8 +2871,34 @@ async def delete_channel_connection(
     return {"deleted": True, "id": conn_id}
 
 
-async def _execute_channel_ical_sync(session: AsyncSession, conn: dict) -> dict:
+async def _fetch_verified_ical(url: str, *, timeout_seconds: float = 10.0) -> str:
+    """Fetch external .ics feed while re-validating every HTTP redirect target against SSRF."""
+    current = validate_ical_import_url(url)
+    headers = {
+        "User-Agent": "VORWIK-PMS-iCalSync/2.0 (+https://www.vorwik.com)",
+        "Accept": "text/calendar, text/plain, */*",
+    }
+    async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
+        for _ in range(5):
+            resp = await client.get(current, headers=headers)
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = (resp.headers.get("location") or "").strip()
+                if not loc:
+                    break
+                current = validate_ical_import_url(urljoin(current, loc))
+                continue
+            resp.raise_for_status()
+            if len(resp.content) > 5 * 1024 * 1024:
+                raise ValueError("Remote iCal feed exceeds 5 MB safety limit")
+            return resp.text
+    raise ValueError("Too many redirects while fetching external iCal feed")
+
+
+async def _execute_channel_ical_sync(
+    session: AsyncSession, conn: dict, *, timeout_seconds: float = 10.0
+) -> dict:
     """Fetch external .ics feed, replace channel's ICAL room_blocks cleanly, and detect collisions."""
+    await ensure_phase5_schema(session)
     conn_id = str(conn["id"])
     org_id = str(conn["organization_id"])
     prop_id = str(conn["property_id"])
@@ -2821,10 +2922,7 @@ async def _execute_channel_ical_sync(session: AsyncSession, conn: dict) -> dict:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     try:
-        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
-            resp = await client.get(safe_url, headers={"User-Agent": "VORWIK-PMS-iCalSync/2.0"})
-            resp.raise_for_status()
-            ics_text = resp.text
+        ics_text = await _fetch_verified_ical(safe_url, timeout_seconds=timeout_seconds)
         parsed_events = parse_ical_events(ics_text)
     except Exception as exc:
         err_msg = f"iCal fetch/parse failed: {str(exc)[:240]}"
@@ -2837,8 +2935,8 @@ async def _execute_channel_ical_sync(session: AsyncSession, conn: dict) -> dict:
         await session.commit()
         raise HTTPException(status_code=502, detail=err_msg) from exc
 
-    today = date.today()
-    future_events = [e for e in parsed_events if e.end_date > today]
+    cutoff_day = date.today() - timedelta(days=1)
+    future_events = [e for e in parsed_events if e.end_date > cutoff_day]
 
     # Replace previous blocks owned by this channel_connection_id (removes cancelled external OTA bookings cleanly)
     prev_deleted = (
@@ -2878,6 +2976,34 @@ async def _execute_channel_ical_sync(session: AsyncSession, conn: dict) -> dict:
                     "vorwikGuest": overlap["guest_name"],
                 }
             )
+        else:
+            other_blk = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT block_type, reason
+                        FROM prop.room_blocks
+                        WHERE organization_id = :org
+                          AND property_id = :pid
+                          AND room_number = :rn
+                          AND is_active = TRUE
+                          AND (channel_connection_id IS NULL OR CAST(channel_connection_id AS text) <> :cid)
+                          AND block_range && daterange(:sd, :ed, '[)')
+                        LIMIT 1
+                        """
+                    ),
+                    {"org": org_id, "pid": prop_id, "rn": room_num, "cid": conn_id, "sd": ev.start_date, "ed": ev.end_date},
+                )
+            ).mappings().first()
+            if other_blk:
+                collisions.append(
+                    {
+                        "externalUid": ev.uid,
+                        "externalDates": f"{ev.start_date.isoformat()} to {ev.end_date.isoformat()}",
+                        "vorwikReservationCode": f"{other_blk['block_type']}-BLOCK",
+                        "vorwikGuest": str(other_blk["reason"] or "Overlaps existing block")[:80],
+                    }
+                )
 
         try:
             async with session.begin_nested():
@@ -2908,7 +3034,7 @@ async def _execute_channel_ical_sync(session: AsyncSession, conn: dict) -> dict:
                     },
                 )
             imported += 1
-        except IntegrityError:
+        except (IntegrityError, DBAPIError):
             collisions.append(
                 {
                     "externalUid": ev.uid,
@@ -2933,6 +3059,17 @@ async def _execute_channel_ical_sync(session: AsyncSession, conn: dict) -> dict:
         ),
         {"st": sync_status, "cnt": imported, "cols": len(collisions), "cid": conn_id},
     )
+    if collisions:
+        await record_audit_log(
+            session,
+            organization_id=org_id,
+            actor_email="ical-sync@vorwik.com",
+            actor_role="System",
+            property_id=prop_id,
+            action="channel.ical_collision",
+            entity_ref=room_num,
+            metadata={"channel": conn["channel_name"], "collisions": collisions[:5]},
+        )
     return {
         "connectionId": conn_id,
         "roomNumber": room_num,
@@ -2943,6 +3080,39 @@ async def _execute_channel_ical_sync(session: AsyncSession, conn: dict) -> dict:
         "collisions": collisions,
         "syncedAt": datetime.now(timezone.utc).isoformat(),
     }
+
+
+async def _sync_stale_property_channels(org_id: str, prop_id: str, max_age_seconds: int = 180) -> None:
+    """Just-in-time background-style pull for stale OTA iCal feeds before booking/availability checks."""
+    rl = await check_rate_limit(f"ical:jit:{prop_id}", limit=1, window_seconds=max_age_seconds)
+    if not rl.allowed:
+        return
+    try:
+        async with AsyncSessionLocal() as s:
+            await set_tenant_rls_context(s, org_id)
+            stale_rows = (
+                await s.execute(
+                    text(
+                        """
+                        SELECT id, organization_id, property_id, room_number, channel_name, import_url
+                        FROM res.channel_connections
+                        WHERE organization_id = :org AND property_id = :pid
+                          AND is_active = TRUE AND provider_type = 'ical' AND import_url <> ''
+                          AND (last_synced_at IS NULL OR last_synced_at < NOW() - (:age || ' seconds')::interval)
+                        LIMIT 12
+                        """
+                    ),
+                    {"org": org_id, "pid": prop_id, "age": int(max_age_seconds)},
+                )
+            ).mappings().all()
+            for row in stale_rows:
+                try:
+                    await _execute_channel_ical_sync(s, dict(row), timeout_seconds=4.5)
+                    await s.commit()
+                except Exception:
+                    await s.rollback()
+    except Exception:
+        pass
 
 
 @app.post("/api/v1/channels/{conn_id}/sync")
@@ -2987,24 +3157,31 @@ async def sync_channel_connection(
     return result
 
 
-@app.post("/api/v1/channels/sync-all")
+@app.api_route("/api/v1/channels/sync-all", methods=["GET", "POST"])
 async def sync_all_channels(
     request: Request,
     x_cron_secret: str | None = Header(default=None, alias="X-Cron-Secret"),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Vercel Cron / batch iCal sync across active connections with import URLs."""
+    """Vercel Cron (GET Bearer CRON_SECRET) or manual batch iCal sync across active connections."""
     expected_secret = os.getenv("CRON_SECRET", "").strip()
-    authorized = bool(expected_secret and x_cron_secret and hmac.compare_digest(x_cron_secret, expected_secret))
+    auth_hdr = request.headers.get("Authorization", "")
+    bearer_tok = auth_hdr[7:].strip() if auth_hdr.startswith("Bearer ") else ""
+    authorized = bool(
+        expected_secret
+        and (
+            (x_cron_secret and hmac.compare_digest(x_cron_secret, expected_secret))
+            or (bearer_tok and hmac.compare_digest(bearer_tok, expected_secret))
+        )
+    )
     org_filter = None
 
     if not authorized:
         # Allow authenticated Owner/Manager JWT as fallback
-        auth_hdr = request.headers.get("Authorization", "")
-        if auth_hdr.startswith("Bearer "):
+        if bearer_tok:
             from vorvik_shared.security import decode_access_token
 
-            ctx = decode_access_token(auth_hdr[7:].strip())
+            ctx = decode_access_token(bearer_tok)
             if ctx.has_permission("rooms:manage"):
                 authorized = True
                 org_filter = ctx.organization_id

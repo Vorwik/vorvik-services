@@ -95,6 +95,7 @@ def parse_ical_events(ics_text: str) -> list[ICalBlockEvent]:
     cur_end: date | None = None
     cur_summary = ""
     cur_status = ""
+    cur_transp = ""
     seq_idx = 0
 
     for raw in raw_lines:
@@ -109,9 +110,11 @@ def parse_ical_events(ics_text: str) -> list[ICalBlockEvent]:
             cur_end = None
             cur_summary = ""
             cur_status = ""
+            cur_transp = ""
             continue
         if upper == "END:VEVENT":
-            if in_event and cur_start is not None and cur_status.upper() != "CANCELLED":
+            is_transparent = cur_transp.upper() == "TRANSPARENT"
+            if in_event and cur_start is not None and cur_status.upper() != "CANCELLED" and not is_transparent:
                 end_d = cur_end if (cur_end and cur_end > cur_start) else (cur_start + timedelta(days=1))
                 seq_idx += 1
                 uid = cur_uid or f"ical-{cur_start.isoformat()}-{end_d.isoformat()}-{seq_idx}"
@@ -138,9 +141,11 @@ def parse_ical_events(ics_text: str) -> list[ICalBlockEvent]:
         elif prop_name == "DTEND":
             cur_end = _parse_ics_date(val)
         elif prop_name == "SUMMARY":
-            cur_summary = val.replace("\\n", " ").replace("\\,", ",").replace("\\;", ";")
+            cur_summary = val.replace("\\n", " ").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\")
         elif prop_name == "STATUS":
             cur_status = val
+        elif prop_name == "TRANSP":
+            cur_transp = val
 
     return events
 
