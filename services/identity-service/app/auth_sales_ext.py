@@ -23,6 +23,7 @@ from vorvik_shared.database import get_db_session
 from vorvik_shared.email import send_auth_pin_email
 from vorvik_shared.entitlements import get_org_entitlements
 from vorvik_shared.phase13_auth_sales_schema import ensure_phase13_schema
+from vorvik_shared.phase15_iam_models import ensure_org_staff_policy, ensure_phase15_schema
 from vorvik_shared.security import (
     ROLE_PERMISSIONS,
     TenantContext,
@@ -541,10 +542,28 @@ async def setup_hotel_workspace(
             "svc_pct": body.service_charge_pct,
         },
     )
+    await ensure_phase15_schema(session)
     await session.execute(
         text("UPDATE iam.users SET properties_label = :pl WHERE id = :uid"),
         {"pl": body.hotel_name.strip(), "uid": str(ctx.user_id)},
     )
+    await session.execute(
+        text(
+            """
+            INSERT INTO iam.org_memberships (
+                organization_id, user_id, staff_code, role, properties_label, property_ids,
+                auth_mode, status, last_active, is_active
+            )
+            VALUES (
+                :org, :uid, 'ST-01', 'Owner', :pl, '["*"]'::jsonb,
+                'email', 'Active', 'Just now', TRUE
+            )
+            ON CONFLICT (organization_id, user_id) DO NOTHING
+            """
+        ),
+        {"org": org_id, "uid": str(ctx.user_id), "pl": body.hotel_name.strip()},
+    )
+    await ensure_org_staff_policy(session, org_id)
     await session.execute(
         text(
             """

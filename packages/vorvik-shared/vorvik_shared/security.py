@@ -32,6 +32,7 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
     "Administrator": {
         "org:manage",
         "property:manage",
+        "staff:read",
         "staff:manage",
         "rooms:manage",
         "rooms:read",
@@ -48,6 +49,18 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "frontdesk:override_dirty",
         "analytics:read",
         "audit:read",
+    },
+    "Executive Staff": {
+        "rooms:read",
+        "reservations:read",
+        "reservations:write",
+        "guests:read",
+        "guests:write",
+        "operations:manage",
+        "operations:front_desk",
+        "operations:housekeeping",
+        "billing:read",
+        "analytics:read",
     },
     "Manager": {
         "property:manage",
@@ -83,6 +96,14 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "rooms:read",
         "operations:housekeeping",
     },
+    "Kitchen / Chef": {
+        "billing:read",
+        "operations:manage",
+    },
+    "Maintenance": {
+        "rooms:read",
+        "operations:housekeeping",
+    },
     "Accountant": {
         "reservations:read",
         "billing:read",
@@ -92,6 +113,22 @@ ROLE_PERMISSIONS: dict[str, set[str]] = {
         "audit:read",
     },
 }
+
+# Granular admin privileges that Owners can delegate to Executive Staff (or any role)
+EXECUTIVE_PRIVILEGE_MAP: dict[str, list[str]] = {
+    "manage_staff": ["staff:read", "staff:manage"],
+    "manage_property_rates": ["property:manage", "rooms:manage"],
+    "finance_refund_audit": ["billing:write", "billing:refund", "audit:read", "analytics:read"],
+    "frontdesk_override": ["frontdesk:override_dirty"],
+}
+
+
+def resolve_privilege_permissions(privilege_keys: list[str] | tuple[str, ...] | None) -> list[str]:
+    perms: set[str] = set()
+    for key in privilege_keys or ():
+        for p in EXECUTIVE_PRIVILEGE_MAP.get(str(key), ()):
+            perms.add(p)
+    return sorted(perms)
 
 
 def hash_password(plain_password: str) -> str:
@@ -126,6 +163,7 @@ def create_access_token(
     organization_id: str,
     role: str,
     property_ids: list[str],
+    extra_permissions: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     settings = get_settings()
     now = datetime.now(timezone.utc)
@@ -136,6 +174,7 @@ def create_access_token(
         "org_id": organization_id,
         "role": role,
         "property_ids": property_ids,
+        "extra_permissions": sorted({str(p) for p in (extra_permissions or ()) if p}),
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=settings.access_token_expire_minutes)).timestamp()),
         "type": "access",
@@ -152,12 +191,13 @@ class TenantContext:
     role: str
     property_ids: list[str]
     active_property_id: str | None = None
+    extra_permissions: tuple[str, ...] = ()
 
     def has_permission(self, permission: str) -> bool:
         perms = ROLE_PERMISSIONS.get(self.role, set())
         if permission == "platform:superadmin":
             return self.role == "Superadmin"
-        return "*" in perms or permission in perms
+        return "*" in perms or permission in perms or permission in self.extra_permissions
 
     def assert_tenant_scope(self, target_org_id: str, target_property_id: str | None = None) -> None:
         """Enforce tenant and property isolation independently of frontend (IAM-04, IAM-06)."""
@@ -202,6 +242,7 @@ def decode_access_token(token: str) -> TenantContext:
         organization_id=str(data["org_id"]),
         role=str(data["role"]),
         property_ids=list(data.get("property_ids", [])),
+        extra_permissions=tuple(str(p) for p in (data.get("extra_permissions") or ())),
     )
 
 
@@ -236,6 +277,7 @@ async def require_auth(
         role=ctx.role,
         property_ids=ctx.property_ids,
         active_property_id=x_property_id,
+        extra_permissions=ctx.extra_permissions,
     )
 
 

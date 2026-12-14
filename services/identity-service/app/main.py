@@ -36,6 +36,7 @@ from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase6_schema import ensure_phase6_schema
 from vorvik_shared.phase13_auth_sales_schema import ensure_phase13_schema
 from vorvik_shared.phase12c_schema import ensure_phase12c_schema
+from vorvik_shared.phase15_iam_models import ensure_org_staff_policy, ensure_phase15_schema
 from vorvik_shared.security import (
     ROLE_PERMISSIONS,
     TenantContext,
@@ -46,6 +47,7 @@ from vorvik_shared.security import (
     require_auth,
     require_permission,
     require_superadmin,
+    resolve_privilege_permissions,
     verify_password,
 )
 
@@ -243,6 +245,15 @@ sys.modules["vorvik_identity_auth_sales_ext"] = _ext_mod
 _ext_spec.loader.exec_module(_ext_mod)
 app.include_router(_ext_mod.router)
 
+_iam_ext_spec = importlib.util.spec_from_file_location(
+    "vorvik_identity_iam_models_ext", Path(__file__).resolve().parent / "iam_models_ext.py"
+)
+assert _iam_ext_spec is not None and _iam_ext_spec.loader is not None
+_iam_ext_mod = importlib.util.module_from_spec(_iam_ext_spec)
+sys.modules["vorvik_identity_iam_models_ext"] = _iam_ext_mod
+_iam_ext_spec.loader.exec_module(_iam_ext_mod)
+app.include_router(_iam_ext_mod.router)
+
 _iam_schema_ready = False
 
 
@@ -291,15 +302,18 @@ class SignupHotelRequest(BaseModel):
 
 class InviteStaffRequest(BaseModel):
     name: str = Field(min_length=2, max_length=160)
-    email: EmailStr
+    email: str = ""
     role: str
     properties: str = "All Properties"
     property_ids: list[str] | None = None
+    authMode: str = Field(default="email", pattern="^(email|kiosk_pin)$")
+    kioskPin: str = Field(default="", max_length=6)
+    privilegeKeys: list[str] = Field(default_factory=list)
 
 
 class AcceptInviteRequest(BaseModel):
     token: str = Field(min_length=16, max_length=256)
-    password: str = Field(min_length=8, max_length=128)
+    password: str | None = Field(default=None, min_length=8, max_length=128)
     full_name: str | None = Field(default=None, min_length=2, max_length=160)
 
 
@@ -307,6 +321,7 @@ class UpdateRoleRequest(BaseModel):
     role: str
     properties: str = "All Properties"
     property_ids: list[str] | None = None
+    privilegeKeys: list[str] | None = None
 
 
 def _set_refresh_cookie(response: Response, raw_token: str) -> None:
@@ -340,6 +355,9 @@ def _user_payload(
     role: str,
     organization_id: str,
     property_ids: list[str],
+    extra_permissions: list[str] | tuple[str, ...] | None = None,
+    privilege_keys: list[str] | None = None,
+    staff_code: str | None = None,
 ) -> dict:
     return {
         "id": user_id,
@@ -348,7 +366,9 @@ def _user_payload(
         "role": role,
         "organization_id": organization_id,
         "property_ids": property_ids,
-        "permissions": _permissions_for_role(role),
+        "permissions": _iam_ext_mod.permissions_for_membership(role, extra_permissions),
+        "privilegeKeys": list(privilege_keys or []),
+        "staff_code": staff_code,
         "is_demo_sandbox": str(organization_id) == DEFAULT_ORG_ID,
     }
 
@@ -408,20 +428,31 @@ async def login(
         )
 
     await ensure_phase13_schema(session)
+    await ensure_phase15_schema(session)
     row = (
         await session.execute(
             text(
                 """
-                SELECT id, organization_id, full_name, email, password_hash, role, property_ids,
-                       is_active, COALESCE(email_verified, TRUE) AS email_verified
-                FROM iam.users WHERE email = :email
+                SELECT id, organization_id, code, full_name, email, password_hash, role, property_ids,
+                       is_active, COALESCE(email_verified, TRUE) AS email_verified,
+                       COALESCE(is_kiosk, FALSE) AS is_kiosk
+                FROM iam.users WHERE LOWER(email) = LOWER(:email)
                 """
             ),
             {"email": body.email.lower()},
         )
     ).mappings().first()
 
-    if not row or not verify_password(body.password, row["password_hash"]):
+    if not row:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+
+    if bool(row["is_kiosk"]):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This is a Staff Kiosk PIN profile. Switch to Staff Kiosk PIN login.",
+        )
+
+    if not verify_password(body.password, row["password_hash"]):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
     if not row["is_active"]:
@@ -443,11 +474,19 @@ async def login(
             detail="EMAIL_NOT_VERIFIED",
         )
 
+    membership = await _iam_ext_mod.resolve_active_membership(session, str(row["id"]))
+    active_org_id = str(membership["organization_id"]) if membership else str(row["organization_id"])
+    active_role = str(membership["role"]) if membership else str(row["role"])
+    prop_ids = list((membership["property_ids"] if membership else row["property_ids"]) or ["*"])
+    extra_perms = list(membership["extra_permissions"] or []) if membership else []
+    priv_keys = list(membership["privilege_keys"] or []) if membership else []
+    staff_code = str(membership["staff_code"]) if membership else str(row["code"])
+
     prop_count = int(
         (
             await session.execute(
                 text("SELECT COUNT(*) FROM prop.properties WHERE organization_id = :org"),
-                {"org": str(row["organization_id"])},
+                {"org": active_org_id},
             )
         ).scalar()
         or 0
@@ -458,8 +497,8 @@ async def login(
     await session.execute(
         text(
             """
-            INSERT INTO iam.refresh_sessions (user_id, family_id, token_hash, expires_at)
-            VALUES (:user_id, :family_id, :token_hash, :expires_at)
+            INSERT INTO iam.refresh_sessions (user_id, family_id, token_hash, expires_at, active_org_id)
+            VALUES (:user_id, :family_id, :token_hash, :expires_at, :active_org)
             """
         ),
         {
@@ -468,36 +507,48 @@ async def login(
             "token_hash": refresh_hash,
             "expires_at": datetime.now(timezone.utc)
             + timedelta(days=settings.refresh_token_expire_days),
+            "active_org": active_org_id,
         },
     )
     await session.execute(
         text("UPDATE iam.users SET last_active = 'Just now' WHERE id = :id"),
         {"id": str(row["id"])},
     )
+    await session.execute(
+        text(
+            "UPDATE iam.org_memberships SET last_active = 'Just now' WHERE user_id = :id AND organization_id = :org"
+        ),
+        {"id": str(row["id"]), "org": active_org_id},
+    )
+    memberships = await _iam_ext_mod.list_user_memberships(session, str(row["id"]))
     await session.commit()
 
-    prop_ids = list(row["property_ids"] or ["*"])
     access_token = create_access_token(
         user_id=str(row["id"]),
         email=row["email"],
         full_name=row["full_name"],
-        organization_id=str(row["organization_id"]),
-        role=row["role"],
+        organization_id=active_org_id,
+        role=active_role,
         property_ids=prop_ids,
+        extra_permissions=extra_perms,
     )
     _set_refresh_cookie(response, raw_refresh)
     return {
         "access_token": access_token,
         "token_type": "bearer",
-        "hasProperty": prop_count > 0 or row["role"] == "Superadmin",
-        "needsHotelSetup": prop_count == 0 and row["role"] != "Superadmin",
+        "hasProperty": prop_count > 0 or active_role == "Superadmin",
+        "needsHotelSetup": prop_count == 0 and active_role != "Superadmin",
+        "memberships": memberships,
         "user": _user_payload(
             user_id=str(row["id"]),
             email=row["email"],
             full_name=row["full_name"],
-            role=row["role"],
-            organization_id=str(row["organization_id"]),
+            role=active_role,
+            organization_id=active_org_id,
             property_ids=prop_ids,
+            extra_permissions=extra_perms,
+            privilege_keys=priv_keys,
+            staff_code=staff_code,
         ),
     }
 
@@ -509,14 +560,17 @@ async def accept_invite(
     response: Response,
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Consume a one-time staff invitation link, set Argon2id password, activate user, and sign in."""
+    """Consume a staff invitation link. Brand-new users set a password; existing VORWIK users join the hotel directly."""
+    await ensure_phase15_schema(session)
     token_hash = hashlib.sha256(body.token.strip().encode("utf-8")).hexdigest()
     rec = (
         await session.execute(
             text(
                 """
-                SELECT inv.id AS inv_id, inv.organization_id, inv.user_id, inv.expires_at, inv.accepted_at,
-                       u.email, u.full_name, u.role, u.property_ids, u.code
+                SELECT inv.id AS inv_id, inv.organization_id, inv.user_id, inv.role AS inv_role,
+                       inv.expires_at, inv.accepted_at,
+                       u.email, u.full_name, u.role AS user_role, u.property_ids, u.code,
+                       u.status AS user_status, COALESCE(u.email_verified, TRUE) AS email_verified
                 FROM iam.staff_invitations inv
                 JOIN iam.users u ON u.id = inv.user_id
                 WHERE inv.token_hash = :th
@@ -533,22 +587,92 @@ async def accept_invite(
     if rec["expires_at"] < datetime.now(timezone.utc):
         raise HTTPException(status_code=410, detail="Invitation link has expired")
 
+    already_registered = rec["user_status"] == "Active" and bool(rec["email_verified"])
     final_name = (body.full_name or rec["full_name"]).strip()
-    pw_hash = hash_password(body.password)
 
-    await session.execute(
-        text(
-            """
-            UPDATE iam.users
-            SET password_hash = :pw, full_name = :name, status = 'Active', is_active = TRUE, last_active = 'Just now'
-            WHERE id = :uid
-            """
-        ),
-        {"pw": pw_hash, "name": final_name, "uid": str(rec["user_id"])},
-    )
+    if not already_registered:
+        if not body.password or len(body.password) < 8:
+            raise HTTPException(
+                status_code=422,
+                detail="Please choose a password (at least 8 characters) to activate your account.",
+            )
+        pw_hash = hash_password(body.password)
+        await session.execute(
+            text(
+                """
+                UPDATE iam.users
+                SET password_hash = :pw, full_name = :name, status = 'Active',
+                    is_active = TRUE, email_verified = TRUE, last_active = 'Just now'
+                WHERE id = :uid
+                """
+            ),
+            {"pw": pw_hash, "name": final_name, "uid": str(rec["user_id"])},
+        )
+    elif body.full_name and body.full_name.strip():
+        await session.execute(
+            text("UPDATE iam.users SET full_name = :name, last_active = 'Just now' WHERE id = :uid"),
+            {"name": final_name, "uid": str(rec["user_id"])},
+        )
+
+    mem_row = (
+        await session.execute(
+            text(
+                """
+                UPDATE iam.org_memberships
+                SET status = 'Active', is_active = TRUE, last_active = 'Just now'
+                WHERE organization_id = :org AND user_id = :uid
+                RETURNING staff_code, role, privilege_keys, extra_permissions, property_ids
+                """
+            ),
+            {"org": str(rec["organization_id"]), "uid": str(rec["user_id"])},
+        )
+    ).mappings().first()
+
+    if not mem_row:
+        mem_row = (
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO iam.org_memberships (
+                        organization_id, user_id, staff_code, role, properties_label,
+                        property_ids, auth_mode, status, last_active, is_active
+                    )
+                    VALUES (:org, :uid, :code, :role, 'All Properties', CAST(:prop_ids AS jsonb), 'email', 'Active', 'Just now', TRUE)
+                    ON CONFLICT (organization_id, user_id) DO UPDATE
+                    SET status = 'Active', is_active = TRUE, last_active = 'Just now'
+                    RETURNING staff_code, role, privilege_keys, extra_permissions, property_ids
+                    """
+                ),
+                {
+                    "org": str(rec["organization_id"]),
+                    "uid": str(rec["user_id"]),
+                    "code": rec["code"],
+                    "role": rec["inv_role"],
+                    "prop_ids": __import__("json").dumps(list(rec["property_ids"] or ["*"])),
+                },
+            )
+        ).mappings().first()
+
     await session.execute(
         text("UPDATE iam.staff_invitations SET accepted_at = NOW() WHERE id = :id"),
         {"id": str(rec["inv_id"])},
+    )
+
+    active_org_id = str(rec["organization_id"])
+    active_role = str(mem_row["role"]) if mem_row else str(rec["inv_role"])
+    prop_ids = list((mem_row["property_ids"] if mem_row else rec["property_ids"]) or ["*"])
+    extra_perms = list(mem_row["extra_permissions"] or []) if mem_row else []
+    priv_keys = list(mem_row["privilege_keys"] or []) if mem_row else []
+    staff_code = str(mem_row["staff_code"]) if mem_row else str(rec["code"])
+
+    prop_count = int(
+        (
+            await session.execute(
+                text("SELECT COUNT(*) FROM prop.properties WHERE organization_id = :org"),
+                {"org": active_org_id},
+            )
+        ).scalar()
+        or 0
     )
 
     raw_refresh, refresh_hash = generate_refresh_token()
@@ -556,8 +680,8 @@ async def accept_invite(
     await session.execute(
         text(
             """
-            INSERT INTO iam.refresh_sessions (user_id, family_id, token_hash, expires_at)
-            VALUES (:user_id, :family_id, :token_hash, :expires_at)
+            INSERT INTO iam.refresh_sessions (user_id, family_id, token_hash, expires_at, active_org_id)
+            VALUES (:user_id, :family_id, :token_hash, :expires_at, :active_org)
             """
         ),
         {
@@ -566,6 +690,7 @@ async def accept_invite(
             "token_hash": refresh_hash,
             "expires_at": datetime.now(timezone.utc)
             + timedelta(days=settings.refresh_token_expire_days),
+            "active_org": active_org_id,
         },
     )
 
@@ -574,36 +699,42 @@ async def accept_invite(
         organization_id=rec["organization_id"],
         actor_id=rec["user_id"],
         actor_email=rec["email"],
-        actor_role=rec["role"],
+        actor_role=active_role,
         action="staff.invite_accepted",
-        entity_ref=rec["code"],
-        metadata={"email": rec["email"], "role": rec["role"]},
+        entity_ref=staff_code,
+        metadata={"email": rec["email"], "role": active_role, "alreadyRegistered": already_registered},
         ip_address=_client_ip(request),
     )
+    memberships = await _iam_ext_mod.list_user_memberships(session, str(rec["user_id"]))
     await session.commit()
 
-    prop_ids = list(rec["property_ids"] or ["*"])
     access_token = create_access_token(
         user_id=str(rec["user_id"]),
         email=rec["email"],
         full_name=final_name,
-        organization_id=str(rec["organization_id"]),
-        role=rec["role"],
+        organization_id=active_org_id,
+        role=active_role,
         property_ids=prop_ids,
+        extra_permissions=extra_perms,
     )
     _set_refresh_cookie(response, raw_refresh)
     return {
         "access_token": access_token,
         "token_type": "bearer",
-        "hasProperty": prop_count > 0 or row["role"] == "Superadmin",
-        "needsHotelSetup": prop_count == 0 and row["role"] != "Superadmin",
+        "hasProperty": prop_count > 0 or active_role == "Superadmin",
+        "needsHotelSetup": prop_count == 0 and active_role != "Superadmin",
+        "alreadyRegistered": already_registered,
+        "memberships": memberships,
         "user": _user_payload(
             user_id=str(rec["user_id"]),
             email=rec["email"],
             full_name=final_name,
-            role=rec["role"],
-            organization_id=str(rec["organization_id"]),
+            role=active_role,
+            organization_id=active_org_id,
             property_ids=prop_ids,
+            extra_permissions=extra_perms,
+            privilege_keys=priv_keys,
+            staff_code=staff_code,
         ),
     }
 
@@ -617,13 +748,14 @@ async def refresh_session(
     if not vorvik_refresh_token:
         raise HTTPException(status_code=401, detail="Missing refresh cookie")
 
+    await ensure_phase15_schema(session)
     token_hash = hash_refresh_token(vorvik_refresh_token)
     rec = (
         await session.execute(
             text(
                 """
-                SELECT rs.id, rs.user_id, rs.family_id, rs.expires_at, rs.revoked_at,
-                       u.organization_id, u.full_name, u.email, u.role, u.property_ids, u.is_active
+                SELECT rs.id, rs.user_id, rs.family_id, rs.expires_at, rs.revoked_at, rs.active_org_id,
+                       u.organization_id, u.code, u.full_name, u.email, u.role, u.property_ids, u.is_active
                 FROM iam.refresh_sessions rs
                 JOIN iam.users u ON u.id = rs.user_id
                 WHERE rs.token_hash = :token_hash
@@ -648,6 +780,15 @@ async def refresh_session(
     if rec["expires_at"] < datetime.now(timezone.utc) or not rec["is_active"]:
         raise HTTPException(status_code=401, detail="Refresh session expired or inactive")
 
+    preferred_org = str(rec["active_org_id"]) if rec.get("active_org_id") else None
+    membership = await _iam_ext_mod.resolve_active_membership(session, str(rec["user_id"]), preferred_org_id=preferred_org)
+    active_org_id = str(membership["organization_id"]) if membership else str(rec["organization_id"])
+    active_role = str(membership["role"]) if membership else str(rec["role"])
+    prop_ids = list((membership["property_ids"] if membership else rec["property_ids"]) or ["*"])
+    extra_perms = list(membership["extra_permissions"] or []) if membership else []
+    priv_keys = list(membership["privilege_keys"] or []) if membership else []
+    staff_code = str(membership["staff_code"]) if membership else str(rec["code"])
+
     new_raw, new_hash = generate_refresh_token()
     settings = get_settings()
     await session.execute(
@@ -657,8 +798,8 @@ async def refresh_session(
     await session.execute(
         text(
             """
-            INSERT INTO iam.refresh_sessions (user_id, family_id, token_hash, expires_at)
-            VALUES (:user_id, :family_id, :token_hash, :expires_at)
+            INSERT INTO iam.refresh_sessions (user_id, family_id, token_hash, expires_at, active_org_id)
+            VALUES (:user_id, :family_id, :token_hash, :expires_at, :active_org)
             """
         ),
         {
@@ -667,30 +808,36 @@ async def refresh_session(
             "token_hash": new_hash,
             "expires_at": datetime.now(timezone.utc)
             + timedelta(days=settings.refresh_token_expire_days),
+            "active_org": active_org_id,
         },
     )
+    memberships = await _iam_ext_mod.list_user_memberships(session, str(rec["user_id"]))
     await session.commit()
 
-    prop_ids = list(rec["property_ids"] or ["*"])
     access_token = create_access_token(
         user_id=str(rec["user_id"]),
         email=rec["email"],
         full_name=rec["full_name"],
-        organization_id=str(rec["organization_id"]),
-        role=rec["role"],
+        organization_id=active_org_id,
+        role=active_role,
         property_ids=prop_ids,
+        extra_permissions=extra_perms,
     )
     _set_refresh_cookie(response, new_raw)
     return {
         "access_token": access_token,
         "token_type": "bearer",
+        "memberships": memberships,
         "user": _user_payload(
             user_id=str(rec["user_id"]),
             email=rec["email"],
             full_name=rec["full_name"],
-            role=rec["role"],
-            organization_id=str(rec["organization_id"]),
+            role=active_role,
+            organization_id=active_org_id,
             property_ids=prop_ids,
+            extra_permissions=extra_perms,
+            privilege_keys=priv_keys,
+            staff_code=staff_code,
         ),
     }
 
@@ -717,7 +864,10 @@ async def me(
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
+    await ensure_phase15_schema(session)
     entitlements = await get_org_entitlements(session, ctx.organization_id)
+    memberships = await _iam_ext_mod.list_user_memberships(session, str(ctx.user_id))
+    active_mem = next((m for m in memberships if m["organizationId"] == str(ctx.organization_id)), None)
     return {
         "user_id": ctx.user_id,
         "email": ctx.email,
@@ -725,7 +875,10 @@ async def me(
         "organization_id": ctx.organization_id,
         "role": ctx.role,
         "property_ids": ctx.property_ids,
-        "permissions": _permissions_for_role(ctx.role),
+        "permissions": _iam_ext_mod.permissions_for_membership(ctx.role, ctx.extra_permissions),
+        "privilegeKeys": active_mem["privilegeKeys"] if active_mem else [],
+        "staff_code": active_mem["staffCode"] if active_mem else None,
+        "memberships": memberships,
         "is_demo_sandbox": str(ctx.organization_id) == DEFAULT_ORG_ID,
         "is_superadmin": ctx.role == "Superadmin",
         "entitlements": entitlements,
@@ -737,14 +890,18 @@ async def list_staff(
     ctx: TenantContext = Depends(require_permission("staff:read")),
     session: AsyncSession = Depends(get_db_session),
 ):
+    await ensure_phase15_schema(session)
     rows = (
         await session.execute(
             text(
                 """
-                SELECT code, full_name, email, role, properties_label, property_ids, last_active, status, is_active
-                FROM iam.users
-                WHERE organization_id = :org_id
-                ORDER BY code ASC
+                SELECT m.staff_code, u.full_name, u.email, COALESCE(u.is_kiosk, FALSE) AS is_kiosk,
+                       m.role, m.properties_label, m.property_ids, m.auth_mode,
+                       m.privilege_keys, m.last_active, m.status, m.is_active
+                FROM iam.org_memberships m
+                JOIN iam.users u ON u.id = m.user_id
+                WHERE m.organization_id = :org_id
+                ORDER BY m.staff_code ASC
                 """
             ),
             {"org_id": ctx.organization_id},
@@ -752,10 +909,14 @@ async def list_staff(
     ).mappings().all()
     return [
         {
-            "id": r["code"],
+            "id": r["staff_code"],
+            "staffCode": r["staff_code"],
             "name": r["full_name"],
-            "email": r["email"],
+            "email": "" if bool(r["is_kiosk"]) else r["email"],
+            "isKiosk": bool(r["is_kiosk"]),
+            "authMode": r["auth_mode"] or "email",
             "role": r["role"],
+            "privilegeKeys": list(r["privilege_keys"] or []),
             "properties": r["properties_label"],
             "propertyIds": list(r["property_ids"] or ["*"]),
             "lastActive": r["last_active"],
@@ -773,56 +934,248 @@ async def invite_staff(
     ctx: TenantContext = Depends(require_permission("staff:manage")),
     session: AsyncSession = Depends(get_db_session),
 ):
-    if body.role not in ROLE_PERMISSIONS:
+    await ensure_phase15_schema(session)
+    if body.role not in ROLE_PERMISSIONS or body.role == "Superadmin":
         raise HTTPException(status_code=422, detail=f"Unsupported role: {body.role}")
-    if body.role == "Owner" and ctx.role != "Owner":
-        raise HTTPException(status_code=403, detail="Only Owners can invite another Owner")
+    if body.role in {"Owner", "Administrator"} and ctx.role != "Owner":
+        raise HTTPException(status_code=403, detail="Only Owners can assign Owner or Administrator roles")
+    if body.privilegeKeys and ctx.role != "Owner":
+        raise HTTPException(status_code=403, detail="Only the hotel Owner can grant Executive/Admin privileges")
 
-    email = body.email.lower().strip()
-    dup = await session.execute(text("SELECT id FROM iam.users WHERE email = :email"), {"email": email})
-    if dup.first():
-        raise HTTPException(status_code=409, detail="A user with this email already exists")
+    pol = await ensure_org_staff_policy(session, str(ctx.organization_id))
 
-    count_res = await session.execute(
-        text("SELECT COUNT(*) FROM iam.users WHERE organization_id = :org_id"),
-        {"org_id": ctx.organization_id},
-    )
-    total_staff = int(count_res.scalar() or 0)
     active_staff_res = await session.execute(
-        text("SELECT COUNT(*) FROM iam.users WHERE organization_id = :org_id AND is_active = TRUE"),
+        text("SELECT COUNT(*) FROM iam.org_memberships WHERE organization_id = :org_id AND is_active = TRUE"),
         {"org_id": ctx.organization_id},
     )
     active_staff = int(active_staff_res.scalar() or 0)
     await require_quota(session, ctx.organization_id, quota_key="maxStaff", current_count=active_staff, increment=1)
 
-    code = f"ST-{total_staff + 1:02d}"
-    user_id = str(uuid4())
-    temp_hash = hash_password(secrets.token_urlsafe(32))
+    total_staff_res = await session.execute(
+        text("SELECT COUNT(*) FROM iam.org_memberships WHERE organization_id = :org_id"),
+        {"org_id": ctx.organization_id},
+    )
+    next_num = int(total_staff_res.scalar() or 0) + 1
     prop_ids = body.property_ids if body.property_ids else ["*"]
+    extra_perms = sorted(resolve_privilege_permissions(body.privilegeKeys))
+
+    # --- Model 2: No-Email Frontline Staff Kiosk PIN ---
+    if body.authMode == "kiosk_pin":
+        if not bool(pol["allow_kiosk_pin"]):
+            raise HTTPException(
+                status_code=403,
+                detail="Staff Kiosk PIN onboarding is disabled by the Owner in Staff Policies.",
+            )
+        raw_pin = body.kioskPin.strip()
+        if raw_pin:
+            if not re.fullmatch(r"\d{4,6}", raw_pin):
+                raise HTTPException(status_code=422, detail="Kiosk PIN must be 4 to 6 digits.")
+            kiosk_pin = raw_pin
+        else:
+            kiosk_pin = f"{secrets.randbelow(9000) + 1000}"
+
+        code = f"KP-{next_num:02d}"
+        user_id = str(uuid4())
+        internal_email = f"kiosk.{str(ctx.organization_id)[:8]}.{code.lower()}.{secrets.token_hex(3)}@kiosk.vorwik.internal"
+        pin_hash = hash_password(kiosk_pin)
+
+        await session.execute(
+            text(
+                """
+                INSERT INTO iam.users (
+                    id, organization_id, code, full_name, email, password_hash,
+                    role, properties_label, property_ids, last_active, status, is_active,
+                    email_verified, is_kiosk
+                )
+                VALUES (
+                    :id, :org_id, :code, :name, :email, :pw_hash,
+                    :role, :props, CAST(:prop_ids AS jsonb), 'Kiosk Ready', 'Active', TRUE,
+                    TRUE, TRUE
+                )
+                """
+            ),
+            {
+                "id": user_id,
+                "org_id": ctx.organization_id,
+                "code": code,
+                "name": body.name.strip(),
+                "email": internal_email,
+                "pw_hash": pin_hash,
+                "role": body.role,
+                "props": body.properties,
+                "prop_ids": __import__("json").dumps(prop_ids),
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO iam.org_memberships (
+                    organization_id, user_id, staff_code, role, privilege_keys, extra_permissions,
+                    properties_label, property_ids, auth_mode, kiosk_pin_hash, status, last_active, is_active, invited_by
+                )
+                VALUES (
+                    :org_id, :uid, :code, :role, CAST(:priv AS jsonb), CAST(:extra AS jsonb),
+                    :props, CAST(:prop_ids AS jsonb), 'kiosk_pin', :pin_hash, 'Active', 'Kiosk Ready', TRUE, :by
+                )
+                """
+            ),
+            {
+                "org_id": ctx.organization_id,
+                "uid": user_id,
+                "code": code,
+                "role": body.role,
+                "priv": __import__("json").dumps(body.privilegeKeys),
+                "extra": __import__("json").dumps(extra_perms),
+                "props": body.properties,
+                "prop_ids": __import__("json").dumps(prop_ids),
+                "pin_hash": pin_hash,
+                "by": ctx.user_id,
+            },
+        )
+
+        await record_audit_log(
+            session,
+            organization_id=ctx.organization_id,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_role=ctx.role,
+            action="staff.kiosk_created",
+            entity_ref=code,
+            metadata={"role": body.role, "name": body.name.strip(), "privilegeKeys": body.privilegeKeys},
+            ip_address=_client_ip(request),
+        )
+        await write_outbox_event(
+            session,
+            organization_id=ctx.organization_id,
+            property_id=None,
+            aggregate_type="staff",
+            aggregate_id=UUID(user_id),
+            event_type="staff.kiosk_created",
+            payload={"code": code, "role": body.role},
+        )
+        await session.commit()
+        return {
+            "id": code,
+            "staffCode": code,
+            "name": body.name.strip(),
+            "email": "",
+            "isKiosk": True,
+            "authMode": "kiosk_pin",
+            "kioskPin": kiosk_pin,
+            "hotelAccessCode": pol["hotel_access_code"],
+            "role": body.role,
+            "privilegeKeys": body.privilegeKeys,
+            "properties": body.properties,
+            "propertyIds": prop_ids,
+            "lastActive": "Kiosk Ready",
+            "status": "Active",
+            "isActive": True,
+        }
+
+    # --- Model 1: Global Person Account + Multi-Hotel Membership ---
+    if not bool(pol["allow_email_invites"]):
+        raise HTTPException(
+            status_code=403,
+            detail="Email invite onboarding is disabled by the Owner in Staff Policies.",
+        )
+    email = body.email.lower().strip()
+    if "@" not in email or "." not in email.split("@")[-1]:
+        raise HTTPException(status_code=422, detail="A valid email address is required for Email Invite mode.")
+
+    existing = (
+        await session.execute(
+            text(
+                "SELECT id, full_name, status, COALESCE(is_kiosk, FALSE) AS is_kiosk FROM iam.users WHERE LOWER(email) = LOWER(:email)"
+            ),
+            {"email": email},
+        )
+    ).mappings().first()
+
+    code = f"ST-{next_num:02d}"
+    already_registered = False
+
+    if existing:
+        if bool(existing["is_kiosk"]):
+            raise HTTPException(status_code=409, detail="This identifier belongs to a Kiosk-only staff profile.")
+        user_id = str(existing["id"])
+        dup_mem = await session.execute(
+            text(
+                """
+                SELECT id FROM iam.org_memberships
+                WHERE organization_id = :org AND user_id = :uid AND status <> 'Deactivated'
+                """
+            ),
+            {"org": ctx.organization_id, "uid": user_id},
+        )
+        if dup_mem.first():
+            raise HTTPException(status_code=409, detail="This person is already a member of this hotel workspace.")
+        already_registered = existing["status"] == "Active"
+        display_name = body.name.strip() or existing["full_name"]
+    else:
+        user_id = str(uuid4())
+        temp_hash = hash_password(secrets.token_urlsafe(32))
+        display_name = body.name.strip()
+        await session.execute(
+            text(
+                """
+                INSERT INTO iam.users (
+                    id, organization_id, code, full_name, email, password_hash,
+                    role, properties_label, property_ids, last_active, status, is_active,
+                    email_verified, is_kiosk
+                )
+                VALUES (
+                    :id, :org_id, :code, :name, :email, :pw_hash,
+                    :role, :props, CAST(:prop_ids AS jsonb), 'Invited', 'Invited', TRUE,
+                    FALSE, FALSE
+                )
+                """
+            ),
+            {
+                "id": user_id,
+                "org_id": ctx.organization_id,
+                "code": code,
+                "name": display_name,
+                "email": email,
+                "pw_hash": temp_hash,
+                "role": body.role,
+                "props": body.properties,
+                "prop_ids": __import__("json").dumps(prop_ids),
+            },
+        )
 
     await session.execute(
         text(
             """
-            INSERT INTO iam.users (
-                id, organization_id, code, full_name, email, password_hash,
-                role, properties_label, property_ids, last_active, status, is_active
+            INSERT INTO iam.org_memberships (
+                organization_id, user_id, staff_code, role, privilege_keys, extra_permissions,
+                properties_label, property_ids, auth_mode, status, last_active, is_active, invited_by
             )
             VALUES (
-                :id, :org_id, :code, :name, :email, :pw_hash,
-                :role, :props, CAST(:prop_ids AS jsonb), 'Invited', 'Invited', TRUE
+                :org_id, :uid, :code, :role, CAST(:priv AS jsonb), CAST(:extra AS jsonb),
+                :props, CAST(:prop_ids AS jsonb), 'email', 'Invited', 'Invited', TRUE, :by
             )
+            ON CONFLICT (organization_id, user_id) DO UPDATE
+            SET staff_code = EXCLUDED.staff_code,
+                role = EXCLUDED.role,
+                privilege_keys = EXCLUDED.privilege_keys,
+                extra_permissions = EXCLUDED.extra_permissions,
+                properties_label = EXCLUDED.properties_label,
+                property_ids = EXCLUDED.property_ids,
+                status = 'Invited',
+                last_active = 'Invited',
+                is_active = TRUE
             """
         ),
         {
-            "id": user_id,
             "org_id": ctx.organization_id,
+            "uid": user_id,
             "code": code,
-            "name": body.name.strip(),
-            "email": email,
-            "pw_hash": temp_hash,
             "role": body.role,
+            "priv": __import__("json").dumps(body.privilegeKeys),
+            "extra": __import__("json").dumps(extra_perms),
             "props": body.properties,
             "prop_ids": __import__("json").dumps(prop_ids),
+            "by": ctx.user_id,
         },
     )
 
@@ -858,7 +1211,13 @@ async def invite_staff(
         actor_role=ctx.role,
         action="staff.invited",
         entity_ref=code,
-        metadata={"role": body.role, "email": email, "properties": body.properties},
+        metadata={
+            "role": body.role,
+            "email": email,
+            "properties": body.properties,
+            "alreadyRegistered": already_registered,
+            "privilegeKeys": body.privilegeKeys,
+        },
         ip_address=_client_ip(request),
     )
     await write_outbox_event(
@@ -868,7 +1227,7 @@ async def invite_staff(
         aggregate_type="staff",
         aggregate_id=UUID(user_id),
         event_type="staff.invited",
-        payload={"code": code, "role": body.role, "email": email},
+        payload={"code": code, "role": body.role, "email": email, "alreadyRegistered": already_registered},
     )
     await session.commit()
 
@@ -888,7 +1247,7 @@ async def invite_staff(
     invite_url = f"{PUBLIC_SITE_URL}/accept-invite?token={raw_token}"
     email_delivery = await send_staff_invitation_email(
         to_email=email,
-        full_name=body.name.strip(),
+        full_name=display_name,
         role=body.role,
         organization_name=org_name,
         invited_by_email=ctx.email,
@@ -896,9 +1255,14 @@ async def invite_staff(
     )
     return {
         "id": code,
-        "name": body.name.strip(),
+        "staffCode": code,
+        "name": display_name,
         "email": email,
+        "isKiosk": False,
+        "authMode": "email",
+        "alreadyRegistered": already_registered,
         "role": body.role,
+        "privilegeKeys": body.privilegeKeys,
         "properties": body.properties,
         "propertyIds": prop_ids,
         "lastActive": "Invited",
@@ -919,27 +1283,43 @@ async def update_staff_role(
     ctx: TenantContext = Depends(require_permission("staff:manage")),
     session: AsyncSession = Depends(get_db_session),
 ):
-    if body.role not in ROLE_PERMISSIONS:
+    await ensure_phase15_schema(session)
+    if body.role not in ROLE_PERMISSIONS or body.role == "Superadmin":
         raise HTTPException(status_code=422, detail=f"Unsupported role: {body.role}")
-    if body.role == "Owner" and ctx.role != "Owner":
-        raise HTTPException(status_code=403, detail="Only Owners can promote to Owner")
+    if body.role in {"Owner", "Administrator"} and ctx.role != "Owner":
+        raise HTTPException(status_code=403, detail="Only Owners can promote to Owner or Administrator")
+    if body.privilegeKeys is not None and ctx.role != "Owner":
+        raise HTTPException(status_code=403, detail="Only the hotel Owner can change Executive/Admin privileges")
+
+    extra_json = None
+    priv_json = None
+    if body.privilegeKeys is not None:
+        priv_json = __import__("json").dumps(body.privilegeKeys)
+        extra_json = __import__("json").dumps(sorted(resolve_privilege_permissions(body.privilegeKeys)))
 
     row = (
         await session.execute(
             text(
                 """
-                UPDATE iam.users
+                UPDATE iam.org_memberships m
                 SET role = :role,
                     properties_label = :props,
-                    property_ids = COALESCE(CAST(:prop_ids AS jsonb), property_ids)
-                WHERE organization_id = :org_id AND code = :code
-                RETURNING id, code, full_name, email, role, properties_label, property_ids, last_active, status, is_active
+                    property_ids = COALESCE(CAST(:prop_ids AS jsonb), m.property_ids),
+                    privilege_keys = COALESCE(CAST(:priv AS jsonb), m.privilege_keys),
+                    extra_permissions = COALESCE(CAST(:extra AS jsonb), m.extra_permissions)
+                FROM iam.users u
+                WHERE m.user_id = u.id AND m.organization_id = :org_id AND m.staff_code = :code
+                RETURNING m.user_id, m.staff_code, u.full_name, u.email, COALESCE(u.is_kiosk, FALSE) AS is_kiosk,
+                          m.role, m.properties_label, m.property_ids, m.auth_mode, m.privilege_keys,
+                          m.last_active, m.status, m.is_active
                 """
             ),
             {
                 "role": body.role,
                 "props": body.properties,
                 "prop_ids": __import__("json").dumps(body.property_ids) if body.property_ids else None,
+                "priv": priv_json,
+                "extra": extra_json,
                 "org_id": ctx.organization_id,
                 "code": code,
             },
@@ -949,6 +1329,17 @@ async def update_staff_role(
     if not row:
         raise HTTPException(status_code=404, detail="Staff member not found")
 
+    await session.execute(
+        text(
+            """
+            UPDATE iam.users
+            SET role = :role, properties_label = :props
+            WHERE id = :uid AND organization_id = :org_id
+            """
+        ),
+        {"role": body.role, "props": body.properties, "uid": str(row["user_id"]), "org_id": ctx.organization_id},
+    )
+
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
@@ -957,15 +1348,23 @@ async def update_staff_role(
         actor_role=ctx.role,
         action="staff.role_changed",
         entity_ref=code,
-        metadata={"new_role": body.role, "properties": body.properties},
+        metadata={
+            "new_role": body.role,
+            "properties": body.properties,
+            "privilegeKeys": list(row["privilege_keys"] or []),
+        },
         ip_address=_client_ip(request),
     )
     await session.commit()
     return {
-        "id": row["code"],
+        "id": row["staff_code"],
+        "staffCode": row["staff_code"],
         "name": row["full_name"],
-        "email": row["email"],
+        "email": "" if bool(row["is_kiosk"]) else row["email"],
+        "isKiosk": bool(row["is_kiosk"]),
+        "authMode": row["auth_mode"] or "email",
         "role": row["role"],
+        "privilegeKeys": list(row["privilege_keys"] or []),
         "properties": row["properties_label"],
         "propertyIds": list(row["property_ids"] or ["*"]),
         "lastActive": row["last_active"],
@@ -981,14 +1380,19 @@ async def deactivate_staff(
     ctx: TenantContext = Depends(require_permission("staff:manage")),
     session: AsyncSession = Depends(get_db_session),
 ):
+    await ensure_phase15_schema(session)
     row = (
         await session.execute(
             text(
                 """
-                UPDATE iam.users
+                UPDATE iam.org_memberships m
                 SET is_active = FALSE, status = 'Deactivated'
-                WHERE organization_id = :org_id AND code = :code AND id <> :actor_id
-                RETURNING id, code, email, role
+                FROM iam.users u
+                WHERE m.user_id = u.id
+                  AND m.organization_id = :org_id
+                  AND m.staff_code = :code
+                  AND m.user_id <> :actor_id
+                RETURNING m.user_id, m.staff_code, u.email, COALESCE(u.is_kiosk, FALSE) AS is_kiosk, m.role
                 """
             ),
             {"org_id": ctx.organization_id, "code": code, "actor_id": ctx.user_id},
@@ -998,9 +1402,32 @@ async def deactivate_staff(
     if not row:
         raise HTTPException(status_code=404, detail="Staff member not found (or cannot deactivate yourself)")
 
+    remaining_active = int(
+        (
+            await session.execute(
+                text(
+                    "SELECT COUNT(*) FROM iam.org_memberships WHERE user_id = :uid AND is_active = TRUE"
+                ),
+                {"uid": str(row["user_id"])},
+            )
+        ).scalar()
+        or 0
+    )
+    if remaining_active == 0 or bool(row["is_kiosk"]):
+        await session.execute(
+            text("UPDATE iam.users SET is_active = FALSE, status = 'Deactivated' WHERE id = :uid"),
+            {"uid": str(row["user_id"])},
+        )
+
     await session.execute(
-        text("UPDATE iam.refresh_sessions SET revoked_at = NOW() WHERE user_id = :uid AND revoked_at IS NULL"),
-        {"uid": str(row["id"])},
+        text(
+            """
+            UPDATE iam.refresh_sessions
+            SET revoked_at = NOW()
+            WHERE user_id = :uid AND revoked_at IS NULL AND (active_org_id = :org_id OR active_org_id IS NULL)
+            """
+        ),
+        {"uid": str(row["user_id"]), "org_id": ctx.organization_id},
     )
     await record_audit_log(
         session,
@@ -1010,7 +1437,7 @@ async def deactivate_staff(
         actor_role=ctx.role,
         action="staff.deactivated",
         entity_ref=code,
-        metadata={"email": row["email"], "role": row["role"]},
+        metadata={"email": "" if bool(row["is_kiosk"]) else row["email"], "role": row["role"]},
         ip_address=_client_ip(request),
     )
     await session.commit()
