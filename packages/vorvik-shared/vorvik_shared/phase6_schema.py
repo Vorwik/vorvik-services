@@ -189,23 +189,12 @@ PHASE6_DDL: tuple[str, ...] = (
         is_public = EXCLUDED.is_public,
         sort_order = EXCLUDED.sort_order
     """,
-    # Seed Alder House interactive demo org on Enterprise Active
-    """
-    INSERT INTO iam.org_subscriptions (organization_id, package_code, status, billing_notes)
-    VALUES (
-        '11111111-1111-1111-1111-111111111111',
-        'enterprise',
-        'Active',
-        'Official VORWIK Interactive Sandbox Demo'
-    )
-    ON CONFLICT (organization_id) DO NOTHING
-    """,
-    # Ensure primary platform admin & owner account (scriptspectra@gmail.com) defaults to Collection / Enterprise Active
+    # Ensure primary owner account (scriptspectra@gmail.com) defaults to Collection / Enterprise Active
     """
     INSERT INTO iam.org_subscriptions (organization_id, package_code, status, billing_notes, updated_by)
-    SELECT DISTINCT u.organization_id, 'enterprise', 'Active', 'Default Admin / Owner Collection Enterprise Plan', 'system'
+    SELECT DISTINCT u.organization_id, 'enterprise', 'Active', 'Default Owner Collection Enterprise Plan', 'system'
     FROM iam.users u
-    WHERE LOWER(u.email) IN ('scriptspectra@gmail.com', 'superadmin@vorwik.com')
+    WHERE LOWER(u.email) = 'scriptspectra@gmail.com'
     ON CONFLICT (organization_id) DO UPDATE SET
         package_code = 'enterprise',
         status = 'Active',

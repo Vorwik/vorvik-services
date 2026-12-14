@@ -2309,7 +2309,7 @@ async def superadmin_list_tenants(
                 LEFT JOIN iam.users u ON u.organization_id = o.organization_id AND u.role = 'Owner'
                 LEFT JOIN iam.org_subscriptions s ON s.organization_id = o.organization_id
                 LEFT JOIN iam.billing_packages bp ON bp.code = COALESCE(s.package_code, 'pro')
-                WHERE o.organization_id <> :porg
+                WHERE o.organization_id NOT IN (:porg, :demo)
                 GROUP BY o.organization_id, s.package_code, s.status, s.custom_monthly_price,
                          s.custom_max_properties, s.custom_max_rooms, s.custom_max_staff,
                          s.trial_ends_at, s.current_period_end, s.billing_notes,
@@ -2317,7 +2317,7 @@ async def superadmin_list_tenants(
                 ORDER BY COALESCE(MIN(p.created_at), MIN(s.updated_at)) DESC
                 """
             ),
-            {"porg": DEFAULT_PLATFORM_ORG_ID},
+            {"porg": DEFAULT_PLATFORM_ORG_ID, "demo": DEFAULT_ORG_ID},
         )
     ).mappings().all()
 
