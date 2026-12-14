@@ -127,17 +127,17 @@ def main() -> int:
     assert st == 200
     print("[OK] Person signup -> unverified login guard (EMAIL_NOT_VERIFIED) -> PIN rejection verified")
 
-    # 4. Passwordless Sign-In PIN & Password Reset PIN endpoints
+    # 4. Separate Sign-In PIN must be disabled (410) & Password Reset PIN flow active
     st, spin_req = req("POST", "/auth/signin-pin/request", body={"email": p_email})
-    assert st == 200
+    assert st == 410, f"Separate Email PIN login must return 410, got {st}: {spin_req}"
     st, spin_bad = req("POST", "/auth/signin-pin/verify", body={"email": p_email, "pin": "111111"})
-    assert st == 400
+    assert st == 410, f"Separate Email PIN verify must return 410, got {st}: {spin_bad}"
 
     st, fp_req = req("POST", "/auth/forgot-password", body={"email": p_email})
     assert st == 200
     st, fp_bad = req("POST", "/auth/reset-password", body={"email": p_email, "pin": "222222", "new_password": "NewPassword!2026"})
     assert st == 400
-    print("[OK] Sign-In PIN & Forgot/Reset Password PIN flows verified")
+    print("[OK] Separate Email PIN login disabled (410) & Forgot/Reset Password PIN flow verified")
 
     print("\nALL PHASE 13 LIVE QA CHECKS PASSED.")
     return 0

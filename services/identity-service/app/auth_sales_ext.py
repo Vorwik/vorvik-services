@@ -592,117 +592,22 @@ async def setup_hotel_workspace(
 
 
 # ---------------------------------------------------------------------------
-# 3. Passwordless 6-Digit Email PIN Sign-In Workflow
+# 3. Passwordless Sign-In PIN Disabled (Email PIN reserved for Verification & Password Reset)
 # ---------------------------------------------------------------------------
 @router.post("/api/v1/auth/signin-pin/request")
-async def request_signin_pin(
-    body: EmailOnlyRequest,
-    request: Request,
-    session: AsyncSession = Depends(get_db_session),
-):
-    await ensure_phase13_schema(session)
-    email = body.email.lower().strip()
-    rl = await check_rate_limit(f"ratelimit:signin-pin:{_client_ip(request)}:{email}", limit=6, window_seconds=120)
-    if not rl.allowed:
-        raise HTTPException(status_code=429, detail="Too many PIN requests. Please wait a minute.")
-
-    user = (
-        await session.execute(
-            text("SELECT id, full_name FROM iam.users WHERE email = :em AND is_active = TRUE"),
-            {"em": email},
-        )
-    ).mappings().first()
-    if user:
-        pin = await issue_auth_pin(session, user_id=str(user["id"]), email=email, purpose="signin_pin")
-        await session.commit()
-        await send_auth_pin_email(
-            to_email=email,
-            full_name=user["full_name"],
-            pin_code=pin,
-            purpose="signin_pin",
-        )
-    return {"status": "sent", "message": "If an account exists for this email, a 6-digit sign-in PIN has been sent."}
+async def request_signin_pin(_body: EmailOnlyRequest):
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Separate Email PIN login is disabled. Sign in with your password, or use Forgot Password to reset via 6-digit email PIN.",
+    )
 
 
 @router.post("/api/v1/auth/signin-pin/verify")
-async def verify_signin_pin(
-    body: VerifyPinRequest,
-    request: Request,
-    response: Response,
-    session: AsyncSession = Depends(get_db_session),
-):
-    await ensure_phase13_schema(session)
-    email = body.email.lower().strip()
-    rl = await check_rate_limit(f"ratelimit:signin-pin-ver:{_client_ip(request)}:{email}", limit=10, window_seconds=120)
-    if not rl.allowed:
-        raise HTTPException(status_code=429, detail="Too many attempts. Request a new PIN.")
-
-    user_id = await verify_auth_pin(session, email=email, purpose="signin_pin", pin_code=body.pin)
-    row = (
-        await session.execute(
-            text(
-                """
-                UPDATE iam.users
-                SET email_verified = TRUE,
-                    email_verified_at = COALESCE(email_verified_at, NOW()),
-                    last_active = 'Just now'
-                WHERE id = :uid AND is_active = TRUE
-                RETURNING id, organization_id, full_name, email, role, property_ids
-                """
-            ),
-            {"uid": user_id},
-        )
-    ).mappings().first()
-    if not row:
-        raise HTTPException(status_code=403, detail="Account is deactivated")
-
-    org_id = str(row["organization_id"])
-    prop_count = int(
-        (await session.execute(text("SELECT COUNT(*) FROM prop.properties WHERE organization_id = :org"), {"org": org_id})).scalar()
-        or 0
+async def verify_signin_pin(_body: VerifyPinRequest):
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Separate Email PIN login is disabled. Sign in with your password, or use Forgot Password to reset via 6-digit email PIN.",
     )
-    raw_refresh, refresh_hash = generate_refresh_token()
-    settings = get_settings()
-    await session.execute(
-        text(
-            "INSERT INTO iam.refresh_sessions (user_id, family_id, token_hash, expires_at) "
-            "VALUES (:uid, :fid, :th, :exp)"
-        ),
-        {
-            "uid": user_id,
-            "fid": str(uuid4()),
-            "th": refresh_hash,
-            "exp": datetime.now(timezone.utc) + timedelta(days=settings.refresh_token_expire_days),
-        },
-    )
-    await session.commit()
-
-    prop_ids = list(row["property_ids"] or ["*"])
-    access_token = create_access_token(
-        user_id=user_id,
-        email=row["email"],
-        full_name=row["full_name"],
-        organization_id=org_id,
-        role=row["role"],
-        property_ids=prop_ids,
-    )
-    _set_refresh_cookie(response, raw_refresh)
-    entitlements = await get_org_entitlements(session, org_id)
-    return {
-        "access_token": access_token,
-        "token_type": "bearer",
-        "needsHotelSetup": prop_count == 0 and row["role"] != "Superadmin",
-        "user": _user_payload(
-            user_id=user_id,
-            email=row["email"],
-            full_name=row["full_name"],
-            role=row["role"],
-            organization_id=org_id,
-            property_ids=prop_ids,
-            email_verified=True,
-        ),
-        "entitlements": entitlements,
-    }
 
 
 # ---------------------------------------------------------------------------

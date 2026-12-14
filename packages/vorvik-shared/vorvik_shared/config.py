@@ -23,7 +23,13 @@ class Settings(BaseSettings):
     cookie_domain: str | None = None
     cookie_samesite: str = "lax"
 
-    # Transactional Email (Resend — free 3,000 emails/mo)
+    # Transactional Email (Gmail SMTP primary from vorwiktechnical@gmail.com; Resend fallback)
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 587
+    smtp_user: str = "vorwiktechnical@gmail.com"
+    smtp_password: str = ""
+    gmail_app_password: str = ""
+    smtp_from_email: str = "VORWIK Hospitality <vorwiktechnical@gmail.com>"
     resend_api_key: str = ""
     resend_from_email: str = "VORWIK Reservations <reservations@vorwik.com>"
     sales_notify_email: str = "sachinigunasekara2004@gmail.com"

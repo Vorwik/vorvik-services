@@ -1,10 +1,14 @@
-"""Transactional email sender via Resend API (free 3,000 emails/mo) with safe dry-run fallback."""
+"""Transactional email sender via Gmail SMTP (vorwiktechnical@gmail.com) with Resend fallback & safe dry-run."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import html
 import logging
+import os
+import smtplib
+from email.message import EmailMessage
 from typing import Any
 
 import httpx
@@ -16,6 +20,59 @@ logger = logging.getLogger("vorvik.email")
 RESEND_ENDPOINT = "https://api.resend.com/emails"
 
 
+def _send_via_smtp_sync(
+    *,
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+    from_email: str,
+    recipients: list[str],
+    subject: str,
+    html_body: str,
+    reply_to: str | None,
+    attachments: list[dict[str, str]] | None,
+) -> dict[str, Any]:
+    msg = EmailMessage()
+    msg["From"] = from_email
+    msg["To"] = ", ".join(recipients)
+    msg["Subject"] = subject
+    if reply_to:
+        msg["Reply-To"] = reply_to
+    msg.set_content("View this message in an HTML-compatible email client.")
+    msg.add_alternative(html_body, subtype="html")
+
+    if attachments:
+        for att in attachments:
+            fname = att.get("filename") or "attachment.pdf"
+            b64 = att.get("content") or ""
+            try:
+                raw = base64.b64decode(b64)
+                msg.add_attachment(raw, maintype="application", subtype="pdf", filename=fname)
+            except Exception as att_exc:
+                logger.warning("Skipping malformed email attachment %s: %s", fname, att_exc)
+
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=12) as server:
+            server.login(user, password)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=12) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(user, password)
+            server.send_message(msg)
+
+    return {
+        "sent": True,
+        "provider": "gmail_smtp",
+        "mode": "live",
+        "from": user,
+        "to": recipients,
+    }
+
+
 async def send_email(
     *,
     to: str | list[str],
@@ -24,22 +81,64 @@ async def send_email(
     reply_to: str | None = None,
     attachments: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Send a transactional email via Resend. Gracefully degrades to dry-run if RESEND_API_KEY is unset."""
+    """Send a transactional email via Gmail SMTP (vorwiktechnical@gmail.com) or Resend fallback."""
     settings = get_settings()
     recipients = [to] if isinstance(to, str) else [r for r in to if r]
     recipients = [r.strip() for r in recipients if r and "@" in r]
     if not recipients:
         return {"sent": False, "mode": "skipped", "reason": "No valid recipient email"}
 
+    smtp_user = (settings.smtp_user or os.getenv("SMTP_USER") or "vorwiktechnical@gmail.com").strip()
+    smtp_password = (
+        settings.smtp_password
+        or settings.gmail_app_password
+        or os.getenv("SMTP_PASSWORD")
+        or os.getenv("GMAIL_APP_PASSWORD")
+        or ""
+    ).replace(" ", "").strip()
+    smtp_host = (settings.smtp_host or os.getenv("SMTP_HOST") or "smtp.gmail.com").strip()
+    smtp_port = int(settings.smtp_port or os.getenv("SMTP_PORT") or 587)
+    smtp_from = (settings.smtp_from_email or f"VORWIK Hospitality <{smtp_user}>").strip()
+
+    if smtp_password:
+        try:
+            return await asyncio.to_thread(
+                _send_via_smtp_sync,
+                host=smtp_host,
+                port=smtp_port,
+                user=smtp_user,
+                password=smtp_password,
+                from_email=smtp_from,
+                recipients=recipients,
+                subject=subject,
+                html_body=html_body,
+                reply_to=reply_to,
+                attachments=attachments,
+            )
+        except Exception as exc:
+            logger.warning("Gmail SMTP delivery failed for %s: %s", smtp_user, exc)
+            return {
+                "sent": False,
+                "provider": "gmail_smtp",
+                "mode": "error",
+                "reason": str(exc)[:240],
+            }
+
     api_key = (settings.resend_api_key or "").strip()
     if not api_key:
-        logger.info("[EMAIL DRY-RUN] to=%s subject=%r (configure RESEND_API_KEY to enable live delivery)", recipients, subject)
+        logger.info(
+            "[EMAIL DRY-RUN] from=%s to=%s subject=%r (set SMTP_PASSWORD / GMAIL_APP_PASSWORD for Gmail SMTP)",
+            smtp_user,
+            recipients,
+            subject,
+        )
         return {
             "sent": False,
-            "provider": "resend",
+            "provider": "gmail_smtp",
             "mode": "dry-run",
+            "from": smtp_user,
             "to": recipients,
-            "reason": "RESEND_API_KEY not configured",
+            "reason": "SMTP_PASSWORD / GMAIL_APP_PASSWORD not configured",
         }
 
     payload: dict[str, Any] = {
@@ -297,18 +396,13 @@ async def send_auth_pin_email(
     pin_code: str,
     purpose: str,
 ) -> dict[str, Any]:
-    """Send a 6-digit security PIN for email verification, password reset, or passwordless sign-in."""
+    """Send a 6-digit security PIN for signup email verification or password reset."""
     e = html.escape
     if purpose == "password_reset":
         title = "Reset Your VORWIK Password"
         subtitle = "6-Digit Password Reset Code"
         intro = "Use the 6-digit verification PIN below to reset your VORWIK account password:"
         subj = f"{pin_code} is your VORWIK password reset PIN"
-    elif purpose == "signin_pin":
-        title = "Your VORWIK Sign-In Code"
-        subtitle = "One-Time Email PIN Login"
-        intro = "Enter this 6-digit PIN to sign in to your VORWIK account:"
-        subj = f"{pin_code} is your VORWIK sign-in PIN"
     else:
         title = "Verify Your VORWIK Email"
         subtitle = "6-Digit Account Verification PIN"
