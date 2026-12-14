@@ -946,124 +946,6 @@ async def me(
     }
 
 
-@app.delete("/api/v1/superadmin/tenants/{org_id}")
-async def superadmin_delete_tenant(
-    org_id: str,
-    request: Request,
-    ctx: TenantContext = Depends(require_superadmin),
-    session: AsyncSession = Depends(get_db_session),
-):
-    """Permanently purge a mock/test/cancelled tenant organization and all its isolated data."""
-    try:
-        target_uuid = str(UUID(org_id))
-    except ValueError:
-        raise HTTPException(status_code=422, detail="Invalid organization UUID")
-    if target_uuid in (DEFAULT_PLATFORM_ORG_ID, str(ctx.organization_id)):
-        raise HTTPException(status_code=400, detail="Platform Superadmin organization cannot be deleted")
-
-    await session.execute(
-        text("UPDATE iam.sales_inquiries SET organization_id = NULL WHERE CAST(organization_id AS text) = :org"),
-        {"org": target_uuid},
-    )
-    # Remove tokens tied directly to users of this org
-    for tok_sql in (
-        "DELETE FROM iam.refresh_tokens WHERE user_id IN (SELECT id FROM iam.users WHERE CAST(organization_id AS text) = :org)",
-        "DELETE FROM iam.onboarding_setup_tokens WHERE CAST(organization_id AS text) = :org",
-    ):
-        try:
-            async with session.begin_nested():
-                await session.execute(text(tok_sql), {"org": target_uuid})
-        except Exception:
-            pass
-
-    tbl_rows = (
-        await session.execute(
-            text(
-                """
-                SELECT c.table_schema, c.table_name
-                FROM information_schema.columns c
-                JOIN information_schema.tables t
-                  ON t.table_schema = c.table_schema AND t.table_name = c.table_name
-                WHERE c.column_name = 'organization_id'
-                  AND t.table_type = 'BASE TABLE'
-                  AND c.table_schema IN ('ops', 'bil', 'gst', 'res', 'prop', 'ana', 'iam', 'public')
-                  AND NOT (c.table_schema = 'iam' AND c.table_name = 'audit_logs')
-                ORDER BY CASE c.table_schema
-                    WHEN 'ops' THEN 1
-                    WHEN 'bil' THEN 2
-                    WHEN 'ana' THEN 3
-                    WHEN 'gst' THEN 4
-                    WHEN 'res' THEN 5
-                    WHEN 'prop' THEN 6
-                    WHEN 'iam' THEN 7
-                    ELSE 8
-                END
-                """
-            )
-        )
-    ).all()
-
-    tables = [(r[0], r[1]) for r in tbl_rows]
-    # Run multi-pass deletion so child FK tables delete cleanly before parent tables
-    for _ in range(4):
-        remaining: list[tuple[str, str]] = []
-        for sch, tbl in tables:
-            try:
-                async with session.begin_nested():
-                    await session.execute(
-                        text(f'DELETE FROM "{sch}"."{tbl}" WHERE CAST(organization_id AS text) = :org'),
-                        {"org": target_uuid},
-                    )
-            except Exception:
-                remaining.append((sch, tbl))
-        if not remaining or len(remaining) == len(tables):
-            break
-        tables = remaining
-
-    try:
-        async with session.begin_nested():
-            await session.execute(
-                text("DELETE FROM iam.audit_logs WHERE CAST(organization_id AS text) = :org"),
-                {"org": target_uuid},
-            )
-    except Exception:
-        pass
-
-    await invalidate_org_entitlements(target_uuid)
-    await session.commit()
-    return {"deleted": True, "organizationId": target_uuid}
-
-
-@app.delete("/api/v1/superadmin/inquiries/{inquiry_id}")
-async def superadmin_delete_inquiry(
-    inquiry_id: str,
-    _ctx: TenantContext = Depends(require_superadmin),
-    session: AsyncSession = Depends(get_db_session),
-):
-    """Permanently delete a test or spam sales inquiry."""
-    row = (
-        await session.execute(
-            text("DELETE FROM iam.sales_inquiries WHERE CAST(id AS text) = :id RETURNING id"),
-            {"id": inquiry_id},
-        )
-    ).first()
-    if not row:
-        raise HTTPException(status_code=404, detail="Inquiry not found")
-    await session.commit()
-    return {"deleted": True, "id": inquiry_id}
-
-
-@app.post("/api/v1/superadmin/telemetry/reset")
-async def superadmin_reset_telemetry(
-    _ctx: TenantContext = Depends(require_superadmin),
-    session: AsyncSession = Depends(get_db_session),
-):
-    """Clear accumulated test website analytics events before live commercial launch."""
-    res = await session.execute(text("DELETE FROM iam.web_analytics_events"))
-    await session.commit()
-    return {"reset": True, "deletedEvents": int(res.rowcount or 0)}
-
-
 @app.get("/api/v1/staff")
 async def list_staff(
     ctx: TenantContext = Depends(require_permission("staff:read")),
@@ -2142,10 +2024,10 @@ async def superadmin_overview(
                 SELECT s.status, COALESCE(s.custom_monthly_price, p.monthly_price_usd, 0) AS price
                 FROM iam.org_subscriptions s
                 LEFT JOIN iam.billing_packages p ON p.code = s.package_code
-                WHERE s.organization_id <> :demo
+                WHERE s.organization_id NOT IN (:demo, :porg)
                 """
             ),
-            {"demo": DEFAULT_ORG_ID},
+            {"demo": DEFAULT_ORG_ID, "porg": DEFAULT_PLATFORM_ORG_ID},
         )
     ).mappings().all()
 
@@ -2697,18 +2579,25 @@ async def superadmin_delete_tenant(
     if target_uuid in (DEFAULT_PLATFORM_ORG_ID, str(ctx.organization_id)):
         raise HTTPException(status_code=400, detail="Platform Superadmin organization cannot be deleted")
 
+    await set_tenant_rls_context(session, target_uuid)
     await session.execute(
         text("UPDATE iam.sales_inquiries SET organization_id = NULL WHERE CAST(organization_id AS text) = :org"),
         {"org": target_uuid},
     )
-    # Remove tokens tied directly to users of this org
-    for tok_sql in (
+    prop_ids_sql = "SELECT id FROM prop.properties WHERE CAST(organization_id AS text) = :org"
+    for extra_sql in (
+        "DELETE FROM iam.refresh_sessions WHERE user_id IN (SELECT id FROM iam.users WHERE CAST(organization_id AS text) = :org)",
         "DELETE FROM iam.refresh_tokens WHERE user_id IN (SELECT id FROM iam.users WHERE CAST(organization_id AS text) = :org)",
         "DELETE FROM iam.onboarding_setup_tokens WHERE CAST(organization_id AS text) = :org",
+        f"DELETE FROM ops.laundry_batch_items WHERE batch_id IN (SELECT id FROM ops.laundry_batches WHERE property_id IN ({prop_ids_sql}))",
+        f"DELETE FROM bil.pos_order_items WHERE order_id IN (SELECT id FROM bil.pos_orders WHERE property_id IN ({prop_ids_sql}))",
+        f"DELETE FROM bil.folio_items WHERE folio_id IN (SELECT id FROM bil.folios WHERE property_id IN ({prop_ids_sql}))",
+        f"DELETE FROM bil.payments WHERE folio_id IN (SELECT id FROM bil.folios WHERE property_id IN ({prop_ids_sql}))",
+        f"DELETE FROM bil.folio_payments WHERE folio_id IN (SELECT id FROM bil.folios WHERE property_id IN ({prop_ids_sql}))",
     ):
         try:
             async with session.begin_nested():
-                await session.execute(text(tok_sql), {"org": target_uuid})
+                await session.execute(text(extra_sql), {"org": target_uuid})
         except Exception:
             pass
 
@@ -2728,20 +2617,21 @@ async def superadmin_delete_tenant(
                     WHEN 'ops' THEN 1
                     WHEN 'bil' THEN 2
                     WHEN 'ana' THEN 3
-                    WHEN 'gst' THEN 4
-                    WHEN 'res' THEN 5
+                    WHEN 'res' THEN 4
+                    WHEN 'gst' THEN 5
                     WHEN 'prop' THEN 6
                     WHEN 'iam' THEN 7
                     ELSE 8
-                END
+                END,
+                CASE WHEN c.table_name = 'properties' THEN 1 ELSE 0 END ASC
                 """
             )
         )
     ).all()
 
     tables = [(r[0], r[1]) for r in tbl_rows]
-    # Run multi-pass deletion so child FK tables delete cleanly before parent tables
-    for _ in range(4):
+    last_errors: dict[str, str] = {}
+    for _ in range(5):
         remaining: list[tuple[str, str]] = []
         for sch, tbl in tables:
             try:
@@ -2750,7 +2640,9 @@ async def superadmin_delete_tenant(
                         text(f'DELETE FROM "{sch}"."{tbl}" WHERE CAST(organization_id AS text) = :org'),
                         {"org": target_uuid},
                     )
-            except Exception:
+                last_errors.pop(f"{sch}.{tbl}", None)
+            except Exception as exc:
+                last_errors[f"{sch}.{tbl}"] = str(exc)[:180]
                 remaining.append((sch, tbl))
         if not remaining or len(remaining) == len(tables):
             break
@@ -2767,7 +2659,7 @@ async def superadmin_delete_tenant(
 
     await invalidate_org_entitlements(target_uuid)
     await session.commit()
-    return {"deleted": True, "organizationId": target_uuid}
+    return {"deleted": True, "organizationId": target_uuid, "remaining": list(last_errors.items())}
 
 
 @app.delete("/api/v1/superadmin/inquiries/{inquiry_id}")
