@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vorvik_shared.audit import record_audit_log
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import write_outbox_event
+from vorvik_shared.entitlements import require_feature
 import importlib.util
 import sys
 from pathlib import Path
@@ -157,6 +158,7 @@ async def ocr_guest_identity(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Privacy-first AI Passport / National ID OCR for check-in (raw image is never persisted)."""
+    await require_feature(session, str(ctx.organization_id), "ai_passport_ocr")
     if not body.imageBase64 and not body.rawText.strip():
         raise HTTPException(status_code=400, detail="Upload an ID/Passport photo or provide document text.")
     result = await extract_identity_document(

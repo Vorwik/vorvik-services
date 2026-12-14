@@ -549,11 +549,11 @@ async def setup_hotel_workspace(
         text(
             """
             INSERT INTO iam.org_subscriptions (
-                organization_id, package_code, status, trial_ends_at, billing_notes, updated_by
+                organization_id, package_code, status, billing_notes, updated_by
             )
             VALUES (
-                :org, 'pro', 'Trial', NOW() + INTERVAL '14 days',
-                '14-day Pro trial started after personal signup & verification', 'system'
+                :org, 'starter', 'Active',
+                'Starter plan initialized after verified personal account & hotel setup', 'system'
             )
             ON CONFLICT (organization_id) DO NOTHING
             """

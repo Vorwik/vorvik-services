@@ -29,13 +29,31 @@ FEATURE_LABELS: dict[str, str] = {
     "hotel_website": "Personal Boutique Hotel Website, Photo Gallery & Reviews",
     "reputation_intelligence": "AI Reputation Intelligence & Review-to-Recovery Engine",
     "kitchen_ai": "AI Kitchen Management, Supplier Bill Scanner & Stock Watchdog",
+    "ai_passport_ocr": "AI Passport & National ID OCR Check-In",
+    "linen_tracker": "Linen Inventory & WhatsApp Laundry Vendor Tracker",
+    "multi_property_analytics": "Multi-Property Portfolio Analytics & Switching",
+    "cross_property_vip": "Cross-Property Guest VIP Recognition",
+    "custom_caps": "Custom Room & Property Caps",
+    "dedicated_onboarding": "Dedicated Guided Onboarding & Staff Training",
 }
 
-DEFAULT_STARTER_FEATURES: dict[str, bool] = {k: False for k in FEATURE_LABELS}
+ENTERPRISE_ONLY_FEATURES: set[str] = {
+    "multi_property_analytics",
+    "cross_property_vip",
+    "custom_caps",
+    "dedicated_onboarding",
+}
+DEFAULT_STARTER_FEATURES: dict[str, bool] = {
+    k: (k == "maintenance_ooo") for k in FEATURE_LABELS
+}
+DEFAULT_PRO_FEATURES: dict[str, bool] = {
+    k: (k not in ENTERPRISE_ONLY_FEATURES) for k in FEATURE_LABELS
+}
 DEFAULT_FULL_FEATURES: dict[str, bool] = {k: True for k in FEATURE_LABELS}
 
 
 async def invalidate_org_entitlements(organization_id: str) -> None:
+    await cache_delete(f"entitlements:v2:{organization_id}")
     await cache_delete(f"entitlements:{organization_id}")
     await cache_delete_prefix("pub:hotel:")
 
@@ -52,7 +70,7 @@ async def get_org_entitlements(session: AsyncSession, organization_id: str) -> d
         return {
             "organizationId": org_id,
             "packageCode": "enterprise",
-            "packageName": "VORWIK Platform",
+            "packageName": "Collection / Enterprise",
             "effectivePackageCode": "enterprise",
             "status": "Active",
             "trialExpired": False,
@@ -66,7 +84,7 @@ async def get_org_entitlements(session: AsyncSession, organization_id: str) -> d
             "features": DEFAULT_FULL_FEATURES.copy(),
         }
 
-    cache_key = f"entitlements:{org_id}"
+    cache_key = f"entitlements:v2:{org_id}"
     cached = await cache_get_json(cache_key)
     if cached is not None:
         return cached
@@ -166,11 +184,15 @@ async def get_org_entitlements(session: AsyncSession, organization_id: str) -> d
         }
     else:
         raw_feats = dict(pkg["features"] or {})
-        if effective_code in ("pro", "enterprise"):
-            # All VORWIK capabilities are unlocked on paid Pro (and 14-day Pro Trial)
+        if effective_code == "enterprise":
             features = DEFAULT_FULL_FEATURES.copy()
+        elif effective_code == "pro":
+            features = DEFAULT_PRO_FEATURES.copy()
         else:
-            features = {k: bool(raw_feats.get(k, False)) for k in FEATURE_LABELS}
+            features = {
+                k: bool(raw_feats.get(k, False)) or (k == "maintenance_ooo")
+                for k in FEATURE_LABELS
+            }
         result = {
             "organizationId": org_id,
             "packageCode": pkg_code,

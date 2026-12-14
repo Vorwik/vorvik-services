@@ -74,7 +74,7 @@ PHASE6_DDL: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_web_analytics_created ON iam.web_analytics_events (created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_web_analytics_path ON iam.web_analytics_events (path, created_at DESC)",
-    # Seed default 3 editable SaaS packages (Starter, Pro, Enterprise)
+    # Seed / sync default 3 SaaS packages (Starter, Pro, Collection / Enterprise)
     """
     INSERT INTO iam.billing_packages (
         code, name, tagline, monthly_price_usd, max_properties, max_rooms, max_staff, features, is_public, sort_order
@@ -83,20 +83,32 @@ PHASE6_DDL: tuple[str, ...] = (
     (
         'starter',
         'Starter',
-        'Essential cloud PMS for small guesthouses & boutique villas up to 10 rooms.',
+        'Core PMS, reservations, visual tape chart, front desk arrivals, housekeeping & maintenance queues, and legal tax PDFs.',
         29.00,
         1,
-        10,
-        3,
+        15,
+        5,
         '{
             "direct_booking": false,
             "ota_ical_sync": false,
             "night_audit": false,
             "split_folios": false,
             "advanced_analytics": false,
-            "maintenance_ooo": false,
+            "maintenance_ooo": true,
             "rate_plans_promos": false,
-            "audit_log": false
+            "audit_log": false,
+            "owner_watchdog": false,
+            "qr_concierge": false,
+            "expenses_payroll": false,
+            "hotel_website": false,
+            "reputation_intelligence": false,
+            "kitchen_ai": false,
+            "ai_passport_ocr": false,
+            "linen_tracker": false,
+            "multi_property_analytics": false,
+            "cross_property_vip": false,
+            "custom_caps": false,
+            "dedicated_onboarding": false
         }'::jsonb,
         TRUE,
         1
@@ -104,11 +116,11 @@ PHASE6_DDL: tuple[str, ...] = (
     (
         'pro',
         'Pro',
-        'All-inclusive commercial PMS: 0% Direct Booking Engine, OTA iCal Sync, Night Audit, AI Reputation & Kitchen, Payroll & Audit Trail.',
+        'Complete AI & 0% direct-booking platform: OCR ID check-in, Guest Pulse & Reputation AI, Dining & Kitchen AI, Night Audit, Payroll & P&L, Linen & Concierge.',
         79.00,
-        10,
-        250,
-        50,
+        1,
+        100,
+        25,
         '{
             "direct_booking": true,
             "ota_ical_sync": true,
@@ -117,15 +129,27 @@ PHASE6_DDL: tuple[str, ...] = (
             "advanced_analytics": true,
             "maintenance_ooo": true,
             "rate_plans_promos": true,
-            "audit_log": true
+            "audit_log": true,
+            "owner_watchdog": true,
+            "qr_concierge": true,
+            "expenses_payroll": true,
+            "hotel_website": true,
+            "reputation_intelligence": true,
+            "kitchen_ai": true,
+            "ai_passport_ocr": true,
+            "linen_tracker": true,
+            "multi_property_analytics": false,
+            "cross_property_vip": false,
+            "custom_caps": false,
+            "dedicated_onboarding": false
         }'::jsonb,
         TRUE,
         2
     ),
     (
         'enterprise',
-        'Enterprise',
-        'Custom multi-property group agreements.',
+        'Collection / Enterprise',
+        'Multi-property portfolio analytics, custom room & property caps, dedicated onboarding, and cross-property VIP guest recognition.',
         199.00,
         999,
         9999,
@@ -138,12 +162,32 @@ PHASE6_DDL: tuple[str, ...] = (
             "advanced_analytics": true,
             "maintenance_ooo": true,
             "rate_plans_promos": true,
-            "audit_log": true
+            "audit_log": true,
+            "owner_watchdog": true,
+            "qr_concierge": true,
+            "expenses_payroll": true,
+            "hotel_website": true,
+            "reputation_intelligence": true,
+            "kitchen_ai": true,
+            "ai_passport_ocr": true,
+            "linen_tracker": true,
+            "multi_property_analytics": true,
+            "cross_property_vip": true,
+            "custom_caps": true,
+            "dedicated_onboarding": true
         }'::jsonb,
-        FALSE,
+        TRUE,
         3
     )
-    ON CONFLICT (code) DO NOTHING
+    ON CONFLICT (code) DO UPDATE SET
+        name = EXCLUDED.name,
+        tagline = EXCLUDED.tagline,
+        max_properties = EXCLUDED.max_properties,
+        max_rooms = EXCLUDED.max_rooms,
+        max_staff = EXCLUDED.max_staff,
+        features = EXCLUDED.features,
+        is_public = EXCLUDED.is_public,
+        sort_order = EXCLUDED.sort_order
     """,
     # Seed Alder House interactive demo org on Enterprise Active
     """
@@ -155,6 +199,19 @@ PHASE6_DDL: tuple[str, ...] = (
         'Official VORWIK Interactive Sandbox Demo'
     )
     ON CONFLICT (organization_id) DO NOTHING
+    """,
+    # Ensure primary platform admin & owner account (scriptspectra@gmail.com) defaults to Collection / Enterprise Active
+    """
+    INSERT INTO iam.org_subscriptions (organization_id, package_code, status, billing_notes, updated_by)
+    SELECT DISTINCT u.organization_id, 'enterprise', 'Active', 'Default Admin / Owner Collection Enterprise Plan', 'system'
+    FROM iam.users u
+    WHERE LOWER(u.email) IN ('scriptspectra@gmail.com', 'superadmin@vorwik.com')
+    ON CONFLICT (organization_id) DO UPDATE SET
+        package_code = 'enterprise',
+        status = 'Active',
+        trial_ends_at = NULL,
+        billing_notes = EXCLUDED.billing_notes,
+        updated_at = NOW()
     """,
 )
 

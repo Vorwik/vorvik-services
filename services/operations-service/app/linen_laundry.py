@@ -16,10 +16,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.audit import record_audit_log
 from vorvik_shared.database import get_db_session, set_tenant_rls_context
+from vorvik_shared.entitlements import require_feature
 from vorvik_shared.phase11cd_schema import ensure_phase11cd_schema
 from vorvik_shared.security import TenantContext, require_permission
 
 router = APIRouter(tags=["linen-laundry"])
+
+
+async def require_linen_access(
+    ctx: TenantContext = Depends(require_permission("operations:housekeeping")),
+    session: AsyncSession = Depends(get_db_session),
+) -> TenantContext:
+    await require_feature(session, str(ctx.organization_id), "linen_tracker")
+    return ctx
 
 
 def _client_ip(request: Request) -> str:
@@ -90,7 +99,7 @@ async def _resolve_org_property(
 @router.get("/api/v1/housekeeping/linen")
 async def list_linen_items(
     property_id: str | None = Query(default=None),
-    ctx: TenantContext = Depends(require_permission("operations:housekeeping")),
+    ctx: TenantContext = Depends(require_linen_access),
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase11cd_schema(session)
@@ -129,7 +138,7 @@ async def list_linen_items(
 @router.post("/api/v1/housekeeping/linen", status_code=status.HTTP_201_CREATED)
 async def upsert_linen_item(
     body: LinenUpsertRequest,
-    ctx: TenantContext = Depends(require_permission("operations:housekeeping")),
+    ctx: TenantContext = Depends(require_linen_access),
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase11cd_schema(session)
@@ -204,7 +213,7 @@ async def upsert_linen_item(
 @router.get("/api/v1/housekeeping/laundry-batches")
 async def list_laundry_batches(
     property_id: str | None = Query(default=None),
-    ctx: TenantContext = Depends(require_permission("operations:housekeeping")),
+    ctx: TenantContext = Depends(require_linen_access),
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase11cd_schema(session)
@@ -252,7 +261,7 @@ async def list_laundry_batches(
 async def send_laundry_batch(
     body: CreateLaundryBatchRequest,
     request: Request,
-    ctx: TenantContext = Depends(require_permission("operations:housekeeping")),
+    ctx: TenantContext = Depends(require_linen_access),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Dispatch dirty linen to laundry vendor, move counts to at_laundry, and generate WhatsApp relay link."""
@@ -377,7 +386,7 @@ async def update_laundry_batch(
     batch_id: str,
     body: UpdateLaundryBatchRequest,
     request: Request,
-    ctx: TenantContext = Depends(require_permission("operations:housekeeping")),
+    ctx: TenantContext = Depends(require_linen_access),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Edit vendor details or item quantities on a dispatched (sent) laundry batch, adjusting dirty/at_laundry stock safely."""
@@ -503,7 +512,7 @@ async def receive_laundry_batch(
     batch_id: str,
     body: ReceiveLaundryBatchRequest,
     request: Request,
-    ctx: TenantContext = Depends(require_permission("operations:housekeeping")),
+    ctx: TenantContext = Depends(require_linen_access),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Count returned linen pieces, automatically detect missing/shortage discrepancies, and update clean stock."""
