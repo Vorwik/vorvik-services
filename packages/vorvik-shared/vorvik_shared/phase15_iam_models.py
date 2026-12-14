@@ -31,10 +31,15 @@ PHASE15_DDL = (
         status           VARCHAR(32) NOT NULL DEFAULT 'Active',
         last_active      VARCHAR(64) NOT NULL DEFAULT 'Just now',
         is_active        BOOLEAN NOT NULL DEFAULT TRUE,
+        invited_by       UUID,
         created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE (organization_id, user_id),
         UNIQUE (organization_id, staff_code)
     )
+    """,
+    """
+    ALTER TABLE iam.org_memberships
+        ADD COLUMN IF NOT EXISTS invited_by UUID
     """,
     "CREATE INDEX IF NOT EXISTS idx_org_memberships_user ON iam.org_memberships (user_id, is_active)",
     "CREATE INDEX IF NOT EXISTS idx_org_memberships_org ON iam.org_memberships (organization_id, is_active)",
@@ -146,6 +151,10 @@ async def ensure_phase15_schema(session: AsyncSession) -> None:
                     AND EXISTS (
                         SELECT 1 FROM information_schema.columns
                         WHERE table_schema = 'iam' AND table_name = 'users' AND column_name = 'is_kiosk'
+                    )
+                    AND EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'iam' AND table_name = 'org_memberships' AND column_name = 'invited_by'
                     )
                 )
                 """
