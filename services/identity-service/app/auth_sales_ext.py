@@ -194,7 +194,7 @@ async def get_public_sales_config(session: AsyncSession = Depends(get_db_session
     ).mappings().first()
     cfg = dict(row["value_json"] or {}) if row else {}
     return {
-        "whatsappNumber": cfg.get("whatsappNumber", "+94770000000"),
+        "whatsappNumber": cfg.get("whatsappNumber", "+94743679332"),
         "defaultPrompt": cfg.get(
             "defaultPrompt",
             "Hi VORWIK team! I would like to talk to sales about VORWIK PMS ({package}) for {hotel} ({rooms} rooms).",
