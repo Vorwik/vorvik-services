@@ -3063,6 +3063,7 @@ async def _execute_channel_ical_sync(
         await record_audit_log(
             session,
             organization_id=org_id,
+            actor_id=None,
             actor_email="ical-sync@vorwik.com",
             actor_role="System",
             property_id=prop_id,
