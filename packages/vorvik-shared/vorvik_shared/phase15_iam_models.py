@@ -44,6 +44,25 @@ PHASE15_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_org_memberships_user ON iam.org_memberships (user_id, is_active)",
     "CREATE INDEX IF NOT EXISTS idx_org_memberships_org ON iam.org_memberships (organization_id, is_active)",
     """
+    ALTER TABLE iam.users
+        ADD COLUMN IF NOT EXISTS first_login_completed BOOLEAN NOT NULL DEFAULT TRUE
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS iam.hotel_setup_tokens (
+        id              UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+        organization_id UUID NOT NULL,
+        user_id         UUID NOT NULL REFERENCES iam.users(id) ON DELETE CASCADE,
+        email           VARCHAR(255) NOT NULL,
+        hotel_label     VARCHAR(160) NOT NULL DEFAULT '',
+        token_hash      VARCHAR(64) NOT NULL UNIQUE,
+        expires_at      TIMESTAMPTZ NOT NULL,
+        used_at         TIMESTAMPTZ,
+        created_by      VARCHAR(255) NOT NULL DEFAULT 'superadmin',
+        created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hotel_setup_tokens_org ON iam.hotel_setup_tokens (organization_id, used_at)",
+    """
     CREATE TABLE IF NOT EXISTS iam.org_staff_policies (
         organization_id     UUID PRIMARY KEY,
         hotel_access_code   VARCHAR(24) NOT NULL UNIQUE,
@@ -156,6 +175,11 @@ async def ensure_phase15_schema(session: AsyncSession) -> None:
                         SELECT 1 FROM information_schema.columns
                         WHERE table_schema = 'iam' AND table_name = 'org_memberships' AND column_name = 'invited_by'
                     )
+                    AND EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'iam' AND table_name = 'users' AND column_name = 'first_login_completed'
+                    )
+                    AND to_regclass('iam.hotel_setup_tokens') IS NOT NULL
                 )
                 """
             )

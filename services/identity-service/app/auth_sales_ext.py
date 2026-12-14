@@ -12,7 +12,7 @@ from decimal import Decimal
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -668,11 +668,13 @@ async def superadmin_provision_hotel_tenant(
             """
             INSERT INTO iam.users (
                 id, organization_id, code, full_name, email, password_hash,
-                role, properties_label, property_ids, status, last_active, is_active, email_verified, email_verified_at, is_kiosk
+                role, properties_label, property_ids, status, last_active, is_active,
+                email_verified, email_verified_at, is_kiosk, first_login_completed
             )
             VALUES (
                 :id, :org_id, 'ST-01', :fn, :em, :pw,
-                'Owner', :pl, '["*"]'::jsonb, 'Active', 'Provisioned', TRUE, TRUE, NOW(), FALSE
+                'Owner', :pl, '["*"]'::jsonb, 'Active', 'Provisioned', TRUE,
+                TRUE, NOW(), FALSE, FALSE
             )
             """
         ),
@@ -740,6 +742,28 @@ async def superadmin_provision_hotel_tenant(
             {"org": org_id, "iid": body.inquiryId.strip()},
         )
 
+    raw_setup_token = secrets.token_urlsafe(32)
+    setup_token_hash = hashlib.sha256(raw_setup_token.encode("utf-8")).hexdigest()
+    await session.execute(
+        text(
+            """
+            INSERT INTO iam.hotel_setup_tokens (
+                organization_id, user_id, email, hotel_label, token_hash, expires_at, created_by
+            )
+            VALUES (:org, :uid, :em, :hl, :th, :exp, :by)
+            """
+        ),
+        {
+            "org": org_id,
+            "uid": user_id,
+            "em": email,
+            "hl": hotel_label,
+            "th": setup_token_hash,
+            "exp": datetime.now(timezone.utc) + timedelta(days=14),
+            "by": ctx.email,
+        },
+    )
+
     await record_audit_log(
         session,
         organization_id=org_id,
@@ -761,7 +785,7 @@ async def superadmin_provision_hotel_tenant(
     ent = await get_org_entitlements(session, org_id)
 
     settings = get_settings()
-    signin_link = f"{settings.public_app_url.rstrip('/')}/login?next=/onboarding&email={quote(email)}"
+    signin_link = f"{settings.public_app_url.rstrip('/')}/login?setup_token={quote(raw_setup_token)}"
     email_delivery = {"sent": False, "mode": "not_requested"}
     if body.sendSignInLinkEmail:
         email_delivery = await send_hotel_signin_link_email(
@@ -796,6 +820,7 @@ async def superadmin_send_signin_link(
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase13_schema(session)
+    await ensure_phase15_schema(session)
     owner = (
         await session.execute(
             text(
@@ -827,9 +852,41 @@ async def superadmin_send_signin_link(
     ent = await get_org_entitlements(session, org_id)
     settings = get_settings()
     needs_setup = int(owner["prop_count"] or 0) == 0
-    next_qs = "next=/onboarding&" if needs_setup else ""
-    signin_link = f"{settings.public_app_url.rstrip('/')}/login?{next_qs}email={quote(owner['email'])}"
     hotel_label = owner["prop_name"] or owner["properties_label"] or "Your Hotel"
+
+    if needs_setup:
+        await session.execute(
+            text("UPDATE iam.hotel_setup_tokens SET used_at = NOW() WHERE organization_id = :org AND used_at IS NULL"),
+            {"org": org_id},
+        )
+        await session.execute(
+            text("UPDATE iam.users SET first_login_completed = FALSE WHERE id = :uid"),
+            {"uid": str(owner["id"])},
+        )
+        raw_setup_token = secrets.token_urlsafe(32)
+        setup_token_hash = hashlib.sha256(raw_setup_token.encode("utf-8")).hexdigest()
+        await session.execute(
+            text(
+                """
+                INSERT INTO iam.hotel_setup_tokens (
+                    organization_id, user_id, email, hotel_label, token_hash, expires_at, created_by
+                )
+                VALUES (:org, :uid, :em, :hl, :th, :exp, :by)
+                """
+            ),
+            {
+                "org": org_id,
+                "uid": str(owner["id"]),
+                "em": owner["email"],
+                "hl": hotel_label,
+                "th": setup_token_hash,
+                "exp": datetime.now(timezone.utc) + timedelta(days=14),
+                "by": ctx.email,
+            },
+        )
+        signin_link = f"{settings.public_app_url.rstrip('/')}/login?setup_token={quote(raw_setup_token)}"
+    else:
+        signin_link = f"{settings.public_app_url.rstrip('/')}/login?email={quote(owner['email'])}"
 
     delivery = await send_hotel_signin_link_email(
         to_email=owner["email"],
@@ -868,6 +925,7 @@ async def superadmin_reset_tenant_password(
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase13_schema(session)
+    await ensure_phase15_schema(session)
     owner = (
         await session.execute(
             text(
@@ -915,5 +973,40 @@ async def superadmin_reset_tenant_password(
     return {
         "ownerEmail": owner["email"],
         "temporaryPassword": new_pw,
-        "signInLink": f"{settings.public_app_url.rstrip('/')}/login?next=/onboarding&email={quote(owner['email'])}",
+        "signInLink": f"{settings.public_app_url.rstrip('/')}/login?email={quote(owner['email'])}",
+    }
+
+
+@router.get("/api/v1/auth/setup-token-info")
+async def get_hotel_setup_token_info(
+    token: str = Query(min_length=12, max_length=256),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Look up hotel & bound email for a unique per-hotel first-sign-in link."""
+    await ensure_phase15_schema(session)
+    token_hash = hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
+    rec = (
+        await session.execute(
+            text(
+                """
+                SELECT t.email, t.hotel_label, t.expires_at, t.used_at,
+                       COALESCE(bp.name, 'VORWIK Plan') AS package_name
+                FROM iam.hotel_setup_tokens t
+                LEFT JOIN iam.org_subscriptions s ON s.organization_id = t.organization_id
+                LEFT JOIN iam.billing_packages bp ON bp.code = COALESCE(s.package_code, 'starter')
+                WHERE t.token_hash = :th
+                """
+            ),
+            {"th": token_hash},
+        )
+    ).mappings().first()
+    if not rec:
+        raise HTTPException(status_code=404, detail="Invalid first sign-in link")
+
+    return {
+        "email": rec["email"],
+        "hotelLabel": rec["hotel_label"] or "Your Hotel",
+        "packageName": rec["package_name"],
+        "used": rec["used_at"] is not None,
+        "expired": rec["expires_at"] < datetime.now(timezone.utc),
     }

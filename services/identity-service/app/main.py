@@ -272,6 +272,7 @@ async def _ensure_iam_schema_once(request: Request, call_next):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=6)
+    setup_token: str | None = Field(default=None, max_length=256)
 
 
 class RegisterRequest(BaseModel):
@@ -429,13 +430,49 @@ async def login(
 
     await ensure_phase13_schema(session)
     await ensure_phase15_schema(session)
+
+    raw_setup_token = (body.setup_token or "").strip()
+    setup_token_hash: str | None = None
+    if raw_setup_token:
+        setup_token_hash = hashlib.sha256(raw_setup_token.encode("utf-8")).hexdigest()
+        tok = (
+            await session.execute(
+                text(
+                    """
+                    SELECT id, user_id, email, expires_at, used_at
+                    FROM iam.hotel_setup_tokens
+                    WHERE token_hash = :th
+                    """
+                ),
+                {"th": setup_token_hash},
+            )
+        ).mappings().first()
+        if not tok:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This first sign-in link is invalid.")
+        if tok["used_at"] is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This first sign-in link has already been used. Sign in normally or ask VORWIK Admin for a new link.",
+            )
+        if tok["expires_at"] < datetime.now(timezone.utc):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This first sign-in link has expired. Ask VORWIK Admin to send a fresh sign-in link.",
+            )
+        if tok["email"].lower().strip() != body.email.lower().strip():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This sign-in link works exclusively for its assigned hotel email address.",
+            )
+
     row = (
         await session.execute(
             text(
                 """
                 SELECT id, organization_id, code, full_name, email, password_hash, role, property_ids,
                        is_active, COALESCE(email_verified, TRUE) AS email_verified,
-                       COALESCE(is_kiosk, FALSE) AS is_kiosk
+                       COALESCE(is_kiosk, FALSE) AS is_kiosk,
+                       COALESCE(first_login_completed, TRUE) AS first_login_completed
                 FROM iam.users WHERE LOWER(email) = LOWER(:email)
                 """
             ),
@@ -450,6 +487,12 @@ async def login(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This is a Staff Kiosk PIN profile. Switch to Staff Kiosk PIN login.",
+        )
+
+    if not bool(row["first_login_completed"]) and not setup_token_hash:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="First sign-in requires the unique Sign-In Link sent to your registered hotel.",
         )
 
     if not verify_password(body.password, row["password_hash"]):
@@ -516,9 +559,14 @@ async def login(
         },
     )
     await session.execute(
-        text("UPDATE iam.users SET last_active = 'Just now' WHERE id = :id"),
+        text("UPDATE iam.users SET last_active = 'Just now', first_login_completed = TRUE WHERE id = :id"),
         {"id": str(row["id"])},
     )
+    if setup_token_hash:
+        await session.execute(
+            text("UPDATE iam.hotel_setup_tokens SET used_at = NOW() WHERE token_hash = :th"),
+            {"th": setup_token_hash},
+        )
     await session.execute(
         text(
             "UPDATE iam.org_memberships SET last_active = 'Just now' WHERE user_id = :id AND organization_id = :org"
