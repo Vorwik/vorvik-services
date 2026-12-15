@@ -4,7 +4,7 @@ import hashlib
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Callable
+from typing import Any, Callable
 from uuid import UUID
 
 import jwt
@@ -307,3 +307,86 @@ def validate_uuid(raw: str) -> UUID:
         return UUID(raw)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"Invalid UUID: {raw}") from exc
+
+
+def resolve_webhook_secret(env_var: str, dev_fallback: str) -> bytes:
+    """Resolve webhook HMAC secret; fail closed in production if unconfigured."""
+    import os
+
+    settings = get_settings()
+    val = os.getenv(env_var, "").strip()
+    if val:
+        if settings.is_production and val == dev_fallback:
+            raise HTTPException(
+                status_code=503,
+                detail=f"{env_var} cannot use development default in production",
+            )
+        return val.encode("utf-8")
+    if settings.is_production:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Webhook signature secret {env_var} is not configured",
+        )
+    return dev_fallback.encode("utf-8")
+
+
+def sanitize_csv_cell(val: object) -> object:
+    """Prevent CSV formula injection (CWE-1236) while keeping signed numbers intact."""
+    if val is None or isinstance(val, (int, float)):
+        return val
+    s = str(val)
+    if not s:
+        return s
+    first = s[0]
+    if first in ("=", "+", "@", "\t", "\r"):
+        return "'" + s
+    if first == "-":
+        # Allow genuine negative numeric literals such as -120.50; escape formulas like -cmd|... or -A1
+        stripped = s[1:].replace(".", "", 1)
+        if not stripped.isdigit():
+            return "'" + s
+    return s
+
+
+async def resolve_org_property_scoped(
+    session: Any,
+    ctx: TenantContext,
+    requested_property_id: str | None = None,
+    *,
+    columns: str = "id, name",
+) -> dict[str, Any]:
+    """Resolve property within caller's organization and strictly enforce property_ids scope."""
+    from sqlalchemy import text
+
+    cand = (requested_property_id or ctx.active_property_id or "").strip() or None
+    if cand:
+        row = (
+            await session.execute(
+                text(
+                    f"SELECT {columns} FROM prop.properties "
+                    "WHERE organization_id = :org AND (CAST(id AS text) = :pid OR slug = :pid) LIMIT 1"
+                ),
+                {"org": str(ctx.organization_id), "pid": cand},
+            )
+        ).mappings().first()
+        if not row:
+            raise HTTPException(status_code=404, detail="Property not found.")
+        ctx.assert_tenant_scope(ctx.organization_id, str(row["id"]))
+        return dict(row)
+
+    # Default to first allowed property within caller's scope
+    rows = (
+        await session.execute(
+            text(f"SELECT {columns} FROM prop.properties WHERE organization_id = :org ORDER BY created_at ASC"),
+            {"org": str(ctx.organization_id)},
+        )
+    ).mappings().all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="Property not found.")
+    if "*" in ctx.property_ids:
+        return dict(rows[0])
+    allowed = {str(p) for p in ctx.property_ids}
+    for r in rows:
+        if str(r["id"]) in allowed:
+            return dict(r)
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Property access denied")

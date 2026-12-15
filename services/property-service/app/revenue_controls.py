@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vorvik_shared.audit import record_audit_log
 from vorvik_shared.database import get_db_session, set_tenant_rls_context
 from vorvik_shared.phase12a_schema import ensure_phase12a_schema
-from vorvik_shared.security import TenantContext, require_auth, require_permission
+from vorvik_shared.security import TenantContext, require_auth, require_permission, resolve_org_property_scoped
 
 router = APIRouter(tags=["revenue-controls"])
 
@@ -29,27 +29,8 @@ def _client_ip(request: Request) -> str:
 async def _resolve_prop_id(
     session: AsyncSession, ctx: TenantContext, requested_property_id: str | None = None
 ) -> str:
-    cand = requested_property_id or ctx.active_property_id
-    if cand:
-        row = (
-            await session.execute(
-                text(
-                    "SELECT id FROM prop.properties WHERE organization_id = :org AND (CAST(id AS text) = :cand OR slug = :cand)"
-                ),
-                {"org": ctx.organization_id, "cand": cand},
-            )
-        ).first()
-        if row:
-            return str(row[0])
-    row = (
-        await session.execute(
-            text("SELECT id FROM prop.properties WHERE organization_id = :org ORDER BY created_at ASC LIMIT 1"),
-            {"org": ctx.organization_id},
-        )
-    ).first()
-    if not row:
-        raise HTTPException(status_code=404, detail="No properties configured for this organization")
-    return str(row[0])
+    prop = await resolve_org_property_scoped(session, ctx, requested_property_id, columns="id")
+    return str(prop["id"])
 
 
 class BulkRateRestrictionRequest(BaseModel):

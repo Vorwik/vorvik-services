@@ -3248,8 +3248,10 @@ async def ota_channel_webhook(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Channex / Direct OTA API webhook receiver (HMAC-SHA256 verified) for instant API-based blocks."""
+    from vorvik_shared.security import resolve_webhook_secret
+
     raw = await request.body()
-    secret = os.getenv("OTA_WEBHOOK_SECRET", "vorvik-ota-webhook-dev").encode("utf-8")
+    secret = resolve_webhook_secret("OTA_WEBHOOK_SECRET", "vorvik-ota-webhook-dev")
     expected = hmac.new(secret, raw, hashlib.sha256).hexdigest()
     if not x_vorvik_ota_signature or not hmac.compare_digest(x_vorvik_ota_signature, expected):
         raise HTTPException(status_code=401, detail="Invalid OTA webhook signature")

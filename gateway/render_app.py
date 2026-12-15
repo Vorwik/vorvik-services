@@ -255,6 +255,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_extra_origins = [
+    o.strip().rstrip("/")
+    for o in os.getenv("VORWIK_CORS_ORIGINS", "").split(",")
+    if o.strip()
+]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -262,8 +267,9 @@ app.add_middleware(
         "https://www.vorwik.com",
         "http://localhost:3000",
         "http://localhost:3005",
+        *_extra_origins,
     ],
-    allow_origin_regex=r"^https://[a-zA-Z0-9-]+\.vercel\.app$",
+    allow_origin_regex=r"^https://vorwik(?:-[a-zA-Z0-9-]+)?\.vercel\.app$",
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=[

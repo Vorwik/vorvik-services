@@ -331,7 +331,7 @@ def _set_refresh_cookie(response: Response, raw_token: str) -> None:
         key=REFRESH_COOKIE_NAME,
         value=raw_token,
         httponly=True,
-        secure=settings.cookie_secure,
+        secure=settings.effective_cookie_secure,
         samesite=settings.cookie_samesite,
         domain=settings.cookie_domain or None,
         max_age=settings.refresh_token_expire_days * 86400,

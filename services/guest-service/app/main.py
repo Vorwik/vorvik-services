@@ -140,7 +140,7 @@ class UpdateGuestComplianceRequest(BaseModel):
 
 
 class GuestIdOcrRequest(BaseModel):
-    imageBase64: str | None = None
+    imageBase64: str | None = Field(default=None, max_length=8_500_000)
     mimeType: str = Field(default="image/jpeg", max_length=64)
     rawText: str = Field(default="", max_length=4000)
 
@@ -161,11 +161,14 @@ async def ocr_guest_identity(
     await require_feature(session, str(ctx.organization_id), "ai_passport_ocr")
     if not body.imageBase64 and not body.rawText.strip():
         raise HTTPException(status_code=400, detail="Upload an ID/Passport photo or provide document text.")
-    result = await extract_identity_document(
-        image_base64=body.imageBase64,
-        mime_type=body.mimeType,
-        raw_text=body.rawText,
-    )
+    try:
+        result = await extract_identity_document(
+            image_base64=body.imageBase64,
+            mime_type=body.mimeType,
+            raw_text=body.rawText,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     await set_tenant_rls_context(session, ctx.organization_id)
     await record_audit_log(
         session,

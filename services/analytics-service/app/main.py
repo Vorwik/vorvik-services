@@ -502,10 +502,12 @@ async def analytics_summary(
 
 
 def _csv_response(filename: str, headers: list[str], rows: list[list]) -> Response:
+    from vorvik_shared.security import sanitize_csv_cell
+
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(headers)
-    writer.writerows(rows)
+    writer.writerow([sanitize_csv_cell(h) for h in headers])
+    writer.writerows([[sanitize_csv_cell(cell) for cell in row] for row in rows])
     return Response(
         content=buf.getvalue().encode("utf-8"),
         media_type="text/csv; charset=utf-8",

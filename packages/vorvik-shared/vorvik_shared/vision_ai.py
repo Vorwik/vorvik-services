@@ -19,12 +19,22 @@ from typing import Any
 import httpx
 
 
+ALLOWED_VISION_MIME_TYPES = frozenset(
+    {"image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif", "application/pdf"}
+)
+MAX_VISION_BASE64_CHARS = 8_500_000  # ~6.2 MB raw decoded ceiling for serverless memory safety
+
+
 def _strip_data_url_prefix(data: str) -> tuple[str, str]:
     """Return (raw_base64, mime_type) from a data URL or raw base64 string."""
     s = (data or "").strip()
+    if len(s) > MAX_VISION_BASE64_CHARS:
+        raise ValueError("Uploaded document exceeds maximum allowed size (6 MB limit).")
     if s.startswith("data:") and "," in s:
         header, b64 = s.split(",", 1)
-        mime = header[5:].split(";")[0].strip() or "image/jpeg"
+        mime = header[5:].split(";")[0].strip().lower() or "image/jpeg"
+        if mime not in ALLOWED_VISION_MIME_TYPES:
+            raise ValueError(f"Unsupported document MIME type: {mime}")
         return b64.strip(), mime
     return s, "image/jpeg"
 
@@ -101,7 +111,9 @@ async def _call_gemini_json(
             detected_mime
             if (image_base64.strip().startswith("data:") and detected_mime)
             else (mime_type or detected_mime or "image/jpeg")
-        )
+        ).strip().lower()
+        if resolved_mime not in ALLOWED_VISION_MIME_TYPES:
+            raise ValueError(f"Unsupported document MIME type: {resolved_mime}")
         parts.append(
             {
                 "inlineData": {

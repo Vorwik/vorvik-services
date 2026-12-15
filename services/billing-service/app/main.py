@@ -987,8 +987,10 @@ async def payment_webhook(
     request: Request,
     x_vorvik_signature: str | None = Header(default=None, alias="X-Vorvik-Signature"),
 ):
+    from vorvik_shared.security import resolve_webhook_secret
+
     raw_body = await request.body()
-    secret = os.getenv("PAYMENT_WEBHOOK_SECRET", "vorvik-webhook-secret-local").encode("utf-8")
+    secret = resolve_webhook_secret("PAYMENT_WEBHOOK_SECRET", "vorvik-webhook-secret-local")
     expected = hmac.new(secret, raw_body, hashlib.sha256).hexdigest()
     if not x_vorvik_signature or not hmac.compare_digest(x_vorvik_signature, expected):
         raise HTTPException(status_code=401, detail="Invalid payment webhook signature")

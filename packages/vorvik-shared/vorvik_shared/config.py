@@ -1,4 +1,5 @@
 from functools import lru_cache
+import os
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -34,6 +35,18 @@ class Settings(BaseSettings):
     resend_from_email: str = "VORWIK Reservations <reservations@vorwik.com>"
     sales_notify_email: str = "sachinigunasekara2004@gmail.com"
     public_app_url: str = "https://vorwik.com"
+
+    @property
+    def is_production(self) -> bool:
+        return (
+            os.getenv("VERCEL") == "1"
+            or os.getenv("VORWIK_ENV", "").strip().lower() == "production"
+            or os.getenv("ENVIRONMENT", "").strip().lower() == "production"
+        )
+
+    @property
+    def effective_cookie_secure(self) -> bool:
+        return bool(self.cookie_secure or self.is_production)
 
 
 @lru_cache

@@ -50,7 +50,7 @@ class PulseSubmitRequest(BaseModel):
 
 
 class ParseMenuRequest(BaseModel):
-    imageBase64: str | None = None
+    imageBase64: str | None = Field(default=None, max_length=8_500_000)
     mimeType: str = Field(default="image/jpeg", max_length=64)
     rawText: str = Field(default="", max_length=12000)
     defaultSession: str = Field(default="breakfast", max_length=24)
@@ -104,25 +104,11 @@ async def _resolve_property_by_slug(session: AsyncSession, slug: str) -> dict[st
 
 
 async def _resolve_org_property(
-    session: AsyncSession, org_id: str, property_id: str | None
+    session: AsyncSession, ctx: TenantContext, property_id: str | None
 ) -> dict[str, Any]:
-    if property_id:
-        row = (
-            await session.execute(
-                text("SELECT id, name, slug FROM prop.properties WHERE organization_id = :org AND id = :pid"),
-                {"org": org_id, "pid": property_id},
-            )
-        ).mappings().first()
-    else:
-        row = (
-            await session.execute(
-                text("SELECT id, name, slug FROM prop.properties WHERE organization_id = :org ORDER BY created_at ASC LIMIT 1"),
-                {"org": org_id},
-            )
-        ).mappings().first()
-    if not row:
-        raise HTTPException(status_code=404, detail="Property not found.")
-    return dict(row)
+    from vorvik_shared.security import resolve_org_property_scoped
+
+    return await resolve_org_property_scoped(session, ctx, property_id, columns="id, name, slug")
 
 
 # ---------------------------------------------------------------------------
@@ -563,12 +549,15 @@ async def parse_menu_with_ai(
     await require_feature(session, str(ctx.organization_id), "reputation_intelligence")
     if not body.imageBase64 and not body.rawText.strip():
         raise HTTPException(status_code=400, detail="Provide a menu image/PDF or pasted menu text.")
-    return await extract_menu_dishes(
-        image_base64=body.imageBase64,
-        mime_type=body.mimeType,
-        raw_text=body.rawText,
-        default_session=body.defaultSession.lower() if body.defaultSession.lower() in ("breakfast", "lunch", "dinner") else "breakfast",
-    )
+    try:
+        return await extract_menu_dishes(
+            image_base64=body.imageBase64,
+            mime_type=body.mimeType,
+            raw_text=body.rawText,
+            default_session=body.defaultSession.lower() if body.defaultSession.lower() in ("breakfast", "lunch", "dinner") else "breakfast",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/api/v1/reputation/dining/dishes")
@@ -579,7 +568,7 @@ async def list_dining_dishes(
 ):
     await require_feature(session, str(ctx.organization_id), "reputation_intelligence")
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), property_id)
+    prop = await _resolve_org_property(session, ctx, property_id)
     rows = (
         await session.execute(
             text(
@@ -616,7 +605,7 @@ async def bulk_publish_dishes(
 ):
     await require_feature(session, str(ctx.organization_id), "reputation_intelligence")
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), body.propertyId)
+    prop = await _resolve_org_property(session, ctx, body.propertyId)
 
     created = []
     for item in body.dishes:
@@ -691,7 +680,7 @@ async def get_dining_leaderboard(
 ):
     await require_feature(session, str(ctx.organization_id), "reputation_intelligence")
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), property_id)
+    prop = await _resolve_org_property(session, ctx, property_id)
     since = datetime.now(timezone.utc) - timedelta(days=days)
 
     rows = (

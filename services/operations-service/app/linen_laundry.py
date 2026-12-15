@@ -18,7 +18,7 @@ from vorvik_shared.audit import record_audit_log
 from vorvik_shared.database import get_db_session, set_tenant_rls_context
 from vorvik_shared.entitlements import require_feature
 from vorvik_shared.phase11cd_schema import ensure_phase11cd_schema
-from vorvik_shared.security import TenantContext, require_permission
+from vorvik_shared.security import TenantContext, require_permission, resolve_org_property_scoped
 
 router = APIRouter(tags=["linen-laundry"])
 
@@ -75,25 +75,9 @@ class ReceiveLaundryBatchRequest(BaseModel):
 
 
 async def _resolve_org_property(
-    session: AsyncSession, org_id: str, property_id: str | None
+    session: AsyncSession, ctx: TenantContext, property_id: str | None
 ) -> dict[str, Any]:
-    if property_id:
-        row = (
-            await session.execute(
-                text("SELECT id, name FROM prop.properties WHERE organization_id = :org AND id = :pid"),
-                {"org": org_id, "pid": property_id},
-            )
-        ).mappings().first()
-    else:
-        row = (
-            await session.execute(
-                text("SELECT id, name FROM prop.properties WHERE organization_id = :org ORDER BY created_at ASC LIMIT 1"),
-                {"org": org_id},
-            )
-        ).mappings().first()
-    if not row:
-        raise HTTPException(status_code=404, detail="Property not found.")
-    return dict(row)
+    return await resolve_org_property_scoped(session, ctx, property_id, columns="id, name")
 
 
 @router.get("/api/v1/housekeeping/linen")
@@ -104,7 +88,7 @@ async def list_linen_items(
 ):
     await ensure_phase11cd_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), property_id)
+    prop = await _resolve_org_property(session, ctx, property_id)
 
     rows = (
         await session.execute(
@@ -143,7 +127,7 @@ async def upsert_linen_item(
 ):
     await ensure_phase11cd_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), body.propertyId)
+    prop = await _resolve_org_property(session, ctx, body.propertyId)
 
     existing = (
         await session.execute(
@@ -218,7 +202,7 @@ async def list_laundry_batches(
 ):
     await ensure_phase11cd_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), property_id)
+    prop = await _resolve_org_property(session, ctx, property_id)
 
     rows = (
         await session.execute(
@@ -267,7 +251,7 @@ async def send_laundry_batch(
     """Dispatch dirty linen to laundry vendor, move counts to at_laundry, and generate WhatsApp relay link."""
     await ensure_phase11cd_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), body.propertyId)
+    prop = await _resolve_org_property(session, ctx, body.propertyId)
     org_id = str(ctx.organization_id)
 
     exp_date = None
@@ -402,6 +386,7 @@ async def update_laundry_batch(
     ).mappings().first()
     if not batch:
         raise HTTPException(status_code=404, detail="Laundry batch not found.")
+    ctx.assert_tenant_scope(org_id, str(batch["property_id"]))
 
     new_vendor_name = body.vendorName.strip() if body.vendorName else str(batch["vendor_name"])
     new_vendor_phone = body.vendorPhone.strip() if body.vendorPhone is not None else str(batch["vendor_phone"] or "")
@@ -528,6 +513,7 @@ async def receive_laundry_batch(
     ).mappings().first()
     if not batch:
         raise HTTPException(status_code=404, detail="Laundry batch not found.")
+    ctx.assert_tenant_scope(org_id, str(batch["property_id"]))
 
     sent_map = {str(x["linenItemId"]): int(x["qty"]) for x in (batch["items_sent"] or [])}
     ret_payload = []

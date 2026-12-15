@@ -17,7 +17,7 @@ from vorvik_shared.database import get_db_session, set_tenant_rls_context
 from vorvik_shared.entitlements import require_feature
 from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.phase10_schema import ensure_phase10_schema
-from vorvik_shared.security import TenantContext, require_permission
+from vorvik_shared.security import TenantContext, require_permission, resolve_org_property_scoped
 from vorvik_shared.vision_ai import extract_supplier_bill
 
 router = APIRouter(tags=["kitchen-ai"])
@@ -29,7 +29,7 @@ def _client_ip(request: Request) -> str:
 
 
 class ScanBillRequest(BaseModel):
-    imageBase64: str | None = None
+    imageBase64: str | None = Field(default=None, max_length=8_500_000)
     mimeType: str = Field(default="image/jpeg", max_length=64)
     rawText: str = Field(default="", max_length=12000)
 
@@ -80,25 +80,9 @@ class StockLogCreateRequest(BaseModel):
 
 
 async def _resolve_org_property(
-    session: AsyncSession, org_id: str, property_id: str | None
+    session: AsyncSession, ctx: TenantContext, property_id: str | None
 ) -> dict[str, Any]:
-    if property_id:
-        row = (
-            await session.execute(
-                text("SELECT id, name, slug, currency_code FROM prop.properties WHERE organization_id = :org AND id = :pid"),
-                {"org": org_id, "pid": property_id},
-            )
-        ).mappings().first()
-    else:
-        row = (
-            await session.execute(
-                text("SELECT id, name, slug, currency_code FROM prop.properties WHERE organization_id = :org ORDER BY created_at ASC LIMIT 1"),
-                {"org": org_id},
-            )
-        ).mappings().first()
-    if not row:
-        raise HTTPException(status_code=404, detail="Property not found.")
-    return dict(row)
+    return await resolve_org_property_scoped(session, ctx, property_id, columns="id, name, slug, currency_code")
 
 
 @router.post("/api/v1/kitchen/bills/scan")
@@ -112,11 +96,14 @@ async def scan_kitchen_bill(
     await require_feature(session, str(ctx.organization_id), "kitchen_ai")
     if not body.imageBase64 and not body.rawText.strip():
         raise HTTPException(status_code=400, detail="Upload a supplier bill photo/PDF or provide receipt text.")
-    return await extract_supplier_bill(
-        image_base64=body.imageBase64,
-        mime_type=body.mimeType,
-        raw_text=body.rawText,
-    )
+    try:
+        return await extract_supplier_bill(
+            image_base64=body.imageBase64,
+            mime_type=body.mimeType,
+            raw_text=body.rawText,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/api/v1/kitchen/bills", status_code=status.HTTP_201_CREATED)
@@ -133,7 +120,7 @@ async def create_kitchen_bill(
     await set_tenant_rls_context(session, ctx.organization_id)
 
     org_id = str(ctx.organization_id)
-    prop = await _resolve_org_property(session, org_id, body.propertyId)
+    prop = await _resolve_org_property(session, ctx, body.propertyId)
     prop_id = str(prop["id"])
     currency = str(prop["currency_code"] or "USD")
 
@@ -405,7 +392,7 @@ async def list_kitchen_bills(
     await ensure_phase10_schema(session)
     await require_feature(session, str(ctx.organization_id), "kitchen_ai")
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), property_id)
+    prop = await _resolve_org_property(session, ctx, property_id)
 
     rows = (
         await session.execute(
@@ -451,7 +438,7 @@ async def list_kitchen_inventory(
     await ensure_phase10_schema(session)
     await require_feature(session, str(ctx.organization_id), "kitchen_ai")
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), property_id)
+    prop = await _resolve_org_property(session, ctx, property_id)
 
     rows = (
         await session.execute(
@@ -498,7 +485,7 @@ async def upsert_kitchen_inventory(
     await ensure_phase10_schema(session)
     await require_feature(session, str(ctx.organization_id), "kitchen_ai")
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), body.propertyId)
+    prop = await _resolve_org_property(session, ctx, body.propertyId)
 
     existing = (
         await session.execute(
@@ -654,7 +641,7 @@ async def get_kitchen_dashboard(
     await ensure_phase10_schema(session)
     await require_feature(session, str(ctx.organization_id), "kitchen_ai")
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), property_id)
+    prop = await _resolve_org_property(session, ctx, property_id)
     org_id = str(ctx.organization_id)
     prop_id = str(prop["id"])
 

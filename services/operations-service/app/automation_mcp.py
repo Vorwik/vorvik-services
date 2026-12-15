@@ -751,7 +751,7 @@ async def cron_run_night_audit(
         from vorvik_shared.security import decode_access_token
         token = authorization.removeprefix("Bearer ").strip()
         claims = decode_access_token(token)
-        if claims.get("role") not in ("Owner", "Superadmin"):
+        if claims.role not in ("Owner", "Superadmin"):
             raise HTTPException(status_code=403, detail="Only CRON_SECRET or Owner/Superadmin may trigger cron audit")
 
     props = (

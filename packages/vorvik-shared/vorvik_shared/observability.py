@@ -121,6 +121,11 @@ def setup_observability(app: FastAPI, service_name: str) -> None:
             response = await call_next(request)
             status_code = response.status_code
             response.headers["X-Correlation-ID"] = correlation_id
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("X-Frame-Options", "DENY")
+            response.headers.setdefault("Referrer-Policy", "no-referrer")
+            if raw_path.startswith("/api/v1/auth/"):
+                response.headers.setdefault("Cache-Control", "no-store")
             return response
         finally:
             duration = time.perf_counter() - start

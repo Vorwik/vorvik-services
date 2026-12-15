@@ -16,7 +16,7 @@ from vorvik_shared.audit import record_audit_log
 from vorvik_shared.database import get_db_session, set_tenant_rls_context
 from vorvik_shared.phase11_schema import ensure_phase11_schema
 from vorvik_shared.phase12a_schema import ensure_phase12a_schema
-from vorvik_shared.security import TenantContext, require_permission
+from vorvik_shared.security import TenantContext, require_permission, resolve_org_property_scoped
 
 router = APIRouter(tags=["front-desk-ops"])
 
@@ -85,25 +85,9 @@ class LoanItemUpdateRequest(BaseModel):
 
 
 async def _resolve_org_property(
-    session: AsyncSession, org_id: str, property_id: str | None
+    session: AsyncSession, ctx: TenantContext, property_id: str | None
 ) -> dict[str, Any]:
-    if property_id:
-        row = (
-            await session.execute(
-                text("SELECT id, name, slug FROM prop.properties WHERE organization_id = :org AND id = :pid"),
-                {"org": org_id, "pid": property_id},
-            )
-        ).mappings().first()
-    else:
-        row = (
-            await session.execute(
-                text("SELECT id, name, slug FROM prop.properties WHERE organization_id = :org ORDER BY created_at ASC LIMIT 1"),
-                {"org": org_id},
-            )
-        ).mappings().first()
-    if not row:
-        raise HTTPException(status_code=404, detail="Property not found.")
-    return dict(row)
+    return await resolve_org_property_scoped(session, ctx, property_id, columns="id, name, slug")
 
 
 # ---------------------------------------------------------------------------
@@ -120,7 +104,7 @@ async def list_shift_logbook(
 ):
     await ensure_phase11_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), property_id)
+    prop = await _resolve_org_property(session, ctx, property_id)
 
     rows = (
         await session.execute(
@@ -163,7 +147,7 @@ async def create_shift_logbook_entry(
 ):
     await ensure_phase11_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), body.propertyId)
+    prop = await _resolve_org_property(session, ctx, body.propertyId)
 
     eid = str(uuid4())
     await session.execute(
@@ -243,7 +227,7 @@ async def list_guest_traces(
 ):
     await ensure_phase11_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), property_id)
+    prop = await _resolve_org_property(session, ctx, property_id)
 
     params: dict[str, Any] = {"org": str(ctx.organization_id), "pid": str(prop["id"])}
     st_sql = ""
@@ -292,7 +276,7 @@ async def create_guest_trace(
 ):
     await ensure_phase11_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), body.propertyId)
+    prop = await _resolve_org_property(session, ctx, body.propertyId)
 
     due_dt = datetime.now(timezone.utc) + timedelta(hours=1)
     if body.dueAt:
@@ -396,7 +380,7 @@ async def list_lost_and_found(
 ):
     await ensure_phase11_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), property_id)
+    prop = await _resolve_org_property(session, ctx, property_id)
 
     rows = (
         await session.execute(
@@ -440,7 +424,7 @@ async def create_lost_and_found(
 ):
     await ensure_phase11_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), body.propertyId)
+    prop = await _resolve_org_property(session, ctx, body.propertyId)
 
     lid = str(uuid4())
     code = f"LF-{secrets.token_hex(3).upper()}"
@@ -535,7 +519,7 @@ async def list_loan_items(
 ):
     await ensure_phase11_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), property_id)
+    prop = await _resolve_org_property(session, ctx, property_id)
 
     params: dict[str, Any] = {"org": str(ctx.organization_id), "pid": str(prop["id"])}
     st_sql = ""
@@ -585,7 +569,7 @@ async def create_loan_item(
 ):
     await ensure_phase11_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), body.propertyId)
+    prop = await _resolve_org_property(session, ctx, body.propertyId)
 
     lid = str(uuid4())
     await session.execute(

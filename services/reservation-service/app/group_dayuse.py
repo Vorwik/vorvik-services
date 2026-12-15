@@ -17,7 +17,7 @@ from vorvik_shared.audit import record_audit_log
 from vorvik_shared.database import get_db_session, set_tenant_rls_context
 from vorvik_shared.phase11cd_schema import ensure_phase11cd_schema
 from vorvik_shared.phase12c_schema import ensure_phase12c_schema
-from vorvik_shared.security import TenantContext, require_permission
+from vorvik_shared.security import TenantContext, require_permission, resolve_org_property_scoped
 
 router = APIRouter(tags=["group-dayuse"])
 
@@ -63,25 +63,9 @@ class ReinstateRequest(BaseModel):
 
 
 async def _resolve_org_property(
-    session: AsyncSession, org_id: str, property_id: str | None
+    session: AsyncSession, ctx: TenantContext, property_id: str | None
 ) -> dict[str, Any]:
-    if property_id:
-        row = (
-            await session.execute(
-                text("SELECT id, name, currency_code FROM prop.properties WHERE organization_id = :org AND id = :pid"),
-                {"org": org_id, "pid": property_id},
-            )
-        ).mappings().first()
-    else:
-        row = (
-            await session.execute(
-                text("SELECT id, name, currency_code FROM prop.properties WHERE organization_id = :org ORDER BY created_at ASC LIMIT 1"),
-                {"org": org_id},
-            )
-        ).mappings().first()
-    if not row:
-        raise HTTPException(status_code=404, detail="Property not found.")
-    return dict(row)
+    return await resolve_org_property_scoped(session, ctx, property_id, columns="id, name, currency_code")
 
 
 async def _find_conflicting_rooms(
@@ -154,7 +138,7 @@ async def create_day_use_reservation(
     """Create a same-day Day-Use room booking (e.g. 10:00-17:00) without blocking overnight inventory."""
     await ensure_phase11cd_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), body.propertyId)
+    prop = await _resolve_org_property(session, ctx, body.propertyId)
 
     try:
         ud = date.fromisoformat(body.useDate[:10])
@@ -309,7 +293,7 @@ async def create_group_booking(
     """Create linked multi-room reservations under a shared group_code for 1-click Group Check-In."""
     await ensure_phase11cd_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), body.propertyId)
+    prop = await _resolve_org_property(session, ctx, body.propertyId)
 
     try:
         ci = date.fromisoformat(body.checkInDate[:10])
@@ -472,7 +456,7 @@ async def list_group_bookings(
 ):
     await ensure_phase11cd_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
-    prop = await _resolve_org_property(session, str(ctx.organization_id), property_id)
+    prop = await _resolve_org_property(session, ctx, property_id)
 
     rows = (
         await session.execute(
