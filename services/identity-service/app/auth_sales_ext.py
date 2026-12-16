@@ -34,6 +34,7 @@ from vorvik_shared.security import (
     hash_refresh_token,
     require_auth,
     require_superadmin,
+    verify_password,
 )
 
 router = APIRouter(tags=["auth-pin-sales"])
@@ -1011,4 +1012,108 @@ async def get_hotel_setup_token_info(
         "packageName": rec["package_name"],
         "used": rec["used_at"] is not None,
         "expired": rec["expires_at"] < datetime.now(timezone.utc),
+    }
+
+
+class SuperadminCredentialsUpdateRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_email: EmailStr | None = None
+    new_password: str | None = Field(default=None, min_length=10, max_length=128)
+
+
+@router.put("/api/v1/superadmin/credentials")
+async def update_superadmin_credentials(
+    body: SuperadminCredentialsUpdateRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_superadmin),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Verify current Superadmin password and rotate Superadmin email and/or password cleanly without storing secrets in code."""
+    rl = await check_rate_limit(f"ratelimit:sa-creds:{ctx.user_id}", limit=10, window_seconds=300)
+    if not rl.allowed:
+        raise HTTPException(status_code=429, detail="Too many credential update attempts. Please wait a few minutes.")
+
+    user = (
+        await session.execute(
+            text(
+                """
+                SELECT id, email, password_hash
+                FROM iam.users
+                WHERE id = :uid AND role = 'Superadmin' AND is_active = TRUE
+                """
+            ),
+            {"uid": ctx.user_id},
+        )
+    ).mappings().first()
+    if not user:
+        raise HTTPException(status_code=404, detail="Superadmin account not found")
+
+    if not verify_password(body.current_password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Current password is incorrect")
+
+    current_email = str(user["email"]).strip().lower()
+    target_email = str(body.new_email).strip().lower() if body.new_email else current_email
+    new_pw_raw = (body.new_password or "").strip() if body.new_password is not None else ""
+
+    if target_email == current_email and not new_pw_raw:
+        raise HTTPException(status_code=422, detail="Provide a new admin email or a new password to update.")
+
+    if target_email != current_email:
+        conflict = (
+            await session.execute(
+                text("SELECT id FROM iam.users WHERE LOWER(email) = :em AND id <> :uid LIMIT 1"),
+                {"em": target_email, "uid": ctx.user_id},
+            )
+        ).first()
+        if conflict:
+            raise HTTPException(status_code=409, detail="That email address is already attached to another account.")
+
+    if new_pw_raw:
+        if len(new_pw_raw) < 10:
+            raise HTTPException(status_code=422, detail="New password must be at least 10 characters.")
+        if new_pw_raw == body.current_password:
+            raise HTTPException(status_code=422, detail="New password must differ from your current password.")
+        pw_hash = hash_password(new_pw_raw)
+    else:
+        pw_hash = user["password_hash"]
+
+    await session.execute(
+        text(
+            """
+            UPDATE iam.users
+            SET email = :em,
+                password_hash = :pw,
+                email_verified = TRUE,
+                email_verified_at = COALESCE(email_verified_at, NOW())
+            WHERE id = :uid AND role = 'Superadmin'
+            """
+        ),
+        {"em": target_email, "pw": pw_hash, "uid": ctx.user_id},
+    )
+    await session.execute(
+        text("UPDATE iam.refresh_sessions SET revoked_at = NOW() WHERE user_id = :uid AND revoked_at IS NULL"),
+        {"uid": ctx.user_id},
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=target_email,
+        actor_role="Superadmin",
+        action="superadmin.credentials_updated",
+        entity_ref=str(ctx.user_id),
+        metadata={
+            "emailChanged": target_email != current_email,
+            "previousEmail": current_email,
+            "newEmail": target_email,
+            "passwordChanged": bool(new_pw_raw),
+        },
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {
+        "status": "updated",
+        "email": target_email,
+        "emailChanged": target_email != current_email,
+        "passwordChanged": bool(new_pw_raw),
     }

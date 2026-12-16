@@ -204,12 +204,12 @@ async def init_iam_schema() -> None:
                     )
         await ensure_phase6_schema(session)
         await ensure_phase13_schema(session)
-        # Bootstrap VORWIK Platform Superadmin only when explicitly configured via env
+        # Bootstrap VORWIK Platform Superadmin only if no Superadmin exists yet & env password is set
         sa_email = os.getenv("SUPERADMIN_EMAIL", "superadmin@vorwik.com").strip().lower()
         sa_raw_pw = os.getenv("SUPERADMIN_PASSWORD", "").strip()
         if sa_raw_pw:
             sa_exists = (
-                await session.execute(text("SELECT id FROM iam.users WHERE email = :em"), {"em": sa_email})
+                await session.execute(text("SELECT id FROM iam.users WHERE role = 'Superadmin' LIMIT 1"))
             ).first()
             if not sa_exists:
                 sa_pw = hash_password(sa_raw_pw)
