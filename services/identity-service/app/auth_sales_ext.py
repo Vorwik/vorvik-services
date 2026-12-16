@@ -66,8 +66,10 @@ def _slugify(value: str) -> str:
 
 
 def _pin_digest(email: str, purpose: str, pin_code: str) -> str:
-    raw = f"{email.strip().lower()}:{purpose}:{pin_code.strip()}".encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
+    settings = get_settings()
+    key = (settings.jwt_secret_key or "").encode("utf-8")
+    msg = f"{email.strip().lower()}:{purpose}:{pin_code.strip()}".encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
 def _set_refresh_cookie(response: Response, raw_token: str) -> None:
@@ -76,7 +78,7 @@ def _set_refresh_cookie(response: Response, raw_token: str) -> None:
         key=REFRESH_COOKIE_NAME,
         value=raw_token,
         httponly=True,
-        secure=settings.cookie_secure,
+        secure=settings.effective_cookie_secure,
         samesite=settings.cookie_samesite,
         domain=settings.cookie_domain or None,
         max_age=settings.refresh_token_expire_days * 86400,

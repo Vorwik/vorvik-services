@@ -160,8 +160,9 @@ def main() -> int:
 
     # G03: Superadmin Strict Isolation
     st_sa_owner, _ = http_req(f"{API}/superadmin/overview?days=30", "GET", None, hotel_a["token"])
+    sa_pw = os.environ.get("VORWIK_SUPERADMIN_PASSWORD") or os.environ.get("SUPERADMIN_PASSWORD", "")
     st_sa_login, sa_login = http_req(
-        f"{API}/auth/login", "POST", {"email": "superadmin@vorwik.com", "password": "VorvikAdmin2026!"}
+        f"{API}/auth/login", "POST", {"email": os.environ.get("VORWIK_SUPERADMIN_EMAIL", "superadmin@vorwik.com"), "password": sa_pw}
     )
     sa_tok = sa_login.get("access_token") if isinstance(sa_login, dict) else None
     st_sa_ok, sa_ov = http_req(f"{API}/superadmin/overview?days=30", "GET", None, sa_tok)

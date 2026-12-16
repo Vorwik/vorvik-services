@@ -76,7 +76,10 @@ async def main() -> None:
         # 3. Superadmin Login + Website/Platform Analytics + Sales Inquiry Pipeline
         sa_login = await c.post(
             f"{API}/auth/login",
-            json={"email": "superadmin@vorwik.com", "password": "VorvikAdmin2026!"},
+            json={
+                "email": os.environ.get("VORWIK_SUPERADMIN_EMAIL", "superadmin@vorwik.com"),
+                "password": os.environ["VORWIK_SUPERADMIN_PASSWORD"],
+            },
         )
         assert sa_login.status_code == 200 and sa_login.json()["user"]["role"] == "Superadmin", sa_login.text
         sa_hdr = {"Authorization": f"Bearer {sa_login.json()['access_token']}"}

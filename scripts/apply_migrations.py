@@ -46,8 +46,11 @@ def run_neon_http() -> None:
     endpoint = f"https://{host}/sql"
     headers = {"Neon-Connection-String": db_url, "Content-Type": "application/json"}
 
-    def exec_sql(sql: str) -> dict:
-        r = httpx.post(endpoint, headers=headers, json={"query": sql}, timeout=30.0)
+    def exec_sql(sql: str, params: list | None = None) -> dict:
+        payload: dict[str, object] = {"query": sql}
+        if params:
+            payload["params"] = params
+        r = httpx.post(endpoint, headers=headers, json=payload, timeout=30.0)
         if r.status_code != 200:
             raise RuntimeError(f"Neon SQL HTTP {r.status_code}: {r.text}")
         return r.json()
@@ -70,8 +73,9 @@ def run_neon_http() -> None:
         rev, stmts = load_migration_sql(path)
         if only_rev and rev != only_rev:
             exec_sql(
-                f"INSERT INTO public.alembic_version (version_num) VALUES ('{rev}') "
-                "ON CONFLICT (version_num) DO NOTHING"
+                "INSERT INTO public.alembic_version (version_num) VALUES ($1) "
+                "ON CONFLICT (version_num) DO NOTHING",
+                [rev],
             )
             print(f"STAMPED {rev} ({path.name})", flush=True)
             continue
@@ -83,8 +87,9 @@ def run_neon_http() -> None:
             exec_sql(sql)
             print(f"  [{idx}/{len(stmts)}] OK", flush=True)
         exec_sql(
-            f"INSERT INTO public.alembic_version (version_num) VALUES ('{rev}') "
-            "ON CONFLICT (version_num) DO NOTHING"
+            "INSERT INTO public.alembic_version (version_num) VALUES ($1) "
+            "ON CONFLICT (version_num) DO NOTHING",
+            [rev],
         )
         print(f"APPLIED {rev} OK", flush=True)
 

@@ -18,7 +18,7 @@ def main() -> None:
     # 1. Verify Alder House Sandbox backward compatibility + room_types backfill
     alder_login = c.post(
         f"{API}/auth/login",
-        json={"email": "elena.r@alderhouse.ch", "password": "Vorvik2026!"},
+        json={"email": "elena.r@alderhouse.ch", "password": os.environ["VORWIK_DEMO_PASSWORD"]},
     )
     assert alder_login.status_code == 200, f"Sandbox login failed: {alder_login.text}"
     alder_data = alder_login.json()

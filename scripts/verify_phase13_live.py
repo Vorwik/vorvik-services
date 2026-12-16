@@ -13,7 +13,7 @@ API_BASE = os.environ.get("VORWIK_API_BASE", "https://api.vorwik.com/api/v1").rs
 QA_EMAIL = os.environ.get("VORWIK_QA_EMAIL", "")
 QA_PASSWORD = os.environ.get("VORWIK_QA_PASSWORD", "")
 SUPERADMIN_EMAIL = os.environ.get("VORWIK_SUPERADMIN_EMAIL", "superadmin@vorwik.com")
-SUPERADMIN_PASSWORD = os.environ.get("VORWIK_SUPERADMIN_PASSWORD", "VorvikAdmin2026!")
+SUPERADMIN_PASSWORD = os.environ.get("VORWIK_SUPERADMIN_PASSWORD", "")
 
 
 def req(method: str, path: str, token: str | None = None, body: dict | None = None):

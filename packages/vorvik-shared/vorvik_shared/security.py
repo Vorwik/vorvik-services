@@ -155,6 +155,16 @@ def hash_refresh_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
+def _jwt_secret(settings) -> str:
+    secret = (settings.jwt_secret_key or "").strip()
+    if settings.is_production and (not secret or secret.startswith("change-me-")):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="JWT signing key is not configured for production",
+        )
+    return secret
+
+
 def create_access_token(
     *,
     user_id: str,
@@ -179,7 +189,7 @@ def create_access_token(
         "exp": int((now + timedelta(minutes=settings.access_token_expire_minutes)).timestamp()),
         "type": "access",
     }
-    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    return jwt.encode(payload, _jwt_secret(settings), algorithm=settings.jwt_algorithm)
 
 
 @dataclass(frozen=True)
@@ -217,7 +227,7 @@ class TenantContext:
 def decode_access_token(token: str) -> TenantContext:
     settings = get_settings()
     try:
-        data = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
+        data = jwt.decode(token, _jwt_secret(settings), algorithms=[settings.jwt_algorithm])
     except jwt.ExpiredSignatureError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

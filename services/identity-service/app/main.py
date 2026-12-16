@@ -162,65 +162,73 @@ async def init_iam_schema() -> None:
 
         existing = await session.execute(text("SELECT COUNT(*) FROM iam.users"))
         if (existing.scalar() or 0) == 0:
-            demo_pw = hash_password(os.getenv("VORVIK_DEMO_PASSWORD", "Vorvik2026!"))
-            seed_users = [
-                ("ST-01", "Henrik Vorvik", "henrik@vorvik.ch", "Owner", "All Properties (3)", '["*"]', "Just now"),
-                ("ST-02", "Elena Rostova", "elena.r@alderhouse.ch", "Manager", "The Alder House", f'["{ALDER_PROP_ID}"]', "2m ago"),
-                ("ST-03", "Sofia Lind", "sofia.l@alderhouse.ch", "Receptionist", "The Alder House", f'["{ALDER_PROP_ID}"]', "12m ago"),
-                ("ST-04", "Marco Totti", "marco.t@alderhouse.ch", "Housekeeping", "The Alder House", f'["{ALDER_PROP_ID}"]', "28m ago"),
-                ("ST-05", "Daniel Chen", "d.chen@vorvik.ch", "Accountant", "All Properties (3)", '["*"]', "1h ago"),
-            ]
-            for code, full_name, email, role, props_label, prop_ids, last_active in seed_users:
+            import secrets as _secrets
+
+            demo_raw = os.getenv("VORVIK_DEMO_PASSWORD", "").strip()
+            if not demo_raw and not get_settings().is_production:
+                demo_raw = _secrets.token_urlsafe(18)
+            if demo_raw:
+                demo_pw = hash_password(demo_raw)
+                seed_users = [
+                    ("ST-01", "Henrik Vorvik", "henrik@vorvik.ch", "Owner", "All Properties (3)", '["*"]', "Just now"),
+                    ("ST-02", "Elena Rostova", "elena.r@alderhouse.ch", "Manager", "The Alder House", f'["{ALDER_PROP_ID}"]', "2m ago"),
+                    ("ST-03", "Sofia Lind", "sofia.l@alderhouse.ch", "Receptionist", "The Alder House", f'["{ALDER_PROP_ID}"]', "12m ago"),
+                    ("ST-04", "Marco Totti", "marco.t@alderhouse.ch", "Housekeeping", "The Alder House", f'["{ALDER_PROP_ID}"]', "28m ago"),
+                    ("ST-05", "Daniel Chen", "d.chen@vorvik.ch", "Accountant", "All Properties (3)", '["*"]', "1h ago"),
+                ]
+                for code, full_name, email, role, props_label, prop_ids, last_active in seed_users:
+                    await session.execute(
+                        text(
+                            """
+                            INSERT INTO iam.users (
+                                organization_id, code, full_name, email, password_hash,
+                                role, properties_label, property_ids, last_active
+                            )
+                            VALUES (
+                                :org_id, :code, :full_name, :email, :password_hash,
+                                :role, :props_label, CAST(:prop_ids AS jsonb), :last_active
+                            )
+                            """
+                        ),
+                        {
+                            "org_id": DEFAULT_ORG_ID,
+                            "code": code,
+                            "full_name": full_name,
+                            "email": email,
+                            "password_hash": demo_pw,
+                            "role": role,
+                            "props_label": props_label,
+                            "prop_ids": prop_ids,
+                            "last_active": last_active,
+                        },
+                    )
+        await ensure_phase6_schema(session)
+        await ensure_phase13_schema(session)
+        # Bootstrap VORWIK Platform Superadmin only when explicitly configured via env
+        sa_email = os.getenv("SUPERADMIN_EMAIL", "superadmin@vorwik.com").strip().lower()
+        sa_raw_pw = os.getenv("SUPERADMIN_PASSWORD", "").strip()
+        if sa_raw_pw:
+            sa_exists = (
+                await session.execute(text("SELECT id FROM iam.users WHERE email = :em"), {"em": sa_email})
+            ).first()
+            if not sa_exists:
+                sa_pw = hash_password(sa_raw_pw)
                 await session.execute(
                     text(
                         """
                         INSERT INTO iam.users (
                             organization_id, code, full_name, email, password_hash,
-                            role, properties_label, property_ids, last_active
+                            role, properties_label, property_ids, last_active, status, is_active
                         )
                         VALUES (
-                            :org_id, :code, :full_name, :email, :password_hash,
-                            :role, :props_label, CAST(:prop_ids AS jsonb), :last_active
+                            :org, 'SA-01', 'VORWIK Platform Superadmin', :em, :pw,
+                            'Superadmin', 'All Platform Tenants', '["*"]'::jsonb, 'Active', 'Active', TRUE
                         )
+                        ON CONFLICT (email) DO NOTHING
                         """
                     ),
-                    {
-                        "org_id": DEFAULT_ORG_ID,
-                        "code": code,
-                        "full_name": full_name,
-                        "email": email,
-                        "password_hash": demo_pw,
-                        "role": role,
-                        "props_label": props_label,
-                        "prop_ids": prop_ids,
-                        "last_active": last_active,
-                    },
+                    {"org": DEFAULT_PLATFORM_ORG_ID, "em": sa_email, "pw": sa_pw},
                 )
-        await ensure_phase6_schema(session)
-        await ensure_phase13_schema(session)
-        # Bootstrap VORWIK Platform Superadmin idempotently
-        sa_email = os.getenv("SUPERADMIN_EMAIL", "superadmin@vorwik.com").strip().lower()
-        sa_exists = (
-            await session.execute(text("SELECT id FROM iam.users WHERE email = :em"), {"em": sa_email})
-        ).first()
-        if not sa_exists:
-            sa_pw = hash_password(os.getenv("SUPERADMIN_PASSWORD", "VorvikAdmin2026!"))
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO iam.users (
-                        organization_id, code, full_name, email, password_hash,
-                        role, properties_label, property_ids, last_active, status, is_active
-                    )
-                    VALUES (
-                        :org, 'SA-01', 'VORWIK Platform Superadmin', :em, :pw,
-                        'Superadmin', 'All Platform Tenants', '["*"]'::jsonb, 'Active', 'Active', TRUE
-                    )
-                    ON CONFLICT (email) DO NOTHING
-                    """
-                ),
-                {"org": DEFAULT_PLATFORM_ORG_ID, "em": sa_email, "pw": sa_pw},
-            )
         await session.commit()
 
 
@@ -2584,16 +2592,15 @@ async def superadmin_delete_tenant(
         text("UPDATE iam.sales_inquiries SET organization_id = NULL WHERE CAST(organization_id AS text) = :org"),
         {"org": target_uuid},
     )
-    prop_ids_sql = "SELECT id FROM prop.properties WHERE CAST(organization_id AS text) = :org"
     for extra_sql in (
         "DELETE FROM iam.refresh_sessions WHERE user_id IN (SELECT id FROM iam.users WHERE CAST(organization_id AS text) = :org)",
         "DELETE FROM iam.refresh_tokens WHERE user_id IN (SELECT id FROM iam.users WHERE CAST(organization_id AS text) = :org)",
         "DELETE FROM iam.onboarding_setup_tokens WHERE CAST(organization_id AS text) = :org",
-        f"DELETE FROM ops.laundry_batch_items WHERE batch_id IN (SELECT id FROM ops.laundry_batches WHERE property_id IN ({prop_ids_sql}))",
-        f"DELETE FROM bil.pos_order_items WHERE order_id IN (SELECT id FROM bil.pos_orders WHERE property_id IN ({prop_ids_sql}))",
-        f"DELETE FROM bil.folio_items WHERE folio_id IN (SELECT id FROM bil.folios WHERE property_id IN ({prop_ids_sql}))",
-        f"DELETE FROM bil.payments WHERE folio_id IN (SELECT id FROM bil.folios WHERE property_id IN ({prop_ids_sql}))",
-        f"DELETE FROM bil.folio_payments WHERE folio_id IN (SELECT id FROM bil.folios WHERE property_id IN ({prop_ids_sql}))",
+        "DELETE FROM ops.laundry_batch_items WHERE batch_id IN (SELECT id FROM ops.laundry_batches WHERE property_id IN (SELECT id FROM prop.properties WHERE CAST(organization_id AS text) = :org))",
+        "DELETE FROM bil.pos_order_items WHERE order_id IN (SELECT id FROM bil.pos_orders WHERE property_id IN (SELECT id FROM prop.properties WHERE CAST(organization_id AS text) = :org))",
+        "DELETE FROM bil.folio_items WHERE folio_id IN (SELECT id FROM bil.folios WHERE property_id IN (SELECT id FROM prop.properties WHERE CAST(organization_id AS text) = :org))",
+        "DELETE FROM bil.payments WHERE folio_id IN (SELECT id FROM bil.folios WHERE property_id IN (SELECT id FROM prop.properties WHERE CAST(organization_id AS text) = :org))",
+        "DELETE FROM bil.folio_payments WHERE folio_id IN (SELECT id FROM bil.folios WHERE property_id IN (SELECT id FROM prop.properties WHERE CAST(organization_id AS text) = :org))",
     ):
         try:
             async with session.begin_nested():
@@ -2629,16 +2636,24 @@ async def superadmin_delete_tenant(
         )
     ).all()
 
-    tables = [(r[0], r[1]) for r in tbl_rows]
+    import re as _re
+    from sqlalchemy import String as _SAString, cast as _sa_cast, column as _sa_column, delete as _sa_delete, table as _sa_table
+
+    allowed_schemas = {"ops", "bil", "gst", "res", "prop", "ana", "iam", "public"}
+    tables = [
+        (r[0], r[1])
+        for r in tbl_rows
+        if r[0] in allowed_schemas and _re.fullmatch(r"[a-z_][a-z0-9_]*", str(r[1] or ""))
+    ]
     last_errors: dict[str, str] = {}
     for _ in range(5):
         remaining: list[tuple[str, str]] = []
         for sch, tbl in tables:
             try:
                 async with session.begin_nested():
+                    tbl_expr = _sa_table(tbl, _sa_column("organization_id"), schema=sch)
                     await session.execute(
-                        text(f'DELETE FROM "{sch}"."{tbl}" WHERE CAST(organization_id AS text) = :org'),
-                        {"org": target_uuid},
+                        _sa_delete(tbl_expr).where(_sa_cast(tbl_expr.c.organization_id, _SAString) == target_uuid)
                     )
                 last_errors.pop(f"{sch}.{tbl}", None)
             except Exception as exc:

@@ -28,11 +28,12 @@ SERVICE_METRICS_URLS = [
 ]
 
 
-def _login(email: str, password: str = "Vorvik2026!") -> tuple[str, httpx.Response]:
+def _login(email: str, password: str | None = None) -> tuple[str, httpx.Response]:
+    resolved_pw = password or os.environ["VORWIK_DEMO_PASSWORD"]
     with httpx.Client(timeout=10.0) as client:
         resp = client.post(
             f"{GATEWAY_URL}/auth/login",
-            json={"email": email, "password": password},
+            json={"email": email, "password": resolved_pw},
         )
         assert resp.status_code == 200, f"Login failed for {email}: {resp.status_code} {resp.text}"
         return resp.json()["access_token"], resp

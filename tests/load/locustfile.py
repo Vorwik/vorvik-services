@@ -19,7 +19,7 @@ def authenticate_once(environment, **_kwargs):
     host = (environment.host or "http://gateway:8000").rstrip("/")
     resp = httpx.post(
         f"{host}/api/v1/auth/login",
-        json={"email": "elena.r@alderhouse.ch", "password": "Vorvik2026!"},
+        json={"email": "elena.r@alderhouse.ch", "password": os.environ.get("VORWIK_DEMO_PASSWORD", "")},
         timeout=10.0,
     )
     if resp.status_code == 200:
