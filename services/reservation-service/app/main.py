@@ -2650,7 +2650,7 @@ async def export_room_ical_feed(
                   AND room_number = :rn
                   AND is_active = TRUE
                   AND (
-                      block_type = 'OOO'
+                      block_type IN ('OOO', 'MAINTENANCE', 'OWNER')
                       OR (block_type = 'ICAL' AND (channel_connection_id IS NULL OR CAST(channel_connection_id AS text) <> :cid))
                   )
                   AND end_date >= :cutoff

@@ -26,6 +26,23 @@ VALID_OPERATIONAL_STATUSES = (
 
 RESTRICTING_OPERATIONAL_STATUSES = {"Maintenance", "Blocked", "Out of Order"}
 
+VALID_ROOM_BLOCK_TYPES = ("MAINTENANCE", "OWNER", "OOO")
+
+
+def normalize_room_block_type(raw: str) -> str:
+    """Normalize room block purpose into canonical R4 DB code ('MAINTENANCE', 'OWNER', or 'OOO')."""
+    val = (raw or "MAINTENANCE").strip().lower()
+    if val in ("owner", "owner use", "owner_use", "owner-use", "personal"):
+        return "OWNER"
+    if val in ("maintenance", "maint", "repair"):
+        return "MAINTENANCE"
+    if val in ("ooo", "out of order", "out_of_order", "blocked"):
+        return "OOO"
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail=f"Unsupported blockType '{raw}'. Allowed values: MAINTENANCE, OWNER, OOO.",
+    )
+
 STANDARD_ALLOWED_TRANSITIONS: dict[str, tuple[str, ...]] = {
     "Available": ("Reserved", "Occupied", "Dirty", "Cleaning", "Inspected", "Maintenance", "Blocked"),
     "Reserved": ("Available", "Occupied", "Dirty", "Maintenance", "Blocked"),
@@ -687,3 +704,132 @@ def expand_unavailable_dormitory_units(
                 break
 
     return unavailable
+
+
+async def validate_and_lock_room_block_window(
+    session: AsyncSession,
+    property_id: str,
+    room_number: str,
+    start_date: date,
+    end_date: date,
+    reason: str,
+    *,
+    exclude_block_id: str | None = None,
+) -> dict:
+    """
+    Validate reason/dates, lock unit & dormitory hierarchy, and prevent overlaps with active reservations
+    or existing active room blocks (across individual units, Dormitory Halls, and Dormitory Beds).
+    """
+    clean_reason = (reason or "").strip()
+    if len(clean_reason) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A written reason (minimum 2 characters) is required when blocking a room.",
+        )
+    if end_date <= start_date:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="endDate must be strictly after startDate.",
+        )
+
+    unit = await acquire_unit_reservation_lock(session, property_id, room_number)
+    if not unit:
+        raise HTTPException(status_code=404, detail=f"Accommodation unit '{room_number}' not found in property.")
+
+    canonical_rn = unit["room_number"]
+
+    # 1. Check active reservations on unit itself, parent hall (if bed), or any child beds (if hall)
+    res_targets = [canonical_rn]
+    if unit["category"] == "dormitory_bed" and unit.get("parent_hall_room_number"):
+        res_targets.append(unit["parent_hall_room_number"])
+
+    direct_res = (
+        await session.execute(
+            text(
+                """
+                SELECT r.code, r.guest_name, r.room_number, r.dates_full
+                FROM res.reservations r
+                WHERE r.property_id = :pid
+                  AND r.booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
+                  AND r.stay_range && daterange(:sd, :ed, '[)')
+                  AND (
+                      r.room_number = ANY(:targets)
+                      OR (
+                          :is_hall = TRUE AND r.room_number IN (
+                              SELECT b.room_number FROM prop.rooms b
+                              WHERE b.parent_unit_id = :unit_id AND b.is_active = TRUE
+                          )
+                      )
+                  )
+                LIMIT 1
+                """
+            ),
+            {
+                "pid": property_id,
+                "targets": res_targets,
+                "is_hall": unit["category"] == "dormitory_hall",
+                "unit_id": str(unit["id"]),
+                "sd": start_date,
+                "ed": end_date,
+            },
+        )
+    ).mappings().first()
+    if direct_res:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Cannot block {canonical_rn} ({start_date} → {end_date}): "
+                f"active reservation {direct_res['code']} ({direct_res['guest_name']} in {direct_res['room_number']}, "
+                f"{direct_res['dates_full']}) overlaps. Move or cancel reservation first."
+            ),
+        )
+
+    # 2. Check active overlapping blocks on unit itself, parent hall (if bed), or child beds (if hall)
+    excl_blk_clause = "AND blk.id <> CAST(:excl_blk AS uuid)" if exclude_block_id else ""
+    blk_params: dict[str, Any] = {
+        "pid": property_id,
+        "targets": res_targets,
+        "is_hall": unit["category"] == "dormitory_hall",
+        "unit_id": str(unit["id"]),
+        "sd": start_date,
+        "ed": end_date,
+    }
+    if exclude_block_id:
+        blk_params["excl_blk"] = exclude_block_id
+
+    blk_overlap = (
+        await session.execute(
+            text(
+                f"""
+                SELECT blk.id, blk.room_number, blk.block_type, blk.start_date, blk.end_date, blk.reason
+                FROM prop.room_blocks blk
+                WHERE blk.property_id = :pid
+                  AND blk.is_active = TRUE
+                  AND blk.block_range && daterange(:sd, :ed, '[)')
+                  {excl_blk_clause}
+                  AND (
+                      blk.room_number = ANY(:targets)
+                      OR (
+                          :is_hall = TRUE AND blk.room_number IN (
+                              SELECT b.room_number FROM prop.rooms b
+                              WHERE b.parent_unit_id = :unit_id AND b.is_active = TRUE
+                          )
+                      )
+                  )
+                LIMIT 1
+                """
+            ),
+            blk_params,
+        )
+    ).mappings().first()
+    if blk_overlap:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"{canonical_rn} already has an overlapping {blk_overlap['block_type']} block "
+                f"on {blk_overlap['room_number']} ({blk_overlap['start_date']} → {blk_overlap['end_date']}): "
+                f"{blk_overlap['reason']}"
+            ),
+        )
+
+    return unit

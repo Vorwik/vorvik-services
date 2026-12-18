@@ -5,16 +5,17 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.audit import record_audit_log
@@ -25,8 +26,10 @@ from vorvik_shared.dormitory_locks import (
     VALID_OPERATIONAL_STATUSES,
     apply_parent_hall_operational_restriction,
     derive_effective_operational_status,
+    normalize_room_block_type,
     operational_status_to_flags,
     record_room_status_change,
+    validate_and_lock_room_block_window,
     validate_room_status_transition,
 )
 from vorvik_shared.entitlements import require_quota
@@ -42,6 +45,7 @@ from vorvik_shared.phase16_r1_schema import (
     ensure_property_default_facilities,
 )
 from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
+from vorvik_shared.phase18_r4_schema import ensure_phase18_r4_schema
 from vorvik_shared.security import (
     TenantContext,
     decode_access_token,
@@ -411,6 +415,28 @@ class UpdatePhotoRequest(BaseModel):
 class ReorderPhotosRequest(BaseModel):
     propertyId: str | None = None
     photoIds: list[str] = Field(min_length=1, max_length=50)
+
+
+class CreateRoomBlockRequest(BaseModel):
+    propertyId: str | None = None
+    roomNumber: str = Field(min_length=1, max_length=32)
+    blockType: str = Field(default="MAINTENANCE", max_length=32)
+    startDate: date
+    endDate: date
+    reason: str = Field(min_length=2, max_length=500)
+
+
+class UpdateRoomBlockRequest(BaseModel):
+    propertyId: str | None = None
+    blockType: str | None = Field(default=None, max_length=32)
+    startDate: date | None = None
+    endDate: date | None = None
+    reason: str | None = Field(default=None, min_length=2, max_length=500)
+
+
+class ReleaseRoomBlockRequest(BaseModel):
+    releaseReason: str = Field(default="", max_length=500)
+    restoreStatus: str | None = Field(default=None, max_length=32)
 
 
 # ---------------------------------------------------------------------------
@@ -932,6 +958,613 @@ async def create_dormitory_hall_with_beds(
         "category": "dormitory_hall",
         "bedCount": len(created_beds),
         "beds": created_beds,
+    }
+
+
+# ---------------------------------------------------------------------------
+# R4 Room Blocking Endpoints (Maintenance & Owner Use with Reason + Date Range)
+# ---------------------------------------------------------------------------
+def _require_block_permission(ctx: TenantContext, block_type: str) -> None:
+    can_manage = ctx.has_permission("rooms:manage") or ctx.has_permission("operations:manage")
+    can_front_desk = can_manage or ctx.has_permission("operations:front_desk")
+    can_hk = can_front_desk or ctx.has_permission("operations:housekeeping")
+    if block_type == "OWNER":
+        if not can_front_desk:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Front Desk or Management permission is required to place or release Owner Use blocks.",
+            )
+        return
+    if not can_hk:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Maintenance, Housekeeping, Front Desk, or Management permission is required to manage maintenance blocks.",
+        )
+
+
+def _block_target_op_status(block_type: str) -> str:
+    return "Maintenance" if block_type == "MAINTENANCE" else "Blocked"
+
+
+def _serialize_room_block(row: dict[str, Any], today_d: date) -> dict[str, Any]:
+    sd: date = row["start_date"]
+    ed: date = row["end_date"]
+    is_act = bool(row.get("is_active", True))
+    if not is_act:
+        lifecycle = "Released"
+    elif sd <= today_d < ed:
+        lifecycle = "Active Now"
+    elif sd > today_d:
+        lifecycle = "Scheduled"
+    else:
+        lifecycle = "Completed"
+    btype = (row.get("block_type") or "OOO").upper()
+    return {
+        "id": str(row["id"]),
+        "roomId": str(row["room_id"]) if row.get("room_id") else None,
+        "roomNumber": row["room_number"],
+        "unitName": row.get("unit_name") or row["room_number"],
+        "roomType": row.get("room_type") or "",
+        "category": row.get("category") or "standard_room",
+        "blockType": btype,
+        "blockLabel": "Owner Use" if btype == "OWNER" else ("Maintenance" if btype == "MAINTENANCE" else ("iCal Sync" if btype == "ICAL" else "OOO / Maintenance")),
+        "startDate": sd.isoformat(),
+        "endDate": ed.isoformat(),
+        "nights": max(1, (ed - sd).days),
+        "reason": row.get("reason") or "",
+        "maintenanceTicketId": str(row["maintenance_ticket_id"]) if row.get("maintenance_ticket_id") else None,
+        "isActive": is_act,
+        "lifecycle": lifecycle,
+        "createdByEmail": row.get("created_by_email") or "",
+        "createdByName": row.get("created_by_name") or "",
+        "createdAt": row["created_at"].isoformat() if row.get("created_at") else None,
+        "releasedAt": row["released_at"].isoformat() if row.get("released_at") else None,
+        "releasedByEmail": row.get("released_by_email") or "",
+        "releaseReason": row.get("release_reason") or "",
+    }
+
+
+@router.get("/api/v1/rooms/blocks")
+async def list_room_blocks(
+    property_id: str | None = Query(default=None),
+    room_number: str | None = Query(default=None),
+    block_type: str | None = Query(default=None),
+    include_released: bool = Query(default=False),
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """List room blocks (Maintenance, Owner Use, OOO, iCal) with date range and reason metadata."""
+    await ensure_phase16_r1_schema(session)
+    await ensure_phase18_r4_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, property_id, columns="id")
+    prop_id = str(prop["id"])
+
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT blk.id, blk.room_id, blk.room_number, blk.block_type, blk.start_date, blk.end_date,
+                       blk.reason, blk.maintenance_ticket_id, blk.is_active,
+                       blk.created_by_email, blk.created_by_name, blk.created_at,
+                       blk.released_at, blk.released_by_email, blk.release_reason,
+                       r.unit_name, r.room_type, r.category
+                FROM prop.room_blocks blk
+                LEFT JOIN prop.rooms r ON r.property_id = blk.property_id AND r.room_number = blk.room_number AND r.is_active = TRUE
+                WHERE blk.organization_id = :org AND blk.property_id = :pid
+                  AND (:inc_rel = TRUE OR blk.is_active = TRUE)
+                ORDER BY blk.is_active DESC, blk.start_date ASC, blk.created_at DESC
+                LIMIT 500
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "inc_rel": include_released},
+        )
+    ).mappings().all()
+
+    today_d = date.today()
+    items = [_serialize_room_block(dict(r), today_d) for r in rows]
+
+    if room_number:
+        rn_q = room_number.strip().lower()
+        items = [x for x in items if x["roomNumber"].lower() == rn_q or x["unitName"].lower() == rn_q]
+    if block_type and block_type.strip().upper() != "ALL":
+        bt_q = block_type.strip().upper()
+        if bt_q == "MAINTENANCE_ALL":
+            items = [x for x in items if x["blockType"] in ("MAINTENANCE", "OOO")]
+        else:
+            items = [x for x in items if x["blockType"] == bt_q]
+    if start_date:
+        items = [x for x in items if x["endDate"] > start_date.isoformat()]
+    if end_date:
+        items = [x for x in items if x["startDate"] < end_date.isoformat()]
+
+    active_items = [x for x in items if x["isActive"]]
+    return {
+        "propertyId": prop_id,
+        "summary": {
+            "activeTotal": len(active_items),
+            "maintenanceCount": sum(1 for x in active_items if x["blockType"] in ("MAINTENANCE", "OOO")),
+            "ownerUseCount": sum(1 for x in active_items if x["blockType"] == "OWNER"),
+            "coveringTodayCount": sum(1 for x in active_items if x["lifecycle"] == "Active Now"),
+            "scheduledFutureCount": sum(1 for x in active_items if x["lifecycle"] == "Scheduled"),
+        },
+        "blocks": items,
+    }
+
+
+@router.post("/api/v1/rooms/blocks", status_code=status.HTTP_201_CREATED)
+async def create_room_block(
+    body: CreateRoomBlockRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Create a Maintenance or Owner Use block on a room, dormitory hall, bed, or villa for a date range & reason."""
+    await ensure_phase16_r1_schema(session)
+    await ensure_phase17_r2_schema(session)
+    await ensure_phase18_r4_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, body.propertyId, columns="id")
+    prop_id = str(prop["id"])
+
+    norm_type = normalize_room_block_type(body.blockType)
+    _require_block_permission(ctx, norm_type)
+
+    clean_reason = body.reason.strip()
+    unit = await validate_and_lock_room_block_window(
+        session,
+        prop_id,
+        body.roomNumber.strip(),
+        body.startDate,
+        body.endDate,
+        clean_reason,
+    )
+    canonical_rn = unit["room_number"]
+    room_id = str(unit["id"])
+    block_id = str(uuid4())
+
+    try:
+        await session.execute(
+            text(
+                """
+                INSERT INTO prop.room_blocks (
+                    id, organization_id, property_id, room_id, room_number, block_type,
+                    start_date, end_date, reason, is_active,
+                    created_by, created_by_email, created_by_name
+                )
+                VALUES (
+                    :id, :org, :pid, :rid, :rn, :btype,
+                    :sd, :ed, :reason, TRUE,
+                    :by, :bemail, :bname
+                )
+                """
+            ),
+            {
+                "id": block_id,
+                "org": ctx.organization_id,
+                "pid": prop_id,
+                "rid": room_id,
+                "rn": canonical_rn,
+                "btype": norm_type,
+                "sd": body.startDate,
+                "ed": body.endDate,
+                "reason": clean_reason,
+                "by": ctx.user_id,
+                "bemail": ctx.email,
+                "bname": ctx.full_name or ctx.email,
+            },
+        )
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Room {canonical_rn} already has an overlapping block during {body.startDate} → {body.endDate}.",
+        ) from exc
+
+    today_d = date.today()
+    status_updated = None
+    if body.startDate <= today_d < body.endDate:
+        prev_op = derive_effective_operational_status(
+            unit["occupancy"], unit["housekeeping"], unit["operational_status"]
+        )
+        target_op = _block_target_op_status(norm_type)
+        _, next_occ, next_hk = operational_status_to_flags(target_op)
+        note_prefix = "Owner Use" if norm_type == "OWNER" else "Maintenance Block"
+        await session.execute(
+            text(
+                """
+                UPDATE prop.rooms
+                SET operational_status = :op,
+                    occupancy = :occ,
+                    housekeeping = :hk,
+                    occupant_or_note = :note
+                WHERE id = :rid
+                """
+            ),
+            {
+                "op": target_op,
+                "occ": next_occ,
+                "hk": next_hk,
+                "note": f"{note_prefix}: {clean_reason[:80]}",
+                "rid": room_id,
+            },
+        )
+        if prev_op != target_op:
+            await record_room_status_change(
+                session,
+                organization_id=ctx.organization_id,
+                property_id=prop_id,
+                room_id=room_id,
+                room_number=canonical_rn,
+                actor_id=ctx.user_id,
+                actor_email=ctx.email,
+                actor_name=ctx.full_name,
+                actor_role=ctx.role,
+                previous_state=prev_op,
+                new_state=target_op,
+                reason=f"{note_prefix} ({body.startDate} → {body.endDate}): {clean_reason}",
+                source="room_block",
+                ip_address=_client_ip(request),
+            )
+        status_updated = target_op
+    else:
+        await record_audit_log(
+            session,
+            organization_id=ctx.organization_id,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_role=ctx.role,
+            property_id=prop_id,
+            action="room_block.created",
+            entity_ref=canonical_rn,
+            metadata={
+                "blockId": block_id,
+                "blockType": norm_type,
+                "startDate": body.startDate.isoformat(),
+                "endDate": body.endDate.isoformat(),
+            },
+            reason=clean_reason,
+            ip_address=_client_ip(request),
+        )
+
+    await write_outbox_event(
+        session,
+        organization_id=ctx.organization_id,
+        property_id=UUID(prop_id),
+        aggregate_type="room_block",
+        aggregate_id=UUID(block_id),
+        event_type="room_block.created",
+        payload={
+            "blockId": block_id,
+            "roomNumber": canonical_rn,
+            "blockType": norm_type,
+            "startDate": body.startDate.isoformat(),
+            "endDate": body.endDate.isoformat(),
+            "reason": clean_reason,
+        },
+    )
+    await session.commit()
+    await cache_set_json(
+        f"room_status:version:{prop_id}",
+        {"ts": datetime.now(timezone.utc).isoformat(), "room": canonical_rn, "status": status_updated or "ScheduledBlock"},
+        ttl_seconds=3600,
+    )
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    await cache_delete_prefix("pub:hotel:")
+
+    return {
+        "id": block_id,
+        "roomId": room_id,
+        "roomNumber": canonical_rn,
+        "blockType": norm_type,
+        "blockLabel": "Owner Use" if norm_type == "OWNER" else ("Maintenance" if norm_type == "MAINTENANCE" else "OOO / Maintenance"),
+        "startDate": body.startDate.isoformat(),
+        "endDate": body.endDate.isoformat(),
+        "nights": (body.endDate - body.startDate).days,
+        "reason": clean_reason,
+        "lifecycle": "Active Now" if body.startDate <= today_d < body.endDate else ("Scheduled" if body.startDate > today_d else "Completed"),
+        "operationalStatusUpdated": status_updated,
+        "isActive": True,
+    }
+
+
+@router.patch("/api/v1/rooms/blocks/{block_id}")
+async def update_room_block(
+    block_id: str,
+    body: UpdateRoomBlockRequest,
+    request: Request,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Update a Maintenance or Owner Use room block's dates, type, or reason."""
+    await ensure_phase16_r1_schema(session)
+    await ensure_phase17_r2_schema(session)
+    await ensure_phase18_r4_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, body.propertyId or property_id, columns="id")
+    prop_id = str(prop["id"])
+
+    existing = (
+        await session.execute(
+            text(
+                """
+                SELECT id, room_id, room_number, block_type, start_date, end_date, reason
+                FROM prop.room_blocks
+                WHERE id = :bid AND organization_id = :org AND property_id = :pid AND is_active = TRUE
+                FOR UPDATE
+                """
+            ),
+            {"bid": block_id, "org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().first()
+    if not existing:
+        raise HTTPException(status_code=404, detail="Active room block not found")
+    if (existing["block_type"] or "").upper() == "ICAL":
+        raise HTTPException(status_code=409, detail="External OTA iCal blocks cannot be edited directly.")
+
+    old_type = (existing["block_type"] or "MAINTENANCE").upper()
+    new_type = normalize_room_block_type(body.blockType) if body.blockType is not None else old_type
+    _require_block_permission(ctx, old_type)
+    _require_block_permission(ctx, new_type)
+
+    new_sd = body.startDate or existing["start_date"]
+    new_ed = body.endDate or existing["end_date"]
+    new_reason = body.reason.strip() if body.reason is not None else (existing["reason"] or "").strip()
+
+    unit = await validate_and_lock_room_block_window(
+        session,
+        prop_id,
+        existing["room_number"],
+        new_sd,
+        new_ed,
+        new_reason,
+        exclude_block_id=block_id,
+    )
+
+    try:
+        await session.execute(
+            text(
+                """
+                UPDATE prop.room_blocks
+                SET block_type = :btype, start_date = :sd, end_date = :ed, reason = :reason, updated_at = NOW()
+                WHERE id = :bid AND organization_id = :org AND property_id = :pid
+                """
+            ),
+            {"btype": new_type, "sd": new_sd, "ed": new_ed, "reason": new_reason, "bid": block_id, "org": ctx.organization_id, "pid": prop_id},
+        )
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Updated range {new_sd} → {new_ed} overlaps another active block on {existing['room_number']}.",
+        ) from exc
+
+    today_d = date.today()
+    prev_op = derive_effective_operational_status(unit["occupancy"], unit["housekeeping"], unit["operational_status"])
+    was_today = existing["start_date"] <= today_d < existing["end_date"]
+    is_today = new_sd <= today_d < new_ed
+
+    if is_today:
+        target_op = _block_target_op_status(new_type)
+        _, next_occ, next_hk = operational_status_to_flags(target_op)
+        await session.execute(
+            text("UPDATE prop.rooms SET operational_status = :op, occupancy = :occ, housekeeping = :hk, occupant_or_note = :note WHERE id = :rid"),
+            {"op": target_op, "occ": next_occ, "hk": next_hk, "note": new_reason[:80], "rid": str(unit["id"])},
+        )
+        if prev_op != target_op:
+            await record_room_status_change(
+                session,
+                organization_id=ctx.organization_id,
+                property_id=prop_id,
+                room_id=unit["id"],
+                room_number=unit["room_number"],
+                actor_id=ctx.user_id,
+                actor_email=ctx.email,
+                actor_name=ctx.full_name,
+                actor_role=ctx.role,
+                previous_state=prev_op,
+                new_state=target_op,
+                reason=f"Updated room block ({new_sd} → {new_ed}): {new_reason}",
+                source="room_block",
+                ip_address=_client_ip(request),
+            )
+    elif was_today and not is_today and prev_op in ("Blocked", "Maintenance"):
+        restore_op = "Dirty" if new_type in ("MAINTENANCE", "OOO") else "Available"
+        _, next_occ, next_hk = operational_status_to_flags(restore_op)
+        await session.execute(
+            text("UPDATE prop.rooms SET operational_status = :op, occupancy = :occ, housekeeping = :hk, occupant_or_note = '' WHERE id = :rid"),
+            {"op": restore_op, "occ": next_occ, "hk": next_hk, "rid": str(unit["id"])},
+        )
+        await record_room_status_change(
+            session,
+            organization_id=ctx.organization_id,
+            property_id=prop_id,
+            room_id=unit["id"],
+            room_number=unit["room_number"],
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_name=ctx.full_name,
+            actor_role=ctx.role,
+            previous_state=prev_op,
+            new_state=restore_op,
+            reason=f"Block rescheduled to {new_sd} → {new_ed}",
+            source="room_block",
+            ip_address=_client_ip(request),
+        )
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="room_block.updated",
+        entity_ref=unit["room_number"],
+        metadata={"blockId": block_id, "blockType": new_type, "startDate": new_sd.isoformat(), "endDate": new_ed.isoformat()},
+        reason=new_reason,
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    await cache_set_json(
+        f"room_status:version:{prop_id}",
+        {"ts": datetime.now(timezone.utc).isoformat(), "room": unit["room_number"], "status": "BlockUpdated"},
+        ttl_seconds=3600,
+    )
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    await cache_delete_prefix("pub:hotel:")
+    return {
+        "id": block_id,
+        "roomNumber": unit["room_number"],
+        "blockType": new_type,
+        "startDate": new_sd.isoformat(),
+        "endDate": new_ed.isoformat(),
+        "nights": (new_ed - new_sd).days,
+        "reason": new_reason,
+        "isActive": True,
+    }
+
+
+@router.post("/api/v1/rooms/blocks/{block_id}/release")
+@router.delete("/api/v1/rooms/blocks/{block_id}")
+async def release_room_block(
+    block_id: str,
+    request: Request,
+    property_id: str | None = Query(default=None),
+    body: ReleaseRoomBlockRequest | None = Body(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Release / remove an active Maintenance or Owner Use block early and restore room inventory."""
+    await ensure_phase16_r1_schema(session)
+    await ensure_phase17_r2_schema(session)
+    await ensure_phase18_r4_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, property_id, columns="id")
+    prop_id = str(prop["id"])
+
+    blk = (
+        await session.execute(
+            text(
+                """
+                SELECT id, room_id, room_number, block_type, start_date, end_date, reason, maintenance_ticket_id
+                FROM prop.room_blocks
+                WHERE id = :bid AND organization_id = :org AND property_id = :pid AND is_active = TRUE
+                FOR UPDATE
+                """
+            ),
+            {"bid": block_id, "org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().first()
+    if not blk:
+        raise HTTPException(status_code=404, detail="Active room block not found")
+
+    btype = (blk["block_type"] or "MAINTENANCE").upper()
+    _require_block_permission(ctx, btype)
+    rel_reason = (body.releaseReason.strip() if body and body.releaseReason else "") or "Released by staff"
+
+    await session.execute(
+        text(
+            """
+            UPDATE prop.room_blocks
+            SET is_active = FALSE, released_at = NOW(), released_by = :uid,
+                released_by_email = :uemail, release_reason = :rreason, updated_at = NOW()
+            WHERE id = :bid AND organization_id = :org AND property_id = :pid
+            """
+        ),
+        {"bid": block_id, "org": ctx.organization_id, "pid": prop_id, "uid": ctx.user_id, "uemail": ctx.email, "rreason": rel_reason},
+    )
+
+    today_d = date.today()
+    restored_to: str | None = None
+    if blk["start_date"] <= today_d < blk["end_date"]:
+        other_today = (
+            await session.execute(
+                text(
+                    """
+                    SELECT id FROM prop.room_blocks
+                    WHERE property_id = :pid AND room_number = :rn AND is_active = TRUE
+                      AND start_date <= :td AND end_date > :td
+                    LIMIT 1
+                    """
+                ),
+                {"pid": prop_id, "rn": blk["room_number"], "td": today_d},
+            )
+        ).first()
+        if not other_today:
+            rm = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id, occupancy, housekeeping, operational_status
+                        FROM prop.rooms
+                        WHERE property_id = :pid AND room_number = :rn AND is_active = TRUE
+                        """
+                    ),
+                    {"pid": prop_id, "rn": blk["room_number"]},
+                )
+            ).mappings().first()
+            if rm:
+                prev_op = derive_effective_operational_status(
+                    rm["occupancy"], rm["housekeeping"], rm["operational_status"]
+                )
+                if prev_op in ("Blocked", "Maintenance"):
+                    default_restore = "Dirty" if btype in ("MAINTENANCE", "OOO") else "Available"
+                    target_restore = body.restoreStatus if (body and body.restoreStatus) else default_restore
+                    next_op, next_occ, next_hk = operational_status_to_flags(target_restore)
+                    await session.execute(
+                        text(
+                            "UPDATE prop.rooms SET operational_status = :op, occupancy = :occ, housekeeping = :hk, occupant_or_note = '' WHERE id = :rid"
+                        ),
+                        {"op": next_op, "occ": next_occ, "hk": next_hk, "rid": str(rm["id"])},
+                    )
+                    await record_room_status_change(
+                        session,
+                        organization_id=ctx.organization_id,
+                        property_id=prop_id,
+                        room_id=rm["id"],
+                        room_number=blk["room_number"],
+                        actor_id=ctx.user_id,
+                        actor_email=ctx.email,
+                        actor_name=ctx.full_name,
+                        actor_role=ctx.role,
+                        previous_state=prev_op,
+                        new_state=next_op,
+                        reason=f"Block released: {rel_reason}",
+                        source="room_block",
+                        ip_address=_client_ip(request),
+                    )
+                    restored_to = next_op
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="room_block.released",
+        entity_ref=blk["room_number"],
+        metadata={"blockId": block_id, "blockType": btype, "restoredStatus": restored_to},
+        reason=rel_reason,
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    await cache_set_json(
+        f"room_status:version:{prop_id}",
+        {"ts": datetime.now(timezone.utc).isoformat(), "room": blk["room_number"], "status": restored_to or "BlockReleased"},
+        ttl_seconds=3600,
+    )
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    await cache_delete_prefix("pub:hotel:")
+    return {
+        "status": "released",
+        "id": block_id,
+        "roomNumber": blk["room_number"],
+        "restoredStatus": restored_to,
     }
 
 
@@ -2026,6 +2659,26 @@ async def get_accommodation_details(
     max_children = int(rm["max_children"] if rm["max_children"] is not None else (rm["rt_max_children"] or 0))
     total_cap = int(rm["total_capacity"] if rm["total_capacity"] is not None else (max_adults + max_children))
 
+    rel_blocks = (
+        await session.execute(
+            text(
+                """
+                SELECT blk.id, blk.room_id, blk.room_number, blk.block_type, blk.start_date, blk.end_date,
+                       blk.reason, blk.maintenance_ticket_id, blk.is_active,
+                       blk.created_by_email, blk.created_by_name, blk.created_at,
+                       blk.released_at, blk.released_by_email, blk.release_reason
+                FROM prop.room_blocks blk
+                WHERE blk.organization_id = :org AND blk.property_id = :pid
+                  AND blk.is_active = TRUE
+                  AND blk.room_number = ANY(:targets)
+                ORDER BY blk.start_date ASC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "targets": res_targets},
+        )
+    ).mappings().all()
+    today_d = date.today()
+
     return {
         "uuid": room_id,
         "id": rm["room_key"],
@@ -2105,6 +2758,7 @@ async def get_accommodation_details(
             }
             for h in history
         ],
+        "roomBlocks": [_serialize_room_block(dict(b), today_d) for b in rel_blocks],
     }
 
 

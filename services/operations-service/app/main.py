@@ -37,8 +37,9 @@ from vorvik_shared.phase2_schema import ensure_phase2_schema
 from vorvik_shared.phase3_schema import ensure_phase3_schema
 from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.phase8_schema import ensure_phase8_schema
-from vorvik_shared.phase12c_schema import ensure_phase12c_schema
+from vorvik_shared.phase16_r1_schema import ensure_phase16_r1_schema
 from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
+from vorvik_shared.phase18_r4_schema import ensure_phase18_r4_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
 logger = logging.getLogger("vorvik.operations")
@@ -1567,17 +1568,20 @@ async def create_maintenance_ticket(
     )
 
     if body.blocksRoom:
+        await ensure_phase18_r4_schema(session)
         try:
             await session.execute(
                 text(
                     """
                     INSERT INTO prop.room_blocks (
                         organization_id, property_id, room_id, room_number, block_type,
-                        start_date, end_date, reason, maintenance_ticket_id, created_by
+                        start_date, end_date, reason, maintenance_ticket_id,
+                        created_by, created_by_email, created_by_name
                     )
                     VALUES (
                         :org, :pid, :rid, :rn, 'OOO',
-                        :sd, :ed, :reason, :mt_id, :by
+                        :sd, :ed, :reason, :mt_id,
+                        :by, :bemail, :bname
                     )
                     """
                 ),
@@ -1591,6 +1595,8 @@ async def create_maintenance_ticket(
                     "reason": f"{mt_code}: {body.title.strip()}",
                     "mt_id": mt_id,
                     "by": ctx.user_id,
+                    "bemail": ctx.email,
+                    "bname": ctx.full_name or ctx.email,
                 },
             )
         except IntegrityError as exc:
