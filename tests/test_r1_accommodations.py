@@ -610,7 +610,18 @@ class StatefulR1Session:
                 ):
                     h = next((x for x in st.rooms if x["id"] == b.get("parent_unit_id")), None)
                     if h and (h["room_key"] == p["hk"] or h["room_number"] == p["hk"]):
-                        return _FakeResult([b])
+                        return _FakeResult(
+                            [
+                                {
+                                    **b,
+                                    "hall_number": h["room_number"],
+                                    "hall_name": h["unit_name"],
+                                    "hall_occupancy": h["occupancy"],
+                                    "hall_housekeeping": h["housekeeping"],
+                                    "hall_op_status": h["operational_status"],
+                                }
+                            ]
+                        )
             return _FakeResult([])
 
         # Unit details rich join query (GET /accommodations/{unit_key}/details)
@@ -641,6 +652,9 @@ class StatefulR1Session:
                                 "parent_hall_key": h["room_key"] if h else None,
                                 "parent_hall_number": h["room_number"] if h else None,
                                 "parent_hall_name": h["unit_name"] if h else None,
+                                "parent_hall_occ": h["occupancy"] if h else None,
+                                "parent_hall_hk": h["housekeeping"] if h else None,
+                                "parent_hall_op": h["operational_status"] if h else None,
                             }
                         ]
                     )
@@ -689,7 +703,7 @@ class StatefulR1Session:
 
         # General single-room / hall / photo target lookup in prop.rooms
         if "FROM prop.rooms WHERE" in sql:
-            if "SELECT category, occupancy, housekeeping, operational_status FROM prop.rooms" in sql:
+            if "SELECT id, category, parent_unit_id, occupancy, housekeeping, operational_status FROM prop.rooms" in sql:
                 rows = [
                     r
                     for r in st.rooms
@@ -697,7 +711,7 @@ class StatefulR1Session:
                 ]
                 return _FakeResult(rows)
 
-            key = p.get("rk") or p.get("ref") or p.get("key") or p.get("hall_key") or p.get("id")
+            key = p.get("rk") or p.get("ref") or p.get("key") or p.get("hall_key") or p.get("id") or p.get("hid")
             rows = [
                 r
                 for r in st.rooms
@@ -1385,6 +1399,45 @@ def test_r1_router_endpoints_dormitory_crud_facilities_photos_and_tenant_isolati
             assert summary["totalDormitoryHalls"] == 1
             assert summary["totalDormitoryBeds"] == 8
             assert summary["totalVillas"] == 1
+
+            # 4b. Marking Dormitory Hall A Out of Order must cascade Out of Order to ALL its beds & summary metrics!
+            hall_ooo = await client.patch(
+                "/api/v1/rooms/HALL-A/status",
+                headers=headers_a,
+                json={"operationalStatus": "Out of Order"},
+            )
+            assert hall_ooo.status_code == 200
+
+            beds_when_hall_ooo = await client.get("/api/v1/rooms/HALL-A/beds", headers=headers_a)
+            assert beds_when_hall_ooo.status_code == 200
+            assert all(b["operationalStatus"] == "Out of Order" for b in beds_when_hall_ooo.json()["beds"])
+
+            bed1_details = await client.get(f"/api/v1/accommodations/{beds[1]['id']}/details", headers=headers_a)
+            assert bed1_details.status_code == 200
+            assert bed1_details.json()["operationalStatus"] == "Out of Order"
+
+            sum_ooo = (await client.get("/api/v1/accommodations/summary", headers=headers_a)).json()
+            assert sum_ooo["maintenanceOrOooUnits"] == 9  # 1 hall + 8 beds
+            assert sum_ooo["availableUnits"] == 1  # only Lighthouse Villa (Room 101 is Cleaning)
+
+            # Cannot mark a single bed Available while its parent hall is Out of Order
+            blocked_bed_avail = await client.patch(
+                f"/api/v1/rooms/HALL-A/beds/{beds[1]['id']}",
+                headers=headers_a,
+                json={"operationalStatus": "Available"},
+            )
+            assert blocked_bed_avail.status_code == 409
+
+            # Returning Hall-A to Available restores non-restricted child beds cleanly
+            hall_restore = await client.patch(
+                "/api/v1/rooms/HALL-A/status",
+                headers=headers_a,
+                json={"operationalStatus": "Available"},
+            )
+            assert hall_restore.status_code == 200
+            beds_restored = (await client.get("/api/v1/rooms/HALL-A/beds", headers=headers_a)).json()["beds"]
+            assert beds_restored[1]["operationalStatus"] == "Available"
+            assert beds_restored[0]["operationalStatus"] == "Cleaning"  # preserved Bed A1's own Cleaning status!
 
             # 5. Photo upload validation (415 invalid MIME), valid upload, reorder, primary toggle, signed fetch & cross-tenant isolation
             bad_upload = await client.post(

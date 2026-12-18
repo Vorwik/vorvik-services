@@ -68,6 +68,18 @@ def derive_effective_operational_status(
     return "Available"
 
 
+def apply_parent_hall_operational_restriction(
+    unit_op_status: str,
+    parent_hall_op_status: str | None,
+) -> str:
+    """Propagate parent Dormitory Hall OOO / Maintenance restrictions down to child beds."""
+    if parent_hall_op_status == "Out of Order":
+        return "Out of Order"
+    if parent_hall_op_status == "Maintenance" and unit_op_status != "Out of Order":
+        return "Maintenance"
+    return unit_op_status
+
+
 async def acquire_unit_reservation_lock(
     session: AsyncSession,
     property_id: str,

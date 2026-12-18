@@ -20,6 +20,7 @@ from vorvik_shared.database import get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import write_outbox_event
 from vorvik_shared.dormitory_locks import (
     VALID_OPERATIONAL_STATUSES,
+    apply_parent_hall_operational_restriction,
     derive_effective_operational_status,
     operational_status_to_flags,
 )
@@ -998,11 +999,17 @@ async def list_dormitory_beds(
                 "unitName": b["unit_name"] or b["room_number"],
                 "bedType": b["bed_config"] or "Single Bunk Bed",
                 "capacity": int(b["capacity"] or 1),
-                "occupancy": b["occupancy"],
-                "housekeeping": b["housekeeping"],
-                "operationalStatus": derive_effective_operational_status(
-                    b["occupancy"], b["housekeeping"], b["operational_status"]
+                "occupancy": (
+                    hall_op
+                    if hall_op in ("Out of Order", "Maintenance") and b["occupancy"] not in ("Out of Order", "Maintenance")
+                    else b["occupancy"]
                 ),
+                "housekeeping": b["housekeeping"],
+                "operationalStatus": apply_parent_hall_operational_restriction(
+                    derive_effective_operational_status(b["occupancy"], b["housekeeping"], b["operational_status"]),
+                    hall_op,
+                ),
+                "parentHallOperationalStatus": hall_op,
                 "occupantOrNote": b["occupant_or_note"] or "",
                 "roomTypeId": str(b["room_type_id"]) if b["room_type_id"] else None,
                 "roomType": b["room_type"],
@@ -1200,7 +1207,9 @@ async def update_dormitory_bed(
         await session.execute(
             text(
                 """
-                SELECT b.id, b.room_number, b.room_key, b.occupancy, b.housekeeping, b.operational_status
+                SELECT b.id, b.room_number, b.room_key, b.occupancy, b.housekeeping, b.operational_status,
+                       h.room_number AS hall_number, h.unit_name AS hall_name,
+                       h.occupancy AS hall_occupancy, h.housekeeping AS hall_housekeeping, h.operational_status AS hall_op_status
                 FROM prop.rooms b
                 JOIN prop.rooms h ON h.id = b.parent_unit_id
                 WHERE b.organization_id = :org AND b.property_id = :pid
@@ -1215,6 +1224,18 @@ async def update_dormitory_bed(
     ).mappings().first()
     if not bed:
         raise HTTPException(status_code=404, detail="Dormitory bed not found")
+
+    if body.operationalStatus is not None:
+        req_op, _, _ = operational_status_to_flags(body.operationalStatus)
+        hall_op = derive_effective_operational_status(
+            bed["hall_occupancy"], bed["hall_housekeeping"], bed["hall_op_status"]
+        )
+        if hall_op in ("Out of Order", "Maintenance") and req_op not in ("Out of Order", "Maintenance"):
+            hall_label = bed["hall_name"] or bed["hall_number"]
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot mark {bed['room_number']} as {req_op} while {hall_label} is {hall_op}. Return the hall to service first.",
+            )
 
     if body.bedNumber and body.bedNumber.strip() != bed["room_number"]:
         res_ref = (
@@ -1398,7 +1419,7 @@ async def update_operational_status(
         await session.execute(
             text(
                 """
-                SELECT id, property_id, room_number, occupancy, housekeeping, operational_status
+                SELECT id, property_id, room_number, category, parent_unit_id, occupancy, housekeeping, operational_status
                 FROM prop.rooms
                 WHERE organization_id = :org AND property_id = :pid
                   AND (room_key = :rk OR room_number = :rk) AND is_active = TRUE
@@ -1413,6 +1434,27 @@ async def update_operational_status(
 
     prev_op = derive_effective_operational_status(row["occupancy"], row["housekeeping"], row["operational_status"])
     next_op, next_occ, next_hk = operational_status_to_flags(body.operationalStatus)
+
+    if row["category"] == "dormitory_bed" and row["parent_unit_id"] and next_op not in ("Out of Order", "Maintenance"):
+        parent_hall = (
+            await session.execute(
+                text(
+                    "SELECT room_number, unit_name, occupancy, housekeeping, operational_status "
+                    "FROM prop.rooms WHERE id = :hid AND is_active = TRUE"
+                ),
+                {"hid": str(row["parent_unit_id"])},
+            )
+        ).mappings().first()
+        if parent_hall:
+            hall_op = derive_effective_operational_status(
+                parent_hall["occupancy"], parent_hall["housekeeping"], parent_hall["operational_status"]
+            )
+            if hall_op in ("Out of Order", "Maintenance"):
+                hall_label = parent_hall["unit_name"] or parent_hall["room_number"]
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Cannot mark {row['room_number']} as {next_op} while {hall_label} is {hall_op}. Return the hall to service first.",
+                )
 
     await session.execute(
         text(
@@ -1499,7 +1541,7 @@ async def get_accommodation_summary(
         await session.execute(
             text(
                 """
-                SELECT category, occupancy, housekeeping, operational_status
+                SELECT id, category, parent_unit_id, occupancy, housekeeping, operational_status
                 FROM prop.rooms
                 WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
                 """
@@ -1507,6 +1549,13 @@ async def get_accommodation_summary(
             {"org": ctx.organization_id, "pid": prop_id},
         )
     ).mappings().all()
+
+    hall_op_map: dict[str, str] = {}
+    for r in rows:
+        if (r["category"] or "standard_room") == "dormitory_hall":
+            hall_op_map[str(r["id"])] = derive_effective_operational_status(
+                r["occupancy"], r["housekeeping"], r["operational_status"]
+            )
 
     total_standard = 0
     total_halls = 0
@@ -1526,6 +1575,8 @@ async def get_accommodation_summary(
         elif cat == "villa":
             total_villas += 1
         op = derive_effective_operational_status(r["occupancy"], r["housekeeping"], r["operational_status"])
+        if cat == "dormitory_bed" and r["parent_unit_id"]:
+            op = apply_parent_hall_operational_restriction(op, hall_op_map.get(str(r["parent_unit_id"])))
         if op == "Available":
             available += 1
         elif op in ("Occupied", "Reserved"):
@@ -1567,7 +1618,8 @@ async def get_accommodation_details(
                        rt.bed_config AS rt_bed_config, rt.bedroom_count AS rt_bedroom_count,
                        rt.amenities AS rt_amenities, COALESCE(rt.image_url, '') AS rt_image_url,
                        h.room_key AS parent_hall_key, h.room_number AS parent_hall_number,
-                       h.unit_name AS parent_hall_name
+                       h.unit_name AS parent_hall_name,
+                       h.occupancy AS parent_hall_occ, h.housekeeping AS parent_hall_hk, h.operational_status AS parent_hall_op
                 FROM prop.rooms r
                 LEFT JOIN prop.room_types rt ON rt.id = r.room_type_id
                 LEFT JOIN prop.rooms h ON h.id = r.parent_unit_id
@@ -1606,6 +1658,16 @@ async def get_accommodation_details(
     inherited_photos = [{**p, "inherited": True} for p in rt_photos.get(rt_id, [])]
     combined_photos = own_photos if own_photos else inherited_photos
 
+    unit_op = derive_effective_operational_status(
+        rm["occupancy"], rm["housekeeping"], rm["operational_status"]
+    )
+    parent_hall_op: str | None = None
+    if (rm["category"] or "standard_room") == "dormitory_bed" and rm["parent_unit_id"]:
+        parent_hall_op = derive_effective_operational_status(
+            rm.get("parent_hall_occ"), rm.get("parent_hall_hk"), rm.get("parent_hall_op")
+        )
+        unit_op = apply_parent_hall_operational_restriction(unit_op, parent_hall_op)
+
     child_beds: list[dict[str, Any]] = []
     if rm["category"] == "dormitory_hall":
         bed_rows = (
@@ -1633,8 +1695,9 @@ async def get_accommodation_details(
                 "unitName": b["unit_name"] or b["room_number"],
                 "bedType": b["bed_config"] or "Single Bunk Bed",
                 "capacity": int(b["capacity"] or 1),
-                "operationalStatus": derive_effective_operational_status(
-                    b["occupancy"], b["housekeeping"], b["operational_status"]
+                "operationalStatus": apply_parent_hall_operational_restriction(
+                    derive_effective_operational_status(b["occupancy"], b["housekeeping"], b["operational_status"]),
+                    unit_op,
                 ),
                 "baseRate": float(b["effective_rate"] or 0),
             }
@@ -1695,16 +1758,19 @@ async def get_accommodation_details(
         "bedroomCount": int(rm["bedroom_count"] if rm["bedroom_count"] is not None else (rm["rt_bedroom_count"] or 1)),
         "bedConfig": rm["bed_config"] or rm["rt_bed_config"] or "Queen Bed",
         "baseRate": float(rm["base_rate_override"] if rm["base_rate_override"] is not None else (rm["rt_base_rate"] or 0)),
-        "operationalStatus": derive_effective_operational_status(
-            rm["occupancy"], rm["housekeeping"], rm["operational_status"]
+        "operationalStatus": unit_op,
+        "occupancy": (
+            unit_op
+            if parent_hall_op in ("Out of Order", "Maintenance") and rm["occupancy"] not in ("Out of Order", "Maintenance")
+            else rm["occupancy"]
         ),
-        "occupancy": rm["occupancy"],
         "housekeeping": rm["housekeeping"],
         "parentHall": (
             {
                 "id": rm["parent_hall_key"],
                 "number": rm["parent_hall_number"],
                 "unitName": rm["parent_hall_name"],
+                "operationalStatus": parent_hall_op,
             }
             if rm["parent_hall_number"]
             else None
