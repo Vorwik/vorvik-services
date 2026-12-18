@@ -405,10 +405,15 @@ async def check_in(
                 """
                 SELECT f.id, f.property_id, f.guest_name, f.room, f.readiness,
                        r.id AS room_uuid, r.housekeeping AS live_hk, r.occupancy AS live_occ,
+                       r.operational_status AS live_op_status, r.category AS room_category,
+                       h.room_number AS parent_hall_number, h.occupancy AS parent_hall_occ,
+                       h.operational_status AS parent_hall_op_status,
                        res.email AS res_email
                 FROM ops.front_desk_items f
                 LEFT JOIN prop.rooms r
                   ON r.property_id = f.property_id AND r.room_number = f.room AND r.is_active = TRUE
+                LEFT JOIN prop.rooms h
+                  ON h.id = r.parent_unit_id AND h.is_active = TRUE
                 LEFT JOIN res.reservations res
                   ON res.organization_id = f.organization_id AND res.code = f.code
                 WHERE f.organization_id = :org AND f.code = :code
@@ -424,10 +429,19 @@ async def check_in(
     if not row["room"]:
         raise HTTPException(status_code=409, detail="Assign a physical room before check-in")
 
-    if row["live_occ"] == "Out of Order":
+    if row["live_occ"] in ("Out of Order", "Maintenance") or row["live_op_status"] in ("Out of Order", "Maintenance"):
         raise HTTPException(
             status_code=409,
-            detail=f"Room {row['room']} is Out of Order (Maintenance). Move guest to an available room first.",
+            detail=f"Unit {row['room']} is {row['live_op_status'] or row['live_occ']}. Move guest to an available unit first.",
+        )
+
+    if row["room_category"] == "dormitory_bed" and (
+        row["parent_hall_occ"] in ("Out of Order", "Maintenance")
+        or row["parent_hall_op_status"] in ("Out of Order", "Maintenance")
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot check into bed {row['room']}: parent hall {row['parent_hall_number']} is {row['parent_hall_op_status'] or row['parent_hall_occ']}.",
         )
 
     effective_hk = row["live_hk"] or row["readiness"]
@@ -558,7 +572,7 @@ async def check_in(
             text(
                 """
                 UPDATE prop.rooms
-                SET occupancy = 'Occupied', occupant_or_note = :gn
+                SET occupancy = 'Occupied', operational_status = 'Occupied', occupant_or_note = :gn
                 WHERE id = :rid
                 """
             ),
@@ -646,7 +660,7 @@ async def check_out(
             text(
                 """
                 UPDATE prop.rooms
-                SET occupancy = 'Available', housekeeping = 'Dirty', occupant_or_note = ''
+                SET occupancy = 'Available', housekeeping = 'Dirty', operational_status = 'Cleaning', occupant_or_note = ''
                 WHERE property_id = :pid AND room_number = :rm
                 """
             ),
@@ -1071,7 +1085,14 @@ async def complete_housekeeping_task(
             amenities_logged += 1
 
     await session.execute(
-        text("UPDATE prop.rooms SET housekeeping = 'Inspected' WHERE property_id = :pid AND room_number = :rm"),
+        text(
+            """
+            UPDATE prop.rooms
+            SET housekeeping = 'Inspected',
+                operational_status = CASE WHEN occupancy IN ('Available', 'Reserved') THEN 'Available' ELSE operational_status END
+            WHERE property_id = :pid AND room_number = :rm
+            """
+        ),
         {"pid": str(row["property_id"]), "rm": row["room"]},
     )
     await session.execute(
@@ -1196,7 +1217,7 @@ async def create_maintenance_ticket(
         await session.execute(
             text(
                 """
-                SELECT id, room_number, room_type FROM prop.rooms
+                SELECT id, room_number, room_type, category FROM prop.rooms
                 WHERE organization_id = :org AND property_id = :pid
                   AND (room_number = :rn OR room_key = :rn) AND is_active = TRUE
                 """
@@ -1212,20 +1233,27 @@ async def create_maintenance_ticket(
     if body.blocksRoom and ooo_end <= ooo_start:
         raise HTTPException(status_code=422, detail="oooEndDate must be strictly after oooStartDate")
 
-    # Guard: cannot place OOO block over an active reservation without moving guest first
+    # Guard: cannot place OOO block over an active reservation (including child beds of a dormitory hall) without moving guest first
     if body.blocksRoom:
         conflict = (
             await session.execute(
                 text(
                     """
-                    SELECT code, guest_name, dates_full FROM res.reservations
-                    WHERE property_id = :pid AND room_number = :rn
-                      AND booking_status NOT IN ('Cancelled', 'Checked Out')
-                      AND stay_range && daterange(:sd, :ed, '[)')
+                    SELECT r.code, r.guest_name, r.dates_full FROM res.reservations r
+                    WHERE r.property_id = :pid
+                      AND r.booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
+                      AND r.stay_range && daterange(:sd, :ed, '[)')
+                      AND (
+                          r.room_number = :rn
+                          OR r.room_number IN (
+                              SELECT b.room_number FROM prop.rooms b
+                              WHERE b.parent_unit_id = :rm_id AND b.is_active = TRUE
+                          )
+                      )
                     LIMIT 1
                     """
                 ),
-                {"pid": prop_id, "rn": rm["room_number"], "sd": ooo_start, "ed": ooo_end},
+                {"pid": prop_id, "rn": rm["room_number"], "rm_id": str(rm["id"]), "sd": ooo_start, "ed": ooo_end},
             )
         ).mappings().first()
         if conflict:
@@ -1312,7 +1340,7 @@ async def create_maintenance_ticket(
                 text(
                     """
                     UPDATE prop.rooms
-                    SET occupancy = 'Out of Order', housekeeping = 'Maintenance', occupant_or_note = :note
+                    SET occupancy = 'Out of Order', housekeeping = 'Maintenance', operational_status = 'Out of Order', occupant_or_note = :note
                     WHERE id = :rid
                     """
                 ),
@@ -1387,7 +1415,8 @@ async def resolve_maintenance_ticket(
             text(
                 """
                 UPDATE prop.rooms
-                SET occupancy = CASE WHEN occupancy = 'Out of Order' THEN 'Available' ELSE occupancy END,
+                SET occupancy = CASE WHEN occupancy IN ('Out of Order', 'Maintenance') THEN 'Available' ELSE occupancy END,
+                    operational_status = CASE WHEN operational_status IN ('Out of Order', 'Maintenance') THEN 'Cleaning' ELSE operational_status END,
                     housekeeping = 'Dirty',
                     occupant_or_note = 'Post-maintenance inspect'
                 WHERE property_id = :pid AND room_number = :rn

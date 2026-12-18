@@ -25,6 +25,11 @@ from vorvik_shared.audit import record_audit_log
 from vorvik_shared.cache import cache_delete_prefix, cache_get_json, cache_set_json, check_rate_limit
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import validate_reservation_transition, write_outbox_event
+from vorvik_shared.dormitory_locks import (
+    derive_effective_operational_status,
+    expand_unavailable_dormitory_units,
+    validate_unit_and_hierarchy_availability,
+)
 from vorvik_shared.email import send_booking_confirmation_email
 from vorvik_shared.entitlements import get_org_entitlements, require_feature
 from vorvik_shared.events import trigger_outbox_relay
@@ -34,6 +39,7 @@ from vorvik_shared.phase2_schema import ensure_phase2_schema
 from vorvik_shared.phase5_schema import ensure_phase5_schema
 from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.phase12a_schema import ensure_phase12a_schema
+from vorvik_shared.phase16_r1_schema import ensure_phase16_r1_schema
 from vorvik_shared.pricing import PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
@@ -484,6 +490,7 @@ async def get_availability_quote(
 
     await set_tenant_rls_context(session, ctx.organization_id)
     await ensure_phase12a_schema(session)
+    await ensure_phase16_r1_schema(session)
     prop = await _resolve_property(session, ctx, property_id)
     prop_id = str(prop["id"])
 
@@ -506,14 +513,15 @@ async def get_availability_quote(
             {"pid": prop_id, "ci": check_in, "co": check_out},
         )
     ).all()
-    unavailable_nums = {r[0] for r in blocked_rows}
+    direct_blocked = {r[0] for r in blocked_rows}
 
     room_rows = (
         await session.execute(
             text(
                 """
                 SELECT r.id, r.room_key, r.room_number, r.room_type, r.room_type_id,
-                       r.floor, r.housekeeping, r.occupancy,
+                       r.category, r.parent_unit_id, r.unit_name,
+                       r.floor, r.housekeeping, r.occupancy, r.operational_status,
                        COALESCE(r.base_rate_override, rt.base_rate, 0) AS effective_rate
                 FROM prop.rooms r
                 LEFT JOIN prop.room_types rt ON rt.id = r.room_type_id
@@ -529,10 +537,10 @@ async def get_availability_quote(
         await session.execute(
             text(
                 """
-                SELECT id, code, name, description, base_rate,
+                SELECT id, code, name, category, description, base_rate,
                        COALESCE(min_rate_floor, 0) AS min_rate_floor,
                        COALESCE(max_rate_ceiling, 100000) AS max_rate_ceiling,
-                       max_adults, max_children, bed_config, size_sqm
+                       max_adults, max_children, bedroom_count, bed_config, size_sqm
                 FROM prop.room_types
                 WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
                 ORDER BY base_rate ASC
@@ -544,27 +552,27 @@ async def get_availability_quote(
 
     rate_plans, promo_rule = await _load_rate_plans_and_promo(session, ctx.organization_id, prop_id, promo_code)
 
-    today = date.today()
-    includes_today = check_in <= today < check_out
+    unavailable_nums = expand_unavailable_dormitory_units(room_rows, direct_blocked, check_in, check_out)
 
     available_rooms_by_type: dict[str, list[dict]] = {}
     all_available_rooms: list[dict] = []
     for rm in room_rows:
-        if (
-            rm["room_number"] in unavailable_nums
-            or rm["occupancy"] == "Out of Order"
-            or (includes_today and rm["occupancy"] == "Occupied")
-        ):
-            unavailable_nums.add(rm["room_number"])
+        if rm["room_number"] in unavailable_nums:
             continue
         item = {
             "uuid": str(rm["id"]),
             "id": rm["room_key"],
             "number": rm["room_number"],
+            "unitName": rm["unit_name"] or rm["room_number"],
             "type": rm["room_type"],
+            "category": rm["category"] or "standard_room",
+            "parentUnitId": str(rm["parent_unit_id"]) if rm["parent_unit_id"] else None,
             "roomTypeId": str(rm["room_type_id"]) if rm["room_type_id"] else None,
             "floor": rm["floor"],
             "housekeeping": rm["housekeeping"],
+            "operationalStatus": derive_effective_operational_status(
+                rm["occupancy"], rm["housekeeping"], rm["operational_status"]
+            ),
             "baseRate": float(rm["effective_rate"] or 0),
         }
         all_available_rooms.append(item)
@@ -601,10 +609,13 @@ async def get_availability_quote(
                 "id": rt_id,
                 "code": rt["code"],
                 "name": rt["name"],
+                "category": rt["category"] or "standard_room",
                 "description": rt["description"],
                 "bedConfig": rt["bed_config"],
+                "bedroomCount": int(rt["bedroom_count"] or 1),
                 "maxAdults": rt["max_adults"],
                 "maxChildren": rt["max_children"],
+                "totalCapacity": int(rt["max_adults"] or 2) + int(rt["max_children"] or 0),
                 "sizeSqm": rt["size_sqm"],
                 "baseRate": float(rt["base_rate"]),
                 "minRateFloor": float(rt["min_rate_floor"] or 0),
@@ -659,6 +670,7 @@ async def get_tape_chart(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Visual Room Tape Chart calendar matrix: rooms × dates + active stays + OOO/Maintenance/iCal blocks."""
+    await ensure_phase16_r1_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop = await _resolve_property(session, ctx, property_id)
     prop_id = str(prop["id"])
@@ -672,7 +684,8 @@ async def get_tape_chart(
             text(
                 """
                 SELECT r.id, r.room_key, r.room_number, r.room_type, r.room_type_id,
-                       r.floor, r.occupancy, r.housekeeping,
+                       r.category, r.parent_unit_id, r.unit_name,
+                       r.floor, r.occupancy, r.housekeeping, r.operational_status,
                        COALESCE(r.base_rate_override, rt.base_rate, 0) AS base_rate
                 FROM prop.rooms r
                 LEFT JOIN prop.room_types rt ON rt.id = r.room_type_id
@@ -738,11 +751,17 @@ async def get_tape_chart(
                 "uuid": str(r["id"]),
                 "id": r["room_key"],
                 "number": r["room_number"],
+                "unitName": r["unit_name"] or r["room_number"],
                 "type": r["room_type"],
+                "category": r["category"] or "standard_room",
+                "parentUnitId": str(r["parent_unit_id"]) if r["parent_unit_id"] else None,
                 "roomTypeId": str(r["room_type_id"]) if r["room_type_id"] else None,
                 "floor": r["floor"],
                 "occupancy": r["occupancy"],
                 "housekeeping": r["housekeeping"],
+                "operationalStatus": derive_effective_operational_status(
+                    r["occupancy"], r["housekeeping"], r["operational_status"]
+                ),
                 "baseRate": float(r["base_rate"] or 0),
             }
             for r in room_rows
@@ -867,6 +886,7 @@ async def create_reservation(
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
     await ensure_phase12a_schema(session)
+    await ensure_phase16_r1_schema(session)
     prop = await _resolve_property(session, ctx, body.propertyId)
     prop_id = str(prop["id"])
 
@@ -995,31 +1015,14 @@ async def create_reservation(
         ]
     )
 
-    # Serialize concurrent bookings on the exact same (property, room) to prevent GiST exclusion deadlocks (40P01)
-    await session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtext(:lkey))"),
-        {"lkey": f"res:{prop_id}:{resolved_room_num}"},
+    # Serialize concurrent bookings on the unit & its dormitory hierarchy (hall <-> beds + blocks + OOO)
+    await validate_unit_and_hierarchy_availability(
+        session,
+        prop_id,
+        resolved_room_num,
+        check_in,
+        check_out,
     )
-    overlap = (
-        await session.execute(
-            text(
-                """
-                SELECT code FROM res.reservations
-                WHERE property_id = :pid
-                  AND room_number = :rn
-                  AND booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
-                  AND stay_range && daterange(:ci, :co, '[)')
-                LIMIT 1
-                """
-            ),
-            {"pid": prop_id, "rn": resolved_room_num, "ci": check_in, "co": check_out},
-        )
-    ).first()
-    if overlap:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Room {resolved_room_num} is already booked for overlapping stay dates ({dates_full})",
-        )
 
     try:
         await session.execute(
@@ -1324,6 +1327,7 @@ async def move_reservation_room(
     session: AsyncSession = Depends(get_db_session),
 ):
     """Atomic pre-arrival or mid-stay room move (protected by btree_gist + OOO check + auto-turnover)."""
+    await ensure_phase16_r1_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     res = (
         await session.execute(
@@ -1361,28 +1365,14 @@ async def move_reservation_room(
     ).mappings().first()
     if not target:
         raise HTTPException(status_code=404, detail=f"Target room '{body.newRoomNumber}' not found in property")
-    if target["occupancy"] == "Out of Order":
-        raise HTTPException(status_code=409, detail=f"Target room {target['room_number']} is Out of Order")
 
-    ooo_hit = (
-        await session.execute(
-            text(
-                """
-                SELECT reason FROM prop.room_blocks
-                WHERE property_id = :pid AND room_number = :rn AND is_active = TRUE
-                  AND block_range && daterange(:ci, :co, '[)')
-                LIMIT 1
-                """
-            ),
-            {"pid": prop_id, "rn": target["room_number"], "ci": res["check_in_date"], "co": res["check_out_date"]},
-        )
-    ).first()
-    if ooo_hit:
-        raise HTTPException(status_code=409, detail=f"Target room {target['room_number']} is blocked for those dates: {ooo_hit[0]}")
-
-    await session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtext(:lkey))"),
-        {"lkey": f"res:{prop_id}:{target['room_number']}"},
+    await validate_unit_and_hierarchy_availability(
+        session,
+        prop_id,
+        target["room_number"],
+        res["check_in_date"],
+        res["check_out_date"],
+        exclude_reservation_id=str(res["id"]),
     )
     try:
         await session.execute(
@@ -1520,25 +1510,15 @@ async def update_reservation_nights(
     new_nights = max(1, row["nights"] + body.delta)
     new_co = row["check_in_date"] + timedelta(days=new_nights)
 
-    await session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtext(:lkey))"),
-        {"lkey": f"res:{row['property_id']}:{row['room_number']}"},
+    await ensure_phase16_r1_schema(session)
+    await validate_unit_and_hierarchy_availability(
+        session,
+        str(row["property_id"]),
+        row["room_number"],
+        row["check_in_date"],
+        new_co,
+        exclude_reservation_id=str(row["id"]),
     )
-    ooo_hit = (
-        await session.execute(
-            text(
-                """
-                SELECT reason FROM prop.room_blocks
-                WHERE property_id = :pid AND room_number = :rn AND is_active = TRUE
-                  AND block_range && daterange(:ci, :co, '[)')
-                LIMIT 1
-                """
-            ),
-            {"pid": str(row["property_id"]), "rn": row["room_number"], "ci": row["check_in_date"], "co": new_co},
-        )
-    ).first()
-    if ooo_hit:
-        raise HTTPException(status_code=409, detail=f"Cannot extend stay: room is blocked ({ooo_hit[0]})")
 
     dates_short = f"{row['check_in_date'].strftime('%b %d')} – {new_co.strftime('%d')}"
     dates_full = f"{row['check_in_date'].strftime('%b %d')} – {new_co.strftime('%b %d')}"
@@ -1714,6 +1694,7 @@ async def public_hotel_profile(
     prop = await _load_public_property(session, slug)
     prop_id = str(prop["id"])
     org_id = str(prop["organization_id"])
+    await ensure_phase16_r1_schema(session)
     await set_tenant_rls_context(session, org_id)
     ent = await get_org_entitlements(session, org_id)
     is_suspended = ent.get("status") == "Suspended"
@@ -1724,8 +1705,8 @@ async def public_hotel_profile(
         await session.execute(
             text(
                 """
-                SELECT id, code, name, description, base_rate, max_adults, max_children,
-                       bed_config, size_sqm, amenities, COALESCE(image_url, '') AS image_url
+                SELECT id, code, name, category, description, base_rate, max_adults, max_children,
+                       bedroom_count, bed_config, size_sqm, amenities, COALESCE(image_url, '') AS image_url
                 FROM prop.room_types
                 WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
                 ORDER BY base_rate ASC
@@ -1734,6 +1715,25 @@ async def public_hotel_profile(
             {"org": org_id, "pid": prop_id},
         )
     ).mappings().all()
+
+    rt_photo_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT room_type_id, url, caption, is_primary
+                FROM prop.accommodation_photos
+                WHERE organization_id = :org AND property_id = :pid AND room_type_id IS NOT NULL
+                ORDER BY is_primary DESC, sort_order ASC, created_at ASC
+                """
+            ),
+            {"org": org_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    rt_photos_map: dict[str, list[dict]] = {}
+    for pr in rt_photo_rows:
+        rt_photos_map.setdefault(str(pr["room_type_id"]), []).append(
+            {"url": pr["url"], "caption": pr["caption"] or "", "isPrimary": bool(pr["is_primary"])}
+        )
 
     reviews_list = list(prop.get("website_reviews") or []) if website_ok else []
     review_count = len(reviews_list)
@@ -1778,14 +1778,21 @@ async def public_hotel_profile(
                 "id": str(rt["id"]),
                 "code": rt["code"],
                 "name": rt["name"],
+                "category": rt["category"] or "standard_room",
                 "description": rt["description"] or "",
                 "baseRate": float(rt["base_rate"] or 0),
                 "maxAdults": int(rt["max_adults"] or 2),
                 "maxChildren": int(rt["max_children"] or 0),
+                "bedroomCount": int(rt["bedroom_count"] or 1),
                 "bedConfig": rt["bed_config"] or "Queen Bed",
                 "sizeSqm": int(rt["size_sqm"] or 26),
                 "amenities": list(rt["amenities"] or []),
-                "imageUrl": (rt["image_url"] or "") if website_ok else "",
+                "imageUrl": (
+                    (rt_photos_map.get(str(rt["id"]), [{}])[0].get("url") or rt["image_url"] or "")
+                    if website_ok
+                    else ""
+                ),
+                "photos": rt_photos_map.get(str(rt["id"]), []) if website_ok else [],
             }
             for rt in rt_rows
         ],
@@ -1834,6 +1841,7 @@ async def public_hotel_availability(
     org_id = str(prop["organization_id"])
     await require_feature(session, org_id, "direct_booking")
     await _sync_stale_property_channels(org_id, prop_id)
+    await ensure_phase16_r1_schema(session)
     await set_tenant_rls_context(session, org_id)
 
     blocked_rows = (
@@ -1854,13 +1862,14 @@ async def public_hotel_availability(
             {"pid": prop_id, "ci": check_in, "co": check_out},
         )
     ).all()
-    unavailable_nums = {r[0] for r in blocked_rows}
+    direct_blocked = {r[0] for r in blocked_rows}
 
     room_rows = (
         await session.execute(
             text(
                 """
-                SELECT room_number, room_type, room_type_id, occupancy
+                SELECT id, room_number, room_type, room_type_id, category, parent_unit_id,
+                       occupancy, housekeeping, operational_status
                 FROM prop.rooms
                 WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
                 """
@@ -1869,9 +1878,11 @@ async def public_hotel_availability(
         )
     ).mappings().all()
 
+    unavailable_nums = expand_unavailable_dormitory_units(room_rows, direct_blocked, check_in, check_out)
+
     avail_counts: dict[str, int] = {}
     for rm in room_rows:
-        if rm["room_number"] in unavailable_nums or rm["occupancy"] == "Out of Order":
+        if rm["room_number"] in unavailable_nums:
             continue
         k = str(rm["room_type_id"]) if rm["room_type_id"] else rm["room_type"]
         avail_counts[k] = avail_counts.get(k, 0) + 1
@@ -1880,8 +1891,8 @@ async def public_hotel_availability(
         await session.execute(
             text(
                 """
-                SELECT id, code, name, description, base_rate, max_adults, max_children,
-                       bed_config, size_sqm, amenities, COALESCE(image_url, '') AS image_url
+                SELECT id, code, name, category, description, base_rate, max_adults, max_children,
+                       bedroom_count, bed_config, size_sqm, amenities, COALESCE(image_url, '') AS image_url
                 FROM prop.room_types
                 WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
                 ORDER BY base_rate ASC
@@ -1890,6 +1901,25 @@ async def public_hotel_availability(
             {"org": org_id, "pid": prop_id},
         )
     ).mappings().all()
+
+    rt_photo_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT room_type_id, url, caption, is_primary
+                FROM prop.accommodation_photos
+                WHERE organization_id = :org AND property_id = :pid AND room_type_id IS NOT NULL
+                ORDER BY is_primary DESC, sort_order ASC, created_at ASC
+                """
+            ),
+            {"org": org_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    rt_photos_map: dict[str, list[dict]] = {}
+    for pr in rt_photo_rows:
+        rt_photos_map.setdefault(str(pr["room_type_id"]), []).append(
+            {"url": pr["url"], "caption": pr["caption"] or "", "isPrimary": bool(pr["is_primary"])}
+        )
 
     rate_plans, promo_rule = await _load_rate_plans_and_promo(session, org_id, prop_id, promo_code)
     promo_clean = (promo_code or "").strip().upper()
@@ -1924,13 +1954,16 @@ async def public_hotel_availability(
                 "id": rt_id,
                 "code": rt["code"],
                 "name": rt["name"],
+                "category": rt["category"] or "standard_room",
                 "description": rt["description"] or "",
                 "bedConfig": rt["bed_config"] or "Queen Bed",
+                "bedroomCount": int(rt["bedroom_count"] or 1),
                 "maxAdults": cap_adults,
                 "maxChildren": int(rt["max_children"] or 0),
                 "sizeSqm": int(rt["size_sqm"] or 26),
                 "amenities": list(rt["amenities"] or []),
-                "imageUrl": rt["image_url"] or "",
+                "imageUrl": (rt_photos_map.get(rt_id, [{}])[0].get("url") or rt["image_url"] or ""),
+                "photos": rt_photos_map.get(rt_id, []),
                 "baseRate": float(rt["base_rate"] or 0),
                 "availableCount": cnt if fits_party else 0,
                 "fitsParty": fits_party,
@@ -2017,6 +2050,7 @@ async def public_direct_book(
     org_id = str(prop["organization_id"])
     await require_feature(session, org_id, "direct_booking")
     await _sync_stale_property_channels(org_id, prop_id)
+    await ensure_phase16_r1_schema(session)
     await set_tenant_rls_context(session, org_id)
     if idempotency_key:
         cached = (
@@ -2053,43 +2087,48 @@ async def public_direct_book(
     ):
         raise HTTPException(status_code=422, detail="Party size exceeds room type maximum capacity")
 
-    # Find candidate physical rooms of this type not currently booked or blocked
-    candidates = (
+    # Find candidate physical units of this type, propagating Dormitory Hall <-> Bed locks & Hall OOO/Maintenance
+    direct_blocked_rows = (
         await session.execute(
             text(
                 """
-                SELECT r.room_number, r.housekeeping
-                FROM prop.rooms r
-                WHERE r.organization_id = :org
-                  AND r.property_id = :pid
-                  AND (r.room_type_id = :rtid OR r.room_type = :rtname)
-                  AND r.is_active = TRUE
-                  AND r.occupancy != 'Out of Order'
-                  AND r.room_number NOT IN (
-                      SELECT room_number FROM res.reservations
-                      WHERE property_id = :pid
-                        AND booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
-                        AND stay_range && daterange(:ci, :co, '[)')
-                  )
-                  AND r.room_number NOT IN (
-                      SELECT room_number FROM prop.room_blocks
-                      WHERE property_id = :pid
-                        AND is_active = TRUE
-                        AND block_range && daterange(:ci, :co, '[)')
-                  )
-                ORDER BY CASE r.housekeeping WHEN 'Inspected' THEN 0 WHEN 'Clean' THEN 1 ELSE 2 END, r.room_number ASC
+                SELECT DISTINCT room_number FROM res.reservations
+                WHERE property_id = :pid
+                  AND booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
+                  AND stay_range && daterange(:ci, :co, '[)')
+                UNION
+                SELECT DISTINCT room_number FROM prop.room_blocks
+                WHERE property_id = :pid
+                  AND is_active = TRUE
+                  AND block_range && daterange(:ci, :co, '[)')
                 """
             ),
-            {
-                "org": org_id,
-                "pid": prop_id,
-                "rtid": str(rt["id"]),
-                "rtname": rt["name"],
-                "ci": body.checkInDate,
-                "co": body.checkOutDate,
-            },
+            {"pid": prop_id, "ci": body.checkInDate, "co": body.checkOutDate},
+        )
+    ).all()
+    all_prop_rooms = (
+        await session.execute(
+            text(
+                """
+                SELECT id, room_number, room_type, room_type_id, category, parent_unit_id,
+                       occupancy, housekeeping, operational_status
+                FROM prop.rooms
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                ORDER BY CASE housekeeping WHEN 'Inspected' THEN 0 WHEN 'Clean' THEN 1 ELSE 2 END, room_number ASC
+                """
+            ),
+            {"org": org_id, "pid": prop_id},
         )
     ).mappings().all()
+    expanded_unavail = expand_unavailable_dormitory_units(
+        all_prop_rooms, {r[0] for r in direct_blocked_rows}, body.checkInDate, body.checkOutDate
+    )
+    candidates = [
+        rm
+        for rm in all_prop_rooms
+        if (str(rm["room_type_id"] or "") == str(rt["id"]) or rm["room_type"] == rt["name"])
+        and rm["room_number"] not in expanded_unavail
+    ]
 
     if not candidates:
         raise HTTPException(
@@ -2129,26 +2168,9 @@ async def public_direct_book(
     for cand in candidates:
         try:
             async with session.begin_nested():
-                await session.execute(
-                    text("SELECT pg_advisory_xact_lock(hashtext(:lkey))"),
-                    {"lkey": f"res:{prop_id}:{cand['room_number']}"},
+                await validate_unit_and_hierarchy_availability(
+                    session, prop_id, cand["room_number"], body.checkInDate, body.checkOutDate
                 )
-                overlap = (
-                    await session.execute(
-                        text(
-                            """
-                            SELECT 1 FROM res.reservations
-                            WHERE property_id = :pid AND room_number = :rn
-                              AND booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
-                              AND stay_range && daterange(:ci, :co, '[)')
-                            LIMIT 1
-                            """
-                        ),
-                        {"pid": prop_id, "rn": cand["room_number"], "ci": body.checkInDate, "co": body.checkOutDate},
-                    )
-                ).first()
-                if overlap:
-                    continue
                 await session.execute(
                     text(
                         """
@@ -2202,7 +2224,9 @@ async def public_direct_book(
             assigned_room = cand["room_number"]
             assigned_hk = cand["housekeeping"] or "Inspected"
             break
-        except (IntegrityError, DBAPIError) as exc:
+        except (IntegrityError, DBAPIError, HTTPException) as exc:
+            if isinstance(exc, HTTPException) and exc.status_code == 409:
+                continue
             if _is_res_conflict_db_error(exc):
                 continue
             raise

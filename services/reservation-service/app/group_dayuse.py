@@ -15,8 +15,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.audit import record_audit_log
 from vorvik_shared.database import get_db_session, set_tenant_rls_context
+from vorvik_shared.dormitory_locks import (
+    acquire_unit_reservation_lock,
+    expand_unavailable_dormitory_units,
+    validate_unit_and_hierarchy_availability,
+)
 from vorvik_shared.phase11cd_schema import ensure_phase11cd_schema
 from vorvik_shared.phase12c_schema import ensure_phase12c_schema
+from vorvik_shared.phase16_r1_schema import ensure_phase16_r1_schema
 from vorvik_shared.security import TenantContext, require_permission, resolve_org_property_scoped
 
 router = APIRouter(tags=["group-dayuse"])
@@ -76,11 +82,10 @@ async def _find_conflicting_rooms(
     check_in: date,
     check_out: date,
 ) -> list[str]:
-    """Return room numbers that are occupied, reserved, blocked, or Out-of-Order for [check_in, check_out)."""
+    """Return unit numbers that are occupied, reserved, blocked, Out-of-Order, or locked by Dormitory Hall <-> Bed rules."""
     cleaned = [r.strip() for r in room_numbers if r.strip()]
     if not cleaned:
         return []
-    conflicts: set[str] = set()
 
     res_rows = (
         await session.execute(
@@ -88,44 +93,35 @@ async def _find_conflicting_rooms(
                 """
                 SELECT DISTINCT room_number FROM res.reservations
                 WHERE property_id = :pid
-                  AND room_number = ANY(:rooms)
                   AND booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
                   AND stay_range && daterange(:ci, :co, '[)')
                 UNION
                 SELECT DISTINCT room_number FROM prop.room_blocks
                 WHERE property_id = :pid
-                  AND room_number = ANY(:rooms)
                   AND is_active = TRUE
                   AND block_range && daterange(:ci, :co, '[)')
                 """
             ),
-            {"pid": prop_id, "rooms": cleaned, "ci": check_in, "co": check_out},
+            {"pid": prop_id, "ci": check_in, "co": check_out},
         )
     ).all()
-    for row in res_rows:
-        if row[0]:
-            conflicts.add(str(row[0]))
+    direct_blocked = {str(r[0]) for r in res_rows if r[0]}
 
-    today = date.today()
-    includes_today = check_in <= today < check_out
-    room_status_rows = (
+    room_rows = (
         await session.execute(
             text(
                 """
-                SELECT room_number, occupancy FROM prop.rooms
-                WHERE organization_id = :org AND property_id = :pid
-                  AND room_number = ANY(:rooms) AND is_active = TRUE
+                SELECT id, room_number, category, parent_unit_id, occupancy, housekeeping, operational_status
+                FROM prop.rooms
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
                 """
             ),
-            {"org": org_id, "pid": prop_id, "rooms": cleaned},
+            {"org": org_id, "pid": prop_id},
         )
     ).mappings().all()
-    for rm in room_status_rows:
-        occ = str(rm["occupancy"] or "")
-        if occ == "Out of Order" or (includes_today and occ == "Occupied"):
-            conflicts.add(str(rm["room_number"]))
 
-    return sorted(conflicts)
+    expanded = expand_unavailable_dormitory_units(room_rows, direct_blocked, check_in, check_out)
+    return sorted(set(cleaned) & expanded)
 
 
 @router.post("/api/v1/reservations/day-use", status_code=status.HTTP_201_CREATED)
@@ -145,19 +141,11 @@ async def create_day_use_reservation(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid useDate format (YYYY-MM-DD).")
 
-    # Serialize concurrent bookings on this room before conflict check
-    await session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtext(:lkey))"),
-        {"lkey": f"res:{prop['id']}:{body.roomNumber.strip()}"},
+    # Serialize concurrent bookings on this unit + dormitory hierarchy before conflict check
+    await ensure_phase16_r1_schema(session)
+    await validate_unit_and_hierarchy_availability(
+        session, str(prop["id"]), body.roomNumber.strip(), ud, ud + timedelta(days=1)
     )
-    conflicts = await _find_conflicting_rooms(
-        session, str(ctx.organization_id), str(prop["id"]), [body.roomNumber], ud, ud + timedelta(days=1)
-    )
-    if conflicts:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Room {', '.join(conflicts)} is already occupied, reserved, or out of order on {ud.isoformat()}.",
-        )
 
     rid = str(uuid4())
     code = f"DAY-{secrets.token_hex(3).upper()}"
@@ -307,12 +295,10 @@ async def create_group_booking(
     if len(set(requested_nums)) != len(requested_nums):
         raise HTTPException(status_code=400, detail="Duplicate room numbers in group booking request.")
 
-    # Lock all requested rooms in deterministic sorted order to prevent deadlocks
+    # Lock all requested units + dormitory hierarchy in deterministic sorted order to prevent deadlocks
+    await ensure_phase16_r1_schema(session)
     for rn in sorted(requested_nums):
-        await session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext(:lkey))"),
-            {"lkey": f"res:{prop['id']}:{rn}"},
-        )
+        await acquire_unit_reservation_lock(session, str(prop["id"]), rn)
     conflicts = await _find_conflicting_rooms(
         session, str(ctx.organization_id), str(prop["id"]), requested_nums, ci, co
     )
@@ -661,38 +647,18 @@ async def reinstate_reservation(
 
     prev_status = row["booking_status"]
     if row["property_id"] and row["room_number"] and row["check_in_date"] and row["check_out_date"]:
-        await session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext(:lkey))"),
-            {"lkey": f"res:{row['property_id']}:{row['room_number']}"},
-        )
+        await ensure_phase16_r1_schema(session)
         if prev_status in ("Cancelled", "Checked Out", "No-Show"):
-            blk_hit = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT block_type, start_date, end_date, reason
-                        FROM prop.room_blocks
-                        WHERE property_id = :pid AND room_number = :rn AND is_active = TRUE
-                          AND block_range && daterange(:ci, :co, '[)')
-                        LIMIT 1
-                        """
-                    ),
-                    {
-                        "pid": str(row["property_id"]),
-                        "rn": row["room_number"],
-                        "ci": row["check_in_date"],
-                        "co": row["check_out_date"],
-                    },
-                )
-            ).mappings().first()
-            if blk_hit:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=(
-                        f"Cannot reinstate {code.strip()}: room {row['room_number']} is blocked ({blk_hit['block_type']}) "
-                        f"from {blk_hit['start_date']} to {blk_hit['end_date']}: {blk_hit['reason']}"
-                    ),
-                )
+            await validate_unit_and_hierarchy_availability(
+                session,
+                str(row["property_id"]),
+                row["room_number"],
+                row["check_in_date"],
+                row["check_out_date"],
+                exclude_reservation_id=str(row["id"]),
+            )
+        else:
+            await acquire_unit_reservation_lock(session, str(row["property_id"]), row["room_number"])
 
     try:
         await session.execute(

@@ -1,0 +1,2227 @@
+"""Phase 16 (RFQ R1) Router: Dormitory Halls & Beds, Operational Statuses, Facilities Inheritance & Multi-Photo Management."""
+
+from __future__ import annotations
+
+import json
+import re
+from decimal import Decimal
+from typing import Any
+from urllib.parse import urlparse
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from vorvik_shared.audit import record_audit_log
+from vorvik_shared.cache import cache_delete_prefix
+from vorvik_shared.database import get_db_session, set_tenant_rls_context
+from vorvik_shared.domain import write_outbox_event
+from vorvik_shared.dormitory_locks import (
+    VALID_OPERATIONAL_STATUSES,
+    derive_effective_operational_status,
+    operational_status_to_flags,
+)
+from vorvik_shared.entitlements import require_quota
+from vorvik_shared.media_storage import (
+    decode_and_validate_image_payload,
+    delete_accommodation_image,
+    load_accommodation_image,
+    store_accommodation_image,
+    verify_photo_signature,
+)
+from vorvik_shared.phase16_r1_schema import (
+    ensure_phase16_r1_schema,
+    ensure_property_default_facilities,
+)
+from vorvik_shared.security import (
+    TenantContext,
+    decode_access_token,
+    require_auth,
+    require_permission,
+    resolve_org_property_scoped,
+)
+
+router = APIRouter(tags=["r1-accommodations"])
+
+VALID_CATEGORIES = ("standard_room", "dormitory_hall", "dormitory_bed", "villa")
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    return forwarded or (request.client.host if request.client else "unknown")
+
+
+def _make_room_key(label: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9-]+", "", label.replace("RM ", "").replace("Room ", "").replace("Bed ", "B"))
+    return (cleaned[:16] or label[:16] or "UNIT").upper()
+
+
+async def _sync_rooms_count(session: AsyncSession, property_id: str) -> int:
+    cnt = (
+        await session.execute(
+            text("SELECT COUNT(*) FROM prop.rooms WHERE property_id = :pid AND is_active = TRUE"),
+            {"pid": property_id},
+        )
+    ).scalar() or 0
+    await session.execute(
+        text("UPDATE prop.properties SET rooms_count = :cnt WHERE id = :pid"),
+        {"cnt": cnt, "pid": property_id},
+    )
+    return int(cnt)
+
+
+async def sync_room_type_facilities_and_cache(
+    session: AsyncSession,
+    org_id: str,
+    prop_id: str,
+    rt_id: str,
+    *,
+    facility_ids: list[str] | None = None,
+    amenity_names: list[str] | None = None,
+) -> list[str]:
+    """Attach normalized facilities to a room_type and sync its amenities JSONB compatibility array."""
+    await ensure_property_default_facilities(session, org_id, prop_id)
+    resolved_ids: list[str] = []
+
+    if facility_ids is not None:
+        cleaned_ids = [str(fid).strip() for fid in facility_ids if str(fid).strip()]
+        if cleaned_ids:
+            valid_rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id FROM prop.facilities
+                        WHERE organization_id = :org AND property_id = :pid
+                          AND CAST(id AS text) = ANY(:ids) AND is_active = TRUE
+                        """
+                    ),
+                    {"org": org_id, "pid": prop_id, "ids": cleaned_ids},
+                )
+            ).all()
+            resolved_ids = [str(r[0]) for r in valid_rows]
+    elif amenity_names is not None:
+        for raw_name in amenity_names:
+            name = str(raw_name).strip()
+            if not name:
+                continue
+            code = re.sub(r"[^A-Z0-9]+", "_", name.upper()).strip("_")[:64] or f"FAC_{uuid4().hex[:6].upper()}"
+            existing = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id FROM prop.facilities
+                        WHERE property_id = :pid AND (code = :code OR LOWER(name) = LOWER(:name))
+                        LIMIT 1
+                        """
+                    ),
+                    {"pid": prop_id, "code": code, "name": name},
+                )
+            ).first()
+            if existing:
+                resolved_ids.append(str(existing[0]))
+            else:
+                new_fid = str(uuid4())
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO prop.facilities (id, organization_id, property_id, code, name, category, icon, is_system_preset)
+                        VALUES (:id, :org, :pid, :code, :name, 'Custom', 'check', FALSE)
+                        """
+                    ),
+                    {"id": new_fid, "org": org_id, "pid": prop_id, "code": code, "name": name[:120]},
+                )
+                resolved_ids.append(new_fid)
+
+    await session.execute(
+        text("DELETE FROM prop.room_type_facilities WHERE organization_id = :org AND room_type_id = :rt_id"),
+        {"org": org_id, "rt_id": rt_id},
+    )
+    for fid in dict.fromkeys(resolved_ids):
+        await session.execute(
+            text(
+                """
+                INSERT INTO prop.room_type_facilities (organization_id, room_type_id, facility_id)
+                VALUES (:org, :rt_id, :fid)
+                ON CONFLICT (room_type_id, facility_id) DO NOTHING
+                """
+            ),
+            {"org": org_id, "rt_id": rt_id, "fid": fid},
+        )
+
+    names_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT f.name
+                FROM prop.room_type_facilities rtf
+                JOIN prop.facilities f ON f.id = rtf.facility_id
+                WHERE rtf.room_type_id = :rt_id AND f.is_active = TRUE
+                ORDER BY f.is_system_preset DESC, f.name ASC
+                """
+            ),
+            {"rt_id": rt_id},
+        )
+    ).all()
+    names = [str(r[0]) for r in names_rows]
+    await session.execute(
+        text("UPDATE prop.room_types SET amenities = CAST(:amen AS jsonb) WHERE id = :rt_id"),
+        {"amen": json.dumps(names), "rt_id": rt_id},
+    )
+    return names
+
+
+async def load_effective_facilities_maps(
+    session: AsyncSession,
+    org_id: str,
+    prop_id: str,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, list[str]]]]:
+    """
+    Return:
+      - rt_facilities: {room_type_id: [{id, code, name, category, icon}]}
+      - unit_overrides: {room_id: {'include': [fid...], 'exclude': [fid...]}}
+    """
+    rt_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT rtf.room_type_id, f.id, f.code, f.name, f.category, f.icon
+                FROM prop.room_type_facilities rtf
+                JOIN prop.facilities f ON f.id = rtf.facility_id
+                WHERE rtf.organization_id = :org AND f.property_id = :pid AND f.is_active = TRUE
+                ORDER BY f.is_system_preset DESC, f.name ASC
+                """
+            ),
+            {"org": org_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    rt_map: dict[str, list[dict[str, Any]]] = {}
+    for row in rt_rows:
+        rt_map.setdefault(str(row["room_type_id"]), []).append(
+            {
+                "id": str(row["id"]),
+                "code": row["code"],
+                "name": row["name"],
+                "category": row["category"],
+                "icon": row["icon"],
+            }
+        )
+
+    ru_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT ruf.room_id, ruf.facility_id, ruf.state, f.code, f.name, f.category, f.icon
+                FROM prop.room_unit_facilities ruf
+                JOIN prop.facilities f ON f.id = ruf.facility_id
+                WHERE ruf.organization_id = :org AND f.property_id = :pid AND f.is_active = TRUE
+                ORDER BY f.name ASC
+                """
+            ),
+            {"org": org_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    unit_map: dict[str, dict[str, Any]] = {}
+    for row in ru_rows:
+        entry = unit_map.setdefault(
+            str(row["room_id"]),
+            {"include": [], "exclude": [], "includeObjs": []},
+        )
+        fid = str(row["facility_id"])
+        if row["state"] == "exclude":
+            entry["exclude"].append(fid)
+        else:
+            entry["include"].append(fid)
+            entry["includeObjs"].append(
+                {
+                    "id": fid,
+                    "code": row["code"],
+                    "name": row["name"],
+                    "category": row["category"],
+                    "icon": row["icon"],
+                }
+            )
+    return rt_map, unit_map
+
+
+async def load_photos_maps(
+    session: AsyncSession,
+    org_id: str,
+    prop_id: str,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+    """Return ordered photos keyed by room_type_id and room_id."""
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, room_type_id, room_id, storage_backend, url, caption,
+                       mime_type, size_bytes, sort_order, is_primary, created_at
+                FROM prop.accommodation_photos
+                WHERE organization_id = :org AND property_id = :pid
+                ORDER BY is_primary DESC, sort_order ASC, created_at ASC
+                """
+            ),
+            {"org": org_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    by_rt: dict[str, list[dict[str, Any]]] = {}
+    by_room: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        item = {
+            "id": str(r["id"]),
+            "roomTypeId": str(r["room_type_id"]) if r["room_type_id"] else None,
+            "roomId": str(r["room_id"]) if r["room_id"] else None,
+            "storageBackend": r["storage_backend"],
+            "url": r["url"],
+            "caption": r["caption"] or "",
+            "mimeType": r["mime_type"],
+            "sizeBytes": int(r["size_bytes"] or 0),
+            "sortOrder": int(r["sort_order"] or 0),
+            "isPrimary": bool(r["is_primary"]),
+        }
+        if r["room_type_id"]:
+            by_rt.setdefault(str(r["room_type_id"]), []).append(item)
+        if r["room_id"]:
+            by_room.setdefault(str(r["room_id"]), []).append(item)
+    return by_rt, by_room
+
+
+async def _sync_room_type_cover_image(session: AsyncSession, rt_id: str) -> None:
+    cover = (
+        await session.execute(
+            text(
+                """
+                SELECT url FROM prop.accommodation_photos
+                WHERE room_type_id = :rt_id
+                ORDER BY is_primary DESC, sort_order ASC, created_at ASC
+                LIMIT 1
+                """
+            ),
+            {"rt_id": rt_id},
+        )
+    ).first()
+    if cover:
+        await session.execute(
+            text("UPDATE prop.room_types SET image_url = :u WHERE id = :rt_id"),
+            {"u": str(cover[0]), "rt_id": rt_id},
+        )
+
+
+# ---------------------------------------------------------------------------
+# Request Schemas
+# ---------------------------------------------------------------------------
+class CreateFacilityRequest(BaseModel):
+    propertyId: str | None = None
+    name: str = Field(min_length=2, max_length=120)
+    category: str = Field(default="Custom", max_length=48)
+    icon: str = Field(default="check", max_length=48)
+
+
+class AssignTypeFacilitiesRequest(BaseModel):
+    propertyId: str | None = None
+    facilityIds: list[str] = Field(default_factory=list)
+
+
+class AssignUnitFacilitiesRequest(BaseModel):
+    propertyId: str | None = None
+    includeFacilityIds: list[str] = Field(default_factory=list)
+    excludeFacilityIds: list[str] = Field(default_factory=list)
+
+
+class BedInput(BaseModel):
+    bedNumber: str = Field(min_length=1, max_length=32)
+    bedName: str = Field(default="", max_length=120)
+    bedType: str = Field(default="Single Bunk Bed", max_length=120)
+    capacity: int = Field(default=1, ge=1, le=6)
+    baseRateOverride: Decimal | None = Field(default=None, ge=Decimal("0"))
+
+
+class CreateDormitoryHallRequest(BaseModel):
+    propertyId: str | None = None
+    hallNumber: str = Field(min_length=1, max_length=32)
+    hallName: str = Field(min_length=2, max_length=120)
+    hallRoomTypeId: str
+    bedRoomTypeId: str | None = None
+    description: str = Field(default="", max_length=2000)
+    floor: int = Field(default=1, ge=-5, le=200)
+    locationLabel: str = Field(default="", max_length=120)
+    maxOccupancy: int | None = Field(default=None, ge=1, le=100)
+    bedCount: int = Field(default=0, ge=0, le=100)
+    bedPrefix: str = Field(default="", max_length=16)
+    defaultBedType: str = Field(default="Single Bunk Bed", max_length=120)
+    defaultBedRate: Decimal | None = Field(default=None, ge=Decimal("0"))
+    beds: list[BedInput] = Field(default_factory=list)
+    wholeHallRateOverride: Decimal | None = Field(default=None, ge=Decimal("0"))
+    includeFacilityIds: list[str] = Field(default_factory=list)
+
+
+class AddBedsToHallRequest(BaseModel):
+    propertyId: str | None = None
+    bedRoomTypeId: str | None = None
+    bedCount: int = Field(default=0, ge=0, le=50)
+    bedPrefix: str = Field(default="", max_length=16)
+    defaultBedType: str = Field(default="Single Bunk Bed", max_length=120)
+    defaultBedCapacity: int = Field(default=1, ge=1, le=6)
+    defaultBedRate: Decimal | None = Field(default=None, ge=Decimal("0"))
+    beds: list[BedInput] = Field(default_factory=list)
+
+
+class UpdateBedRequest(BaseModel):
+    propertyId: str | None = None
+    bedNumber: str | None = Field(default=None, min_length=1, max_length=32)
+    bedName: str | None = Field(default=None, max_length=120)
+    bedType: str | None = Field(default=None, max_length=120)
+    capacity: int | None = Field(default=None, ge=1, le=6)
+    baseRateOverride: Decimal | None = Field(default=None, ge=Decimal("0"))
+    operationalStatus: str | None = None
+
+
+class UpdateOperationalStatusRequest(BaseModel):
+    propertyId: str | None = None
+    operationalStatus: str
+    note: str | None = Field(default=None, max_length=160)
+
+
+class PhotoUploadRequest(BaseModel):
+    propertyId: str | None = None
+    roomTypeId: str | None = None
+    roomId: str | None = None
+    roomKey: str | None = None
+    dataUri: str | None = None
+    imageUrl: str | None = None
+    caption: str = Field(default="", max_length=240)
+    isPrimary: bool = False
+
+
+class UpdatePhotoRequest(BaseModel):
+    caption: str | None = Field(default=None, max_length=240)
+    isPrimary: bool | None = None
+
+
+class ReorderPhotosRequest(BaseModel):
+    propertyId: str | None = None
+    photoIds: list[str] = Field(min_length=1, max_length=50)
+
+
+# ---------------------------------------------------------------------------
+# Facilities Endpoints
+# ---------------------------------------------------------------------------
+@router.get("/api/v1/facilities")
+async def list_facilities(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, property_id, columns="id")
+    prop_id = str(prop["id"])
+    await ensure_property_default_facilities(session, ctx.organization_id, prop_id)
+    await session.commit()
+
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, code, name, category, icon, is_system_preset
+                FROM prop.facilities
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                ORDER BY is_system_preset DESC, category ASC, name ASC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    return [
+        {
+            "id": str(r["id"]),
+            "code": r["code"],
+            "name": r["name"],
+            "category": r["category"],
+            "icon": r["icon"],
+            "isSystemPreset": bool(r["is_system_preset"]),
+        }
+        for r in rows
+    ]
+
+
+@router.post("/api/v1/facilities", status_code=status.HTTP_201_CREATED)
+async def create_custom_facility(
+    body: CreateFacilityRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, body.propertyId, columns="id")
+    prop_id = str(prop["id"])
+
+    clean_name = body.name.strip()
+    code = re.sub(r"[^A-Z0-9]+", "_", clean_name.upper()).strip("_")[:64]
+    if not code:
+        raise HTTPException(status_code=422, detail="Invalid facility name")
+
+    existing = (
+        await session.execute(
+            text(
+                """
+                SELECT id, is_active FROM prop.facilities
+                WHERE property_id = :pid AND (code = :code OR LOWER(name) = LOWER(:name))
+                LIMIT 1
+                """
+            ),
+            {"pid": prop_id, "code": code, "name": clean_name},
+        )
+    ).mappings().first()
+    if existing:
+        if not existing["is_active"]:
+            await session.execute(
+                text("UPDATE prop.facilities SET is_active = TRUE, name = :name WHERE id = :id"),
+                {"id": str(existing["id"]), "name": clean_name},
+            )
+            await session.commit()
+            return {
+                "id": str(existing["id"]),
+                "code": code,
+                "name": clean_name,
+                "category": body.category.strip() or "Custom",
+                "icon": body.icon.strip() or "check",
+                "isSystemPreset": False,
+            }
+        raise HTTPException(status_code=409, detail=f"Facility '{clean_name}' already exists for this property")
+
+    fid = str(uuid4())
+    await session.execute(
+        text(
+            """
+            INSERT INTO prop.facilities (id, organization_id, property_id, code, name, category, icon, is_system_preset)
+            VALUES (:id, :org, :pid, :code, :name, :cat, :icon, FALSE)
+            """
+        ),
+        {
+            "id": fid,
+            "org": ctx.organization_id,
+            "pid": prop_id,
+            "code": code,
+            "name": clean_name,
+            "cat": body.category.strip() or "Custom",
+            "icon": body.icon.strip() or "check",
+        },
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="facility.created",
+        entity_ref=code,
+        metadata={"name": clean_name},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {
+        "id": fid,
+        "code": code,
+        "name": clean_name,
+        "category": body.category.strip() or "Custom",
+        "icon": body.icon.strip() or "check",
+        "isSystemPreset": False,
+    }
+
+
+@router.delete("/api/v1/facilities/{facility_id}")
+async def delete_facility(
+    facility_id: str,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, property_id, columns="id")
+    prop_id = str(prop["id"])
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE prop.facilities SET is_active = FALSE
+                WHERE id = :id AND organization_id = :org AND property_id = :pid
+                RETURNING id
+                """
+            ),
+            {"id": facility_id, "org": ctx.organization_id, "pid": prop_id},
+        )
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Facility not found")
+    await session.execute(
+        text("DELETE FROM prop.room_type_facilities WHERE facility_id = :fid"),
+        {"fid": facility_id},
+    )
+    await session.execute(
+        text("DELETE FROM prop.room_unit_facilities WHERE facility_id = :fid"),
+        {"fid": facility_id},
+    )
+    await session.commit()
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    return {"status": "deleted", "id": facility_id}
+
+
+@router.put("/api/v1/room-types/{rt_id}/facilities")
+async def assign_room_type_facilities(
+    rt_id: str,
+    body: AssignTypeFacilitiesRequest,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    rt = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id FROM prop.room_types
+                WHERE id = :id AND organization_id = :org AND is_active = TRUE
+                """
+            ),
+            {"id": rt_id, "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not rt:
+        raise HTTPException(status_code=404, detail="Room type not found")
+    prop_id = str(rt["property_id"])
+    ctx.assert_tenant_scope(ctx.organization_id, prop_id)
+
+    names = await sync_room_type_facilities_and_cache(
+        session, ctx.organization_id, prop_id, rt_id, facility_ids=body.facilityIds
+    )
+    await session.commit()
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    await cache_delete_prefix("pub:hotel:")
+    return {"roomTypeId": rt_id, "facilities": names}
+
+
+@router.put("/api/v1/rooms/{room_key}/facilities")
+async def assign_unit_facility_overrides(
+    room_key: str,
+    body: AssignUnitFacilitiesRequest,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, body.propertyId or property_id, columns="id")
+    prop_id = str(prop["id"])
+    rm = (
+        await session.execute(
+            text(
+                """
+                SELECT id, room_number FROM prop.rooms
+                WHERE organization_id = :org AND property_id = :pid
+                  AND (room_key = :rk OR room_number = :rk) AND is_active = TRUE
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "rk": room_key},
+        )
+    ).mappings().first()
+    if not rm:
+        raise HTTPException(status_code=404, detail="Accommodation unit not found")
+    room_id = str(rm["id"])
+
+    await session.execute(
+        text("DELETE FROM prop.room_unit_facilities WHERE organization_id = :org AND room_id = :rid"),
+        {"org": ctx.organization_id, "rid": room_id},
+    )
+    exclude_set = {x.strip() for x in body.excludeFacilityIds if x.strip()}
+    include_set = {x.strip() for x in body.includeFacilityIds if x.strip()} - exclude_set
+    all_ids = list(include_set | exclude_set)
+    if all_ids:
+        valid = (
+            await session.execute(
+                text(
+                    """
+                    SELECT id FROM prop.facilities
+                    WHERE organization_id = :org AND property_id = :pid
+                      AND CAST(id AS text) = ANY(:ids) AND is_active = TRUE
+                    """
+                ),
+                {"org": ctx.organization_id, "pid": prop_id, "ids": all_ids},
+            )
+        ).all()
+        valid_ids = {str(r[0]) for r in valid}
+        for fid in include_set & valid_ids:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO prop.room_unit_facilities (organization_id, room_id, facility_id, state)
+                    VALUES (:org, :rid, :fid, 'include')
+                    ON CONFLICT (room_id, facility_id) DO UPDATE SET state = 'include'
+                    """
+                ),
+                {"org": ctx.organization_id, "rid": room_id, "fid": fid},
+            )
+        for fid in exclude_set & valid_ids:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO prop.room_unit_facilities (organization_id, room_id, facility_id, state)
+                    VALUES (:org, :rid, :fid, 'exclude')
+                    ON CONFLICT (room_id, facility_id) DO UPDATE SET state = 'exclude'
+                    """
+                ),
+                {"org": ctx.organization_id, "rid": room_id, "fid": fid},
+            )
+
+    await session.commit()
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    return {
+        "roomKey": room_key,
+        "includeFacilityIds": sorted(include_set),
+        "excludeFacilityIds": sorted(exclude_set),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Dormitory Halls & Configurable Individual Beds Endpoints
+# ---------------------------------------------------------------------------
+@router.post("/api/v1/rooms/dormitories", status_code=status.HTTP_201_CREATED)
+async def create_dormitory_hall_with_beds(
+    body: CreateDormitoryHallRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Create a parent Dormitory Hall plus any configurable number of child Dormitory Beds atomically."""
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, body.propertyId, columns="id")
+    prop_id = str(prop["id"])
+
+    requested_beds: list[BedInput] = list(body.beds)
+    if not requested_beds and body.bedCount > 0:
+        prefix = body.bedPrefix.strip()
+        if not prefix:
+            # Derive readable prefix like "A" from "Dormitory Hall A" or "Bed"
+            tokens = [t for t in re.split(r"\s+", body.hallName.strip()) if t]
+            suffix = tokens[-1] if tokens and len(tokens[-1]) <= 3 else ""
+            prefix = f"Bed {suffix}" if suffix else f"{body.hallNumber.strip()}-B"
+        for idx in range(1, body.bedCount + 1):
+            label = f"{prefix}{idx}" if prefix.endswith("-") or len(prefix.split()) > 1 else f"{prefix} {idx}"
+            requested_beds.append(
+                BedInput(
+                    bedNumber=label[:32],
+                    bedName=label[:120],
+                    bedType=body.defaultBedType,
+                    capacity=1,
+                    baseRateOverride=body.defaultBedRate,
+                )
+            )
+
+    total_new_units = 1 + len(requested_beds)
+    rooms_used = int(
+        (
+            await session.execute(
+                text("SELECT COUNT(*) FROM prop.rooms WHERE organization_id = :org AND is_active = TRUE"),
+                {"org": ctx.organization_id},
+            )
+        ).scalar()
+        or 0
+    )
+    await require_quota(
+        session, ctx.organization_id, quota_key="maxRooms", current_count=rooms_used, increment=total_new_units
+    )
+
+    hall_rt = (
+        await session.execute(
+            text(
+                """
+                SELECT id, name, bed_config, size_sqm, base_rate, max_adults, max_children
+                FROM prop.room_types
+                WHERE id = :rt_id AND organization_id = :org AND property_id = :pid AND is_active = TRUE
+                """
+            ),
+            {"rt_id": body.hallRoomTypeId, "org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().first()
+    if not hall_rt:
+        raise HTTPException(status_code=404, detail="Dormitory hall category/type not found for property")
+
+    bed_rt_id = body.bedRoomTypeId or str(hall_rt["id"])
+    bed_rt = (
+        await session.execute(
+            text(
+                """
+                SELECT id, name, base_rate, bed_config
+                FROM prop.room_types
+                WHERE id = :rt_id AND organization_id = :org AND property_id = :pid AND is_active = TRUE
+                """
+            ),
+            {"rt_id": bed_rt_id, "org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().first()
+    if not bed_rt:
+        raise HTTPException(status_code=404, detail="Dormitory bed category/type not found for property")
+
+    hall_num = body.hallNumber.strip()
+    hall_key = _make_room_key(hall_num)
+    dup_hall = await session.execute(
+        text("SELECT id FROM prop.rooms WHERE property_id = :pid AND (room_number = :num OR room_key = :rk)"),
+        {"pid": prop_id, "num": hall_num, "rk": hall_key},
+    )
+    if dup_hall.first():
+        raise HTTPException(status_code=409, detail=f"Accommodation '{hall_num}' already exists in this property")
+
+    max_occ = body.maxOccupancy or max(len(requested_beds), int(hall_rt["max_adults"] or 1))
+    hall_id = str(uuid4())
+    hall_details = f"{body.hallName.strip()} · {len(requested_beds)} beds · {hall_rt['bed_config']}"
+    await session.execute(
+        text(
+            """
+            INSERT INTO prop.rooms (
+                id, organization_id, property_id, room_type_id, room_key, room_number,
+                room_type, category, parent_unit_id, unit_name, description,
+                floor, location_label, details, occupancy, housekeeping, operational_status,
+                occupant_or_note, base_rate_override, max_adults, max_children, total_capacity,
+                bedroom_count, bed_config
+            )
+            VALUES (
+                :id, :org, :pid, :rt_id, :rk, :num,
+                :rtype, 'dormitory_hall', NULL, :uname, :desc,
+                :fl, :loc, :det, 'Available', 'Inspected', 'Available',
+                '', :override, :madults, 0, :tot_cap,
+                1, :bconf
+            )
+            """
+        ),
+        {
+            "id": hall_id,
+            "org": ctx.organization_id,
+            "pid": prop_id,
+            "rt_id": str(hall_rt["id"]),
+            "rk": hall_key,
+            "num": hall_num,
+            "rtype": hall_rt["name"],
+            "uname": body.hallName.strip(),
+            "desc": body.description.strip(),
+            "fl": body.floor,
+            "loc": body.locationLabel.strip(),
+            "det": hall_details[:255],
+            "override": body.wholeHallRateOverride,
+            "madults": max_occ,
+            "tot_cap": max_occ,
+            "bconf": f"{len(requested_beds)} Shared Dormitory Beds" if requested_beds else hall_rt["bed_config"],
+        },
+    )
+
+    created_beds: list[dict[str, Any]] = []
+    seen_bed_nums: set[str] = {hall_num.lower()}
+    for bed in requested_beds:
+        bnum = bed.bedNumber.strip()
+        if bnum.lower() in seen_bed_nums:
+            raise HTTPException(status_code=409, detail=f"Duplicate bed identifier '{bnum}'")
+        seen_bed_nums.add(bnum.lower())
+        bkey = _make_room_key(bnum)
+        dup_bed = await session.execute(
+            text("SELECT id FROM prop.rooms WHERE property_id = :pid AND (room_number = :num OR room_key = :rk)"),
+            {"pid": prop_id, "num": bnum, "rk": bkey},
+        )
+        if dup_bed.first():
+            raise HTTPException(status_code=409, detail=f"Unit identifier '{bnum}' already exists in property")
+
+        bed_id = str(uuid4())
+        bname = bed.bedName.strip() or bnum
+        await session.execute(
+            text(
+                """
+                INSERT INTO prop.rooms (
+                    id, organization_id, property_id, room_type_id, room_key, room_number,
+                    room_type, category, parent_unit_id, unit_name, description,
+                    floor, location_label, details, occupancy, housekeeping, operational_status,
+                    occupant_or_note, base_rate_override, max_adults, max_children, total_capacity,
+                    bedroom_count, bed_config
+                )
+                VALUES (
+                    :id, :org, :pid, :rt_id, :rk, :num,
+                    :rtype, 'dormitory_bed', :pid_parent, :uname, :desc,
+                    :fl, :loc, :det, 'Available', 'Inspected', 'Available',
+                    '', :override, :cap, 0, :cap,
+                    1, :bconf
+                )
+                """
+            ),
+            {
+                "id": bed_id,
+                "org": ctx.organization_id,
+                "pid": prop_id,
+                "rt_id": str(bed_rt["id"]),
+                "rk": bkey,
+                "num": bnum,
+                "rtype": bed_rt["name"],
+                "pid_parent": hall_id,
+                "uname": bname,
+                "desc": f"Bed in {body.hallName.strip()}",
+                "fl": body.floor,
+                "loc": body.hallName.strip(),
+                "det": f"{bed.bedType.strip()} · {body.hallName.strip()}"[:255],
+                "override": bed.baseRateOverride,
+                "cap": bed.capacity,
+                "bconf": bed.bedType.strip(),
+            },
+        )
+        created_beds.append(
+            {
+                "uuid": bed_id,
+                "id": bkey,
+                "number": bnum,
+                "unitName": bname,
+                "bedType": bed.bedType.strip(),
+                "capacity": bed.capacity,
+                "operationalStatus": "Available",
+                "baseRate": float(bed.baseRateOverride if bed.baseRateOverride is not None else bed_rt["base_rate"]),
+            }
+        )
+
+    if body.includeFacilityIds:
+        for fid in dict.fromkeys(body.includeFacilityIds):
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO prop.room_unit_facilities (organization_id, room_id, facility_id, state)
+                    VALUES (:org, :rid, :fid, 'include')
+                    ON CONFLICT DO NOTHING
+                    """
+                ),
+                {"org": ctx.organization_id, "rid": hall_id, "fid": fid},
+            )
+
+    await _sync_rooms_count(session, prop_id)
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="dormitory_hall.created",
+        entity_ref=hall_num,
+        metadata={"hallName": body.hallName.strip(), "bedCount": len(created_beds)},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    await cache_delete_prefix(f"properties:{ctx.organization_id}")
+    return {
+        "uuid": hall_id,
+        "id": hall_key,
+        "number": hall_num,
+        "unitName": body.hallName.strip(),
+        "category": "dormitory_hall",
+        "bedCount": len(created_beds),
+        "beds": created_beds,
+    }
+
+
+@router.get("/api/v1/rooms/{hall_key}/beds")
+async def list_dormitory_beds(
+    hall_key: str,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, property_id, columns="id")
+    prop_id = str(prop["id"])
+
+    hall = (
+        await session.execute(
+            text(
+                """
+                SELECT id, room_key, room_number, unit_name, category, occupancy, housekeeping, operational_status
+                FROM prop.rooms
+                WHERE organization_id = :org AND property_id = :pid
+                  AND (room_key = :rk OR room_number = :rk)
+                  AND category = 'dormitory_hall' AND is_active = TRUE
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "rk": hall_key},
+        )
+    ).mappings().first()
+    if not hall:
+        raise HTTPException(status_code=404, detail="Dormitory hall not found")
+
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT r.id, r.room_key, r.room_number, r.unit_name, r.bed_config,
+                       COALESCE(r.total_capacity, r.max_adults, 1) AS capacity,
+                       r.occupancy, r.housekeeping, r.operational_status,
+                       r.occupant_or_note, r.room_type_id, r.room_type,
+                       COALESCE(r.base_rate_override, rt.base_rate, 0) AS effective_rate,
+                       r.base_rate_override,
+                       (
+                           SELECT COUNT(*) FROM res.reservations res
+                           WHERE res.property_id = r.property_id
+                             AND res.room_number = r.room_number
+                             AND res.booking_status NOT IN ('Cancelled', 'Checked Out', 'No-Show')
+                       ) AS active_res_count
+                FROM prop.rooms r
+                LEFT JOIN prop.room_types rt ON rt.id = r.room_type_id
+                WHERE r.organization_id = :org AND r.parent_unit_id = :hall_id AND r.is_active = TRUE
+                ORDER BY r.room_number ASC
+                """
+            ),
+            {"org": ctx.organization_id, "hall_id": str(hall["id"])},
+        )
+    ).mappings().all()
+
+    hall_op = derive_effective_operational_status(hall["occupancy"], hall["housekeeping"], hall["operational_status"])
+    return {
+        "hall": {
+            "uuid": str(hall["id"]),
+            "id": hall["room_key"],
+            "number": hall["room_number"],
+            "unitName": hall["unit_name"] or hall["room_number"],
+            "operationalStatus": hall_op,
+        },
+        "beds": [
+            {
+                "uuid": str(b["id"]),
+                "id": b["room_key"],
+                "number": b["room_number"],
+                "unitName": b["unit_name"] or b["room_number"],
+                "bedType": b["bed_config"] or "Single Bunk Bed",
+                "capacity": int(b["capacity"] or 1),
+                "occupancy": b["occupancy"],
+                "housekeeping": b["housekeeping"],
+                "operationalStatus": derive_effective_operational_status(
+                    b["occupancy"], b["housekeeping"], b["operational_status"]
+                ),
+                "occupantOrNote": b["occupant_or_note"] or "",
+                "roomTypeId": str(b["room_type_id"]) if b["room_type_id"] else None,
+                "roomType": b["room_type"],
+                "baseRate": float(b["effective_rate"] or 0),
+                "baseRateOverride": float(b["base_rate_override"]) if b["base_rate_override"] is not None else None,
+                "activeReservationCount": int(b["active_res_count"] or 0),
+            }
+            for b in rows
+        ],
+    }
+
+
+@router.post("/api/v1/rooms/{hall_key}/beds", status_code=status.HTTP_201_CREATED)
+async def add_beds_to_dormitory_hall(
+    hall_key: str,
+    body: AddBedsToHallRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, body.propertyId, columns="id")
+    prop_id = str(prop["id"])
+
+    hall = (
+        await session.execute(
+            text(
+                """
+                SELECT id, room_number, unit_name, floor, room_type_id
+                FROM prop.rooms
+                WHERE organization_id = :org AND property_id = :pid
+                  AND (room_key = :rk OR room_number = :rk)
+                  AND category = 'dormitory_hall' AND is_active = TRUE
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "rk": hall_key},
+        )
+    ).mappings().first()
+    if not hall:
+        raise HTTPException(status_code=404, detail="Dormitory hall not found")
+
+    existing_count = int(
+        (
+            await session.execute(
+                text("SELECT COUNT(*) FROM prop.rooms WHERE parent_unit_id = :hid AND is_active = TRUE"),
+                {"hid": str(hall["id"])},
+            )
+        ).scalar()
+        or 0
+    )
+
+    to_add: list[BedInput] = list(body.beds)
+    if not to_add and body.bedCount > 0:
+        prefix = body.bedPrefix.strip() or f"{hall['room_number']}-B"
+        for i in range(1, body.bedCount + 1):
+            num = existing_count + i
+            label = f"{prefix}{num}" if prefix.endswith("-") or len(prefix.split()) > 1 else f"{prefix} {num}"
+            to_add.append(
+                BedInput(
+                    bedNumber=label[:32],
+                    bedName=label[:120],
+                    bedType=body.defaultBedType,
+                    capacity=body.defaultBedCapacity,
+                    baseRateOverride=body.defaultBedRate,
+                )
+            )
+    if not to_add:
+        raise HTTPException(status_code=422, detail="Provide bedCount > 0 or explicit beds list")
+
+    rooms_used = int(
+        (
+            await session.execute(
+                text("SELECT COUNT(*) FROM prop.rooms WHERE organization_id = :org AND is_active = TRUE"),
+                {"org": ctx.organization_id},
+            )
+        ).scalar()
+        or 0
+    )
+    await require_quota(session, ctx.organization_id, quota_key="maxRooms", current_count=rooms_used, increment=len(to_add))
+
+    rt_id = body.bedRoomTypeId or (str(hall["room_type_id"]) if hall["room_type_id"] else None)
+    bed_rt = None
+    if rt_id:
+        bed_rt = (
+            await session.execute(
+                text(
+                    "SELECT id, name, base_rate FROM prop.room_types WHERE id = :rt AND property_id = :pid AND is_active = TRUE"
+                ),
+                {"rt": rt_id, "pid": prop_id},
+            )
+        ).mappings().first()
+    if not bed_rt:
+        raise HTTPException(status_code=404, detail="Room type for bed not found")
+
+    hall_label = hall["unit_name"] or hall["room_number"]
+    created: list[dict[str, Any]] = []
+    for bed in to_add:
+        bnum = bed.bedNumber.strip()
+        bkey = _make_room_key(bnum)
+        dup = await session.execute(
+            text("SELECT id FROM prop.rooms WHERE property_id = :pid AND (room_number = :num OR room_key = :rk)"),
+            {"pid": prop_id, "num": bnum, "rk": bkey},
+        )
+        if dup.first():
+            raise HTTPException(status_code=409, detail=f"Bed '{bnum}' already exists in property")
+
+        bid = str(uuid4())
+        bname = bed.bedName.strip() or bnum
+        await session.execute(
+            text(
+                """
+                INSERT INTO prop.rooms (
+                    id, organization_id, property_id, room_type_id, room_key, room_number,
+                    room_type, category, parent_unit_id, unit_name, description,
+                    floor, location_label, details, occupancy, housekeeping, operational_status,
+                    occupant_or_note, base_rate_override, max_adults, max_children, total_capacity,
+                    bedroom_count, bed_config
+                )
+                VALUES (
+                    :id, :org, :pid, :rt_id, :rk, :num,
+                    :rtype, 'dormitory_bed', :hid, :uname, :desc,
+                    :fl, :loc, :det, 'Available', 'Inspected', 'Available',
+                    '', :override, :cap, 0, :cap,
+                    1, :bconf
+                )
+                """
+            ),
+            {
+                "id": bid,
+                "org": ctx.organization_id,
+                "pid": prop_id,
+                "rt_id": str(bed_rt["id"]),
+                "rk": bkey,
+                "num": bnum,
+                "rtype": bed_rt["name"],
+                "hid": str(hall["id"]),
+                "uname": bname,
+                "desc": f"Bed in {hall_label}",
+                "fl": hall["floor"],
+                "loc": hall_label,
+                "det": f"{bed.bedType.strip()} · {hall_label}"[:255],
+                "override": bed.baseRateOverride,
+                "cap": bed.capacity,
+                "bconf": bed.bedType.strip(),
+            },
+        )
+        created.append(
+            {
+                "uuid": bid,
+                "id": bkey,
+                "number": bnum,
+                "unitName": bname,
+                "bedType": bed.bedType.strip(),
+                "capacity": bed.capacity,
+                "operationalStatus": "Available",
+                "baseRate": float(bed.baseRateOverride if bed.baseRateOverride is not None else bed_rt["base_rate"]),
+            }
+        )
+
+    await _sync_rooms_count(session, prop_id)
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="dormitory_beds.added",
+        entity_ref=hall["room_number"],
+        metadata={"addedCount": len(created)},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    await cache_delete_prefix(f"properties:{ctx.organization_id}")
+    return {"hallNumber": hall["room_number"], "added": created, "addedCount": len(created)}
+
+
+@router.patch("/api/v1/rooms/{hall_key}/beds/{bed_key}")
+async def update_dormitory_bed(
+    hall_key: str,
+    bed_key: str,
+    body: UpdateBedRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, body.propertyId, columns="id")
+    prop_id = str(prop["id"])
+
+    bed = (
+        await session.execute(
+            text(
+                """
+                SELECT b.id, b.room_number, b.room_key, b.occupancy, b.housekeeping, b.operational_status
+                FROM prop.rooms b
+                JOIN prop.rooms h ON h.id = b.parent_unit_id
+                WHERE b.organization_id = :org AND b.property_id = :pid
+                  AND (h.room_key = :hk OR h.room_number = :hk)
+                  AND (b.room_key = :bk OR b.room_number = :bk)
+                  AND b.category = 'dormitory_bed' AND b.is_active = TRUE
+                FOR UPDATE
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "hk": hall_key, "bk": bed_key},
+        )
+    ).mappings().first()
+    if not bed:
+        raise HTTPException(status_code=404, detail="Dormitory bed not found")
+
+    if body.bedNumber and body.bedNumber.strip() != bed["room_number"]:
+        res_ref = (
+            await session.execute(
+                text(
+                    "SELECT COUNT(*) FROM res.reservations WHERE property_id = :pid AND room_number = :rn"
+                ),
+                {"pid": prop_id, "rn": bed["room_number"]},
+            )
+        ).scalar() or 0
+        if int(res_ref) > 0:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot rename bed identifier that already has linked reservations; edit bedName instead.",
+            )
+        dup = (
+            await session.execute(
+                text("SELECT 1 FROM prop.rooms WHERE property_id = :pid AND room_number = :rn AND id <> :id"),
+                {"pid": prop_id, "rn": body.bedNumber.strip(), "id": str(bed["id"])},
+            )
+        ).first()
+        if dup:
+            raise HTTPException(status_code=409, detail=f"Bed identifier '{body.bedNumber.strip()}' already exists")
+
+    prev_op = derive_effective_operational_status(bed["occupancy"], bed["housekeeping"], bed["operational_status"])
+    next_op, next_occ, next_hk = (
+        operational_status_to_flags(body.operationalStatus)
+        if body.operationalStatus is not None
+        else (prev_op, bed["occupancy"], bed["housekeeping"])
+    )
+
+    new_num = body.bedNumber.strip() if body.bedNumber else bed["room_number"]
+    await session.execute(
+        text(
+            """
+            UPDATE prop.rooms
+            SET room_number = :num,
+                unit_name = COALESCE(:uname, unit_name),
+                bed_config = COALESCE(:bconf, bed_config),
+                max_adults = COALESCE(:cap, max_adults),
+                total_capacity = COALESCE(:cap, total_capacity),
+                base_rate_override = COALESCE(:rate, base_rate_override),
+                operational_status = :op,
+                occupancy = :occ,
+                housekeeping = :hk
+            WHERE id = :id
+            """
+        ),
+        {
+            "num": new_num,
+            "uname": body.bedName.strip() if body.bedName is not None else None,
+            "bconf": body.bedType.strip() if body.bedType is not None else None,
+            "cap": body.capacity,
+            "rate": body.baseRateOverride,
+            "op": next_op,
+            "occ": next_occ,
+            "hk": next_hk,
+            "id": str(bed["id"]),
+        },
+    )
+    if next_op != prev_op:
+        await session.execute(
+            text(
+                """
+                INSERT INTO prop.room_status_history (organization_id, room_id, actor_id, previous_state, new_state)
+                VALUES (:org, :rid, :actor, :prev_s, :new_s)
+                """
+            ),
+            {
+                "org": ctx.organization_id,
+                "rid": str(bed["id"]),
+                "actor": ctx.user_id,
+                "prev_s": prev_op,
+                "new_s": next_op,
+            },
+        )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="dormitory_bed.updated",
+        entity_ref=new_num,
+        metadata={"operationalStatus": next_op},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    return {"id": bed["room_key"], "number": new_num, "operationalStatus": next_op}
+
+
+@router.delete("/api/v1/rooms/{hall_key}/beds/{bed_key}")
+async def remove_dormitory_bed(
+    hall_key: str,
+    bed_key: str,
+    request: Request,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, property_id, columns="id")
+    prop_id = str(prop["id"])
+
+    bed = (
+        await session.execute(
+            text(
+                """
+                SELECT b.id, b.room_number, b.occupancy
+                FROM prop.rooms b
+                JOIN prop.rooms h ON h.id = b.parent_unit_id
+                WHERE b.organization_id = :org AND b.property_id = :pid
+                  AND (h.room_key = :hk OR h.room_number = :hk)
+                  AND (b.room_key = :bk OR b.room_number = :bk)
+                  AND b.category = 'dormitory_bed' AND b.is_active = TRUE
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "hk": hall_key, "bk": bed_key},
+        )
+    ).mappings().first()
+    if not bed:
+        raise HTTPException(status_code=404, detail="Dormitory bed not found")
+    if bed["occupancy"] == "Occupied":
+        raise HTTPException(status_code=409, detail="Cannot remove an occupied bed.")
+
+    res_cnt = int(
+        (
+            await session.execute(
+                text("SELECT COUNT(*) FROM res.reservations WHERE property_id = :pid AND room_number = :rn"),
+                {"pid": prop_id, "rn": bed["room_number"]},
+            )
+        ).scalar()
+        or 0
+    )
+    if res_cnt > 0:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot remove bed {bed['room_number']}: referenced by {res_cnt} active or historical reservation(s). Mark it Out of Order instead.",
+        )
+
+    await session.execute(
+        text("UPDATE prop.rooms SET is_active = FALSE WHERE id = :id"),
+        {"id": str(bed["id"])},
+    )
+    await _sync_rooms_count(session, prop_id)
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="dormitory_bed.removed",
+        entity_ref=bed["room_number"],
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    await cache_delete_prefix(f"properties:{ctx.organization_id}")
+    return {"status": "removed", "number": bed["room_number"]}
+
+
+@router.patch("/api/v1/rooms/{room_key}/status")
+async def update_operational_status(
+    room_key: str,
+    body: UpdateOperationalStatusRequest,
+    request: Request,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, body.propertyId or property_id, columns="id")
+    prop_id = str(prop["id"])
+
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, room_number, occupancy, housekeeping, operational_status
+                FROM prop.rooms
+                WHERE organization_id = :org AND property_id = :pid
+                  AND (room_key = :rk OR room_number = :rk) AND is_active = TRUE
+                FOR UPDATE
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "rk": room_key},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Accommodation unit not found")
+
+    prev_op = derive_effective_operational_status(row["occupancy"], row["housekeeping"], row["operational_status"])
+    next_op, next_occ, next_hk = operational_status_to_flags(body.operationalStatus)
+
+    await session.execute(
+        text(
+            """
+            UPDATE prop.rooms
+            SET operational_status = :op,
+                occupancy = :occ,
+                housekeeping = :hk,
+                occupant_or_note = COALESCE(:note, occupant_or_note)
+            WHERE id = :id
+            """
+        ),
+        {
+            "op": next_op,
+            "occ": next_occ,
+            "hk": next_hk,
+            "note": body.note.strip() if body.note is not None else None,
+            "id": str(row["id"]),
+        },
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO prop.room_status_history (organization_id, room_id, actor_id, previous_state, new_state)
+            VALUES (:org, :rid, :actor, :prev_s, :new_s)
+            """
+        ),
+        {
+            "org": ctx.organization_id,
+            "rid": str(row["id"]),
+            "actor": ctx.user_id,
+            "prev_s": prev_op,
+            "new_s": next_op,
+        },
+    )
+    await write_outbox_event(
+        session,
+        organization_id=ctx.organization_id,
+        property_id=row["property_id"],
+        aggregate_type="room",
+        aggregate_id=UUID(str(row["id"])),
+        event_type="room.status_changed",
+        payload={"room_key": room_key, "operationalStatus": next_op, "occupancy": next_occ, "housekeeping": next_hk},
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="accommodation.status_updated",
+        entity_ref=row["room_number"],
+        metadata={"previous": prev_op, "next": next_op},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    return {
+        "id": room_key,
+        "number": row["room_number"],
+        "operationalStatus": next_op,
+        "occupancy": next_occ,
+        "housekeeping": next_hk,
+        "allowedStatuses": list(VALID_OPERATIONAL_STATUSES),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Overview Metrics & Rich Details
+# ---------------------------------------------------------------------------
+@router.get("/api/v1/accommodations/summary")
+async def get_accommodation_summary(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, property_id, columns="id")
+    prop_id = str(prop["id"])
+
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT category, occupancy, housekeeping, operational_status
+                FROM prop.rooms
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+
+    total_standard = 0
+    total_halls = 0
+    total_beds = 0
+    total_villas = 0
+    available = 0
+    occupied = 0
+    maint_ooo = 0
+    for r in rows:
+        cat = r["category"] or "standard_room"
+        if cat == "standard_room":
+            total_standard += 1
+        elif cat == "dormitory_hall":
+            total_halls += 1
+        elif cat == "dormitory_bed":
+            total_beds += 1
+        elif cat == "villa":
+            total_villas += 1
+        op = derive_effective_operational_status(r["occupancy"], r["housekeeping"], r["operational_status"])
+        if op == "Available":
+            available += 1
+        elif op in ("Occupied", "Reserved"):
+            occupied += 1
+        elif op in ("Maintenance", "Out of Order"):
+            maint_ooo += 1
+
+    return {
+        "totalStandardRooms": total_standard,
+        "totalDormitoryHalls": total_halls,
+        "totalDormitoryBeds": total_beds,
+        "totalVillas": total_villas,
+        "availableUnits": available,
+        "occupiedUnits": occupied,
+        "maintenanceOrOooUnits": maint_ooo,
+        "totalUnits": len(rows),
+    }
+
+
+@router.get("/api/v1/accommodations/{unit_key}/details")
+async def get_accommodation_details(
+    unit_key: str,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, property_id, columns="id")
+    prop_id = str(prop["id"])
+
+    rm = (
+        await session.execute(
+            text(
+                """
+                SELECT r.*,
+                       rt.name AS rt_name, rt.description AS rt_desc, rt.base_rate AS rt_base_rate,
+                       rt.max_adults AS rt_max_adults, rt.max_children AS rt_max_children,
+                       rt.bed_config AS rt_bed_config, rt.bedroom_count AS rt_bedroom_count,
+                       rt.amenities AS rt_amenities, COALESCE(rt.image_url, '') AS rt_image_url,
+                       h.room_key AS parent_hall_key, h.room_number AS parent_hall_number,
+                       h.unit_name AS parent_hall_name
+                FROM prop.rooms r
+                LEFT JOIN prop.room_types rt ON rt.id = r.room_type_id
+                LEFT JOIN prop.rooms h ON h.id = r.parent_unit_id
+                WHERE r.organization_id = :org AND r.property_id = :pid
+                  AND (r.room_key = :uk OR r.room_number = :uk OR CAST(r.id AS text) = :uk)
+                  AND r.is_active = TRUE
+                LIMIT 1
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "uk": unit_key},
+        )
+    ).mappings().first()
+    if not rm:
+        raise HTTPException(status_code=404, detail="Accommodation unit not found")
+
+    rt_fac_map, unit_ov_map = await load_effective_facilities_maps(session, ctx.organization_id, prop_id)
+    rt_photos, unit_photos = await load_photos_maps(session, ctx.organization_id, prop_id)
+
+    rt_id = str(rm["room_type_id"]) if rm["room_type_id"] else ""
+    room_id = str(rm["id"])
+    inherited_facs = rt_fac_map.get(rt_id, [])
+    overrides = unit_ov_map.get(room_id, {"include": [], "exclude": [], "includeObjs": []})
+    excl_set = set(overrides["exclude"])
+    seen_fids: set[str] = set()
+    effective_facs: list[dict[str, Any]] = []
+    for f in inherited_facs:
+        if f["id"] not in excl_set:
+            seen_fids.add(f["id"])
+            effective_facs.append({**f, "source": "inherited"})
+    for f in overrides["includeObjs"]:
+        if f["id"] not in seen_fids:
+            seen_fids.add(f["id"])
+            effective_facs.append({**f, "source": "unit_override"})
+
+    own_photos = unit_photos.get(room_id, [])
+    inherited_photos = [{**p, "inherited": True} for p in rt_photos.get(rt_id, [])]
+    combined_photos = own_photos if own_photos else inherited_photos
+
+    child_beds: list[dict[str, Any]] = []
+    if rm["category"] == "dormitory_hall":
+        bed_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT r.id, r.room_key, r.room_number, r.unit_name, r.bed_config,
+                           COALESCE(r.total_capacity, r.max_adults, 1) AS capacity,
+                           r.occupancy, r.housekeeping, r.operational_status,
+                           COALESCE(r.base_rate_override, rt.base_rate, 0) AS effective_rate
+                    FROM prop.rooms r
+                    LEFT JOIN prop.room_types rt ON rt.id = r.room_type_id
+                    WHERE r.parent_unit_id = :hid AND r.is_active = TRUE
+                    ORDER BY r.room_number ASC
+                    """
+                ),
+                {"hid": room_id},
+            )
+        ).mappings().all()
+        child_beds = [
+            {
+                "uuid": str(b["id"]),
+                "id": b["room_key"],
+                "number": b["room_number"],
+                "unitName": b["unit_name"] or b["room_number"],
+                "bedType": b["bed_config"] or "Single Bunk Bed",
+                "capacity": int(b["capacity"] or 1),
+                "operationalStatus": derive_effective_operational_status(
+                    b["occupancy"], b["housekeeping"], b["operational_status"]
+                ),
+                "baseRate": float(b["effective_rate"] or 0),
+            }
+            for b in bed_rows
+        ]
+
+    res_targets = [rm["room_number"]] + [b["number"] for b in child_beds]
+    rel_reservations = (
+        await session.execute(
+            text(
+                """
+                SELECT code, guest_name, room_number, check_in_date, check_out_date,
+                       dates_full, booking_status, payment_status, total_amount
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid
+                  AND room_number = ANY(:targets)
+                ORDER BY check_in_date DESC
+                LIMIT 15
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "targets": res_targets},
+        )
+    ).mappings().all()
+
+    history = (
+        await session.execute(
+            text(
+                """
+                SELECT previous_state, new_state, changed_at
+                FROM prop.room_status_history
+                WHERE organization_id = :org AND room_id = :rid
+                ORDER BY changed_at DESC
+                LIMIT 10
+                """
+            ),
+            {"org": ctx.organization_id, "rid": room_id},
+        )
+    ).mappings().all()
+
+    max_adults = int(rm["max_adults"] if rm["max_adults"] is not None else (rm["rt_max_adults"] or 2))
+    max_children = int(rm["max_children"] if rm["max_children"] is not None else (rm["rt_max_children"] or 0))
+    total_cap = int(rm["total_capacity"] if rm["total_capacity"] is not None else (max_adults + max_children))
+
+    return {
+        "uuid": room_id,
+        "id": rm["room_key"],
+        "number": rm["room_number"],
+        "unitName": rm["unit_name"] or rm["room_number"],
+        "category": rm["category"] or "standard_room",
+        "roomTypeId": rt_id or None,
+        "type": rm["rt_name"] or rm["room_type"],
+        "description": rm["description"] or rm["rt_desc"] or "",
+        "floor": rm["floor"],
+        "locationLabel": rm["location_label"] or "",
+        "maxAdults": max_adults,
+        "maxChildren": max_children,
+        "totalCapacity": total_cap,
+        "bedroomCount": int(rm["bedroom_count"] if rm["bedroom_count"] is not None else (rm["rt_bedroom_count"] or 1)),
+        "bedConfig": rm["bed_config"] or rm["rt_bed_config"] or "Queen Bed",
+        "baseRate": float(rm["base_rate_override"] if rm["base_rate_override"] is not None else (rm["rt_base_rate"] or 0)),
+        "operationalStatus": derive_effective_operational_status(
+            rm["occupancy"], rm["housekeeping"], rm["operational_status"]
+        ),
+        "occupancy": rm["occupancy"],
+        "housekeeping": rm["housekeeping"],
+        "parentHall": (
+            {
+                "id": rm["parent_hall_key"],
+                "number": rm["parent_hall_number"],
+                "unitName": rm["parent_hall_name"],
+            }
+            if rm["parent_hall_number"]
+            else None
+        ),
+        "beds": child_beds,
+        "facilities": effective_facs,
+        "unitFacilityOverrides": {
+            "includeFacilityIds": overrides["include"],
+            "excludeFacilityIds": overrides["exclude"],
+        },
+        "photos": combined_photos,
+        "ownPhotos": own_photos,
+        "inheritedTypePhotos": inherited_photos,
+        "reservations": [
+            {
+                "code": r["code"],
+                "guestName": r["guest_name"],
+                "roomNumber": r["room_number"],
+                "checkInDate": r["check_in_date"].isoformat() if r["check_in_date"] else None,
+                "checkOutDate": r["check_out_date"].isoformat() if r["check_out_date"] else None,
+                "datesFull": r["dates_full"],
+                "bookingStatus": r["booking_status"],
+                "paymentStatus": r["payment_status"],
+                "totalAmount": float(r["total_amount"] or 0),
+            }
+            for r in rel_reservations
+        ],
+        "statusHistory": [
+            {
+                "previousState": h["previous_state"],
+                "newState": h["new_state"],
+                "changedAt": h["changed_at"].isoformat() if h["changed_at"] else None,
+            }
+            for h in history
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Multi-Photo Management Endpoints
+# ---------------------------------------------------------------------------
+@router.get("/api/v1/accommodations/photos")
+async def list_accommodation_photos(
+    room_type_id: str | None = Query(default=None),
+    room_id: str | None = Query(default=None),
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, property_id, columns="id")
+    prop_id = str(prop["id"])
+
+    if not room_type_id and not room_id:
+        raise HTTPException(status_code=422, detail="Provide room_type_id or room_id")
+
+    where_extra = "AND room_type_id = :rtid" if room_type_id else "AND room_id = :rid"
+    params: dict[str, Any] = {"org": ctx.organization_id, "pid": prop_id}
+    if room_type_id:
+        params["rtid"] = room_type_id
+    else:
+        params["rid"] = room_id
+
+    rows = (
+        await session.execute(
+            text(
+                f"""
+                SELECT id, room_type_id, room_id, storage_backend, url, caption,
+                       mime_type, size_bytes, sort_order, is_primary
+                FROM prop.accommodation_photos
+                WHERE organization_id = :org AND property_id = :pid {where_extra}
+                ORDER BY is_primary DESC, sort_order ASC, created_at ASC
+                """
+            ),
+            params,
+        )
+    ).mappings().all()
+    return [
+        {
+            "id": str(r["id"]),
+            "roomTypeId": str(r["room_type_id"]) if r["room_type_id"] else None,
+            "roomId": str(r["room_id"]) if r["room_id"] else None,
+            "storageBackend": r["storage_backend"],
+            "url": r["url"],
+            "caption": r["caption"] or "",
+            "mimeType": r["mime_type"],
+            "sizeBytes": int(r["size_bytes"] or 0),
+            "sortOrder": int(r["sort_order"] or 0),
+            "isPrimary": bool(r["is_primary"]),
+        }
+        for r in rows
+    ]
+
+
+@router.post("/api/v1/accommodations/photos", status_code=status.HTTP_201_CREATED)
+async def upload_accommodation_photo(
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+
+    ct = (request.headers.get("content-type") or "").lower()
+    if ct.startswith("image/"):
+        raw = await request.body()
+        room_type_id = request.query_params.get("roomTypeId")
+        room_id = request.query_params.get("roomId")
+        room_key = request.query_params.get("roomKey")
+        property_id = request.query_params.get("propertyId")
+        caption = request.query_params.get("caption", "")[:240]
+        is_primary = request.query_params.get("isPrimary", "false").lower() == "true"
+        data_uri = None
+        image_url = None
+        raw_bytes, mime_type, ext = decode_and_validate_image_payload(raw_bytes=raw, declared_mime=ct.split(";")[0])
+    else:
+        payload_json = await request.json()
+        body = PhotoUploadRequest.model_validate(payload_json)
+        room_type_id = body.roomTypeId
+        room_id = body.roomId
+        room_key = body.roomKey
+        property_id = body.propertyId
+        caption = body.caption.strip()
+        is_primary = body.isPrimary
+        data_uri = body.dataUri
+        image_url = body.imageUrl.strip() if body.imageUrl else None
+        raw_bytes = None
+        mime_type = "image/jpeg"
+        ext = "jpg"
+
+    prop = await resolve_org_property_scoped(session, ctx, property_id, columns="id")
+    prop_id = str(prop["id"])
+
+    target_rt_id: str | None = None
+    target_room_id: str | None = None
+    if room_type_id:
+        rt_ok = (
+            await session.execute(
+                text(
+                    "SELECT id FROM prop.room_types WHERE id = :id AND organization_id = :org AND property_id = :pid AND is_active = TRUE"
+                ),
+                {"id": room_type_id, "org": ctx.organization_id, "pid": prop_id},
+            )
+        ).first()
+        if not rt_ok:
+            raise HTTPException(status_code=404, detail="Room type not found in property")
+        target_rt_id = str(rt_ok[0])
+    elif room_id or room_key:
+        rm_ok = (
+            await session.execute(
+                text(
+                    """
+                    SELECT id FROM prop.rooms
+                    WHERE organization_id = :org AND property_id = :pid
+                      AND (CAST(id AS text) = :ref OR room_key = :ref OR room_number = :ref)
+                      AND is_active = TRUE
+                    """
+                ),
+                {"org": ctx.organization_id, "pid": prop_id, "ref": room_id or room_key},
+            )
+        ).first()
+        if not rm_ok:
+            raise HTTPException(status_code=404, detail="Accommodation unit not found in property")
+        target_room_id = str(rm_ok[0])
+    else:
+        raise HTTPException(status_code=422, detail="Target roomTypeId or roomId/roomKey is required")
+
+    photo_id = str(uuid4())
+    storage_backend = "external"
+    object_key = ""
+    final_url = ""
+    size_bytes = 0
+
+    if raw_bytes is not None or data_uri:
+        decoded_bytes, mime_type, ext = decode_and_validate_image_payload(
+            raw_bytes=raw_bytes, declared_mime=mime_type if raw_bytes is not None else None, data_uri=data_uri
+        )
+        size_bytes = len(decoded_bytes)
+        storage_backend, object_key, final_url = await store_accommodation_image(
+            photo_id=photo_id,
+            organization_id=ctx.organization_id,
+            property_id=prop_id,
+            raw_bytes=decoded_bytes,
+            mime_type=mime_type,
+            ext=ext,
+        )
+    elif image_url:
+        parsed = urlparse(image_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise HTTPException(status_code=422, detail="External imageUrl must be a valid http/https URL")
+        final_url = image_url
+    else:
+        raise HTTPException(status_code=422, detail="Provide uploaded image data (dataUri / image binary) or valid imageUrl")
+
+    target_filter = "room_type_id = :target_id" if target_rt_id else "room_id = :target_id"
+    target_val = target_rt_id or target_room_id
+    existing_cnt = int(
+        (
+            await session.execute(
+                text(
+                    f"SELECT COUNT(*) FROM prop.accommodation_photos WHERE property_id = :pid AND {target_filter}"
+                ),
+                {"pid": prop_id, "target_id": target_val},
+            )
+        ).scalar()
+        or 0
+    )
+    if existing_cnt >= 20:
+        raise HTTPException(status_code=422, detail="Maximum 20 photos allowed per accommodation target")
+
+    effective_primary = bool(is_primary or existing_cnt == 0)
+    if effective_primary:
+        await session.execute(
+            text(
+                f"UPDATE prop.accommodation_photos SET is_primary = FALSE WHERE property_id = :pid AND {target_filter}"
+            ),
+            {"pid": prop_id, "target_id": target_val},
+        )
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO prop.accommodation_photos (
+                id, organization_id, property_id, room_type_id, room_id,
+                storage_backend, object_key, url, caption, mime_type, size_bytes, sort_order, is_primary
+            )
+            VALUES (
+                :id, :org, :pid, :rt_id, :rm_id,
+                :backend, :okey, :url, :cap, :mime, :sz, :sord, :prim
+            )
+            """
+        ),
+        {
+            "id": photo_id,
+            "org": ctx.organization_id,
+            "pid": prop_id,
+            "rt_id": target_rt_id,
+            "rm_id": target_room_id,
+            "backend": storage_backend,
+            "okey": object_key,
+            "url": final_url,
+            "cap": caption,
+            "mime": mime_type,
+            "sz": size_bytes,
+            "sord": existing_cnt,
+            "prim": effective_primary,
+        },
+    )
+    if target_rt_id and effective_primary:
+        await session.execute(
+            text("UPDATE prop.room_types SET image_url = :u WHERE id = :rt_id"),
+            {"u": final_url, "rt_id": target_rt_id},
+        )
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="accommodation_photo.uploaded",
+        entity_ref=photo_id,
+        metadata={"storageBackend": storage_backend, "sizeBytes": size_bytes},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    await cache_delete_prefix("pub:hotel:")
+    return {
+        "id": photo_id,
+        "roomTypeId": target_rt_id,
+        "roomId": target_room_id,
+        "storageBackend": storage_backend,
+        "url": final_url,
+        "caption": caption,
+        "mimeType": mime_type,
+        "sizeBytes": size_bytes,
+        "sortOrder": existing_cnt,
+        "isPrimary": effective_primary,
+    }
+
+
+@router.patch("/api/v1/accommodations/photos/{photo_id}")
+async def update_accommodation_photo(
+    photo_id: str,
+    body: UpdatePhotoRequest,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    ph = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, room_type_id, room_id, url
+                FROM prop.accommodation_photos
+                WHERE id = :id AND organization_id = :org
+                FOR UPDATE
+                """
+            ),
+            {"id": photo_id, "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not ph:
+        raise HTTPException(status_code=404, detail="Photo not found")
+    prop_id = str(ph["property_id"])
+    ctx.assert_tenant_scope(ctx.organization_id, prop_id)
+
+    if body.isPrimary is True:
+        target_filter = "room_type_id = :tid" if ph["room_type_id"] else "room_id = :tid"
+        target_val = str(ph["room_type_id"] or ph["room_id"])
+        await session.execute(
+            text(
+                f"UPDATE prop.accommodation_photos SET is_primary = FALSE WHERE property_id = :pid AND {target_filter}"
+            ),
+            {"pid": prop_id, "tid": target_val},
+        )
+
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE prop.accommodation_photos
+                SET caption = COALESCE(:cap, caption),
+                    is_primary = COALESCE(:prim, is_primary)
+                WHERE id = :id AND organization_id = :org
+                RETURNING id, room_type_id, room_id, url, caption, is_primary, sort_order
+                """
+            ),
+            {
+                "cap": body.caption.strip() if body.caption is not None else None,
+                "prim": body.isPrimary,
+                "id": photo_id,
+                "org": ctx.organization_id,
+            },
+        )
+    ).mappings().first()
+
+    if ph["room_type_id"] and body.isPrimary is True:
+        await session.execute(
+            text("UPDATE prop.room_types SET image_url = :u WHERE id = :rt_id"),
+            {"u": ph["url"], "rt_id": str(ph["room_type_id"])},
+        )
+
+    await session.commit()
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    await cache_delete_prefix("pub:hotel:")
+    return {
+        "id": str(row["id"]),
+        "caption": row["caption"],
+        "isPrimary": bool(row["is_primary"]),
+        "sortOrder": int(row["sort_order"] or 0),
+        "url": row["url"],
+    }
+
+
+@router.put("/api/v1/accommodations/photos/reorder")
+async def reorder_accommodation_photos(
+    body: ReorderPhotosRequest,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, body.propertyId, columns="id")
+    prop_id = str(prop["id"])
+
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id FROM prop.accommodation_photos
+                WHERE organization_id = :org AND property_id = :pid AND CAST(id AS text) = ANY(:ids)
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "ids": body.photoIds},
+        )
+    ).all()
+    if len(rows) != len(set(body.photoIds)):
+        raise HTTPException(status_code=403, detail="One or more photos do not belong to this property")
+
+    for idx, pid in enumerate(body.photoIds):
+        await session.execute(
+            text(
+                "UPDATE prop.accommodation_photos SET sort_order = :ord WHERE id = :id AND organization_id = :org AND property_id = :pid"
+            ),
+            {"ord": idx, "id": pid, "org": ctx.organization_id, "pid": prop_id},
+        )
+    await session.commit()
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    await cache_delete_prefix("pub:hotel:")
+    return {"status": "reordered", "photoIds": body.photoIds}
+
+
+@router.delete("/api/v1/accommodations/photos/{photo_id}")
+async def delete_accommodation_photo(
+    photo_id: str,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase16_r1_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    ph = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, room_type_id, room_id, storage_backend, object_key, is_primary
+                FROM prop.accommodation_photos
+                WHERE id = :id AND organization_id = :org
+                FOR UPDATE
+                """
+            ),
+            {"id": photo_id, "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not ph:
+        raise HTTPException(status_code=404, detail="Photo not found")
+    prop_id = str(ph["property_id"])
+    ctx.assert_tenant_scope(ctx.organization_id, prop_id)
+
+    await session.execute(
+        text("DELETE FROM prop.accommodation_photos WHERE id = :id AND organization_id = :org"),
+        {"id": photo_id, "org": ctx.organization_id},
+    )
+
+    if ph["is_primary"]:
+        target_filter = "room_type_id = :tid" if ph["room_type_id"] else "room_id = :tid"
+        target_val = str(ph["room_type_id"] or ph["room_id"])
+        nxt = (
+            await session.execute(
+                text(
+                    f"""
+                    SELECT id, url FROM prop.accommodation_photos
+                    WHERE property_id = :pid AND {target_filter}
+                    ORDER BY sort_order ASC, created_at ASC
+                    LIMIT 1
+                    """
+                ),
+                {"pid": prop_id, "tid": target_val},
+            )
+        ).mappings().first()
+        if nxt:
+            await session.execute(
+                text("UPDATE prop.accommodation_photos SET is_primary = TRUE WHERE id = :nid"),
+                {"nid": str(nxt["id"])},
+            )
+            if ph["room_type_id"]:
+                await session.execute(
+                    text("UPDATE prop.room_types SET image_url = :u WHERE id = :rt_id"),
+                    {"u": nxt["url"], "rt_id": str(ph["room_type_id"])},
+                )
+        elif ph["room_type_id"]:
+            await session.execute(
+                text("UPDATE prop.room_types SET image_url = '' WHERE id = :rt_id"),
+                {"rt_id": str(ph["room_type_id"])},
+            )
+
+    await session.commit()
+    await delete_accommodation_image(ph["storage_backend"], ph["object_key"])
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    await cache_delete_prefix("pub:hotel:")
+    return {"status": "deleted", "id": photo_id}
+
+
+@router.get("/api/v1/accommodations/photos/{photo_id}/file")
+async def serve_accommodation_photo_file(
+    photo_id: str,
+    request: Request,
+    exp: int | None = Query(default=None),
+    org: str | None = Query(default=None),
+    sig: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Serve stored accommodation image after verifying EITHER valid HMAC read signature OR owner JWT."""
+    await ensure_phase16_r1_schema(session)
+    auth_header = request.headers.get("Authorization", "")
+    token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else None
+
+    ctx: TenantContext | None = None
+    if token:
+        ctx = decode_access_token(token)
+        await set_tenant_rls_context(session, ctx.organization_id)
+    elif org:
+        await set_tenant_rls_context(session, org)
+
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT id, organization_id, property_id, storage_backend, object_key, mime_type
+                FROM prop.accommodation_photos
+                WHERE id = :id
+                """
+            ),
+            {"id": photo_id},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Photo not found")
+
+    org_id = str(row["organization_id"])
+    prop_id = str(row["property_id"])
+
+    if ctx is not None:
+        ctx.assert_tenant_scope(org_id, prop_id)
+    elif exp is not None and sig:
+        if not verify_photo_signature(photo_id, org_id, prop_id, exp, sig):
+            raise HTTPException(status_code=403, detail="Expired or invalid media access signature")
+    else:
+        raise HTTPException(status_code=401, detail="Authentication or signed media token required")
+
+    data = await load_accommodation_image(row["storage_backend"], row["object_key"])
+    return Response(
+        content=data,
+        media_type=row["mime_type"] or "image/webp",
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
