@@ -940,31 +940,39 @@ def test_schema_trigger_rls_and_alembic_revision(monkeypatch):
 
 
 def test_operational_status_normalization_and_derivation():
-    """All 6 required statuses normalize and derive accurately."""
+    """All 8 required R2 statuses + legacy Out of Order normalization derive accurately."""
     assert set(VALID_OPERATIONAL_STATUSES) == {
         "Available",
-        "Occupied",
         "Reserved",
+        "Occupied",
+        "Dirty",
         "Cleaning",
+        "Inspected",
         "Maintenance",
-        "Out of Order",
+        "Blocked",
     }
     assert operational_status_to_flags("Available") == ("Available", "Available", "Inspected")
     assert operational_status_to_flags("Occupied") == ("Occupied", "Occupied", "Clean")
     assert operational_status_to_flags("Reserved") == ("Reserved", "Reserved", "Inspected")
+    assert operational_status_to_flags("Dirty") == ("Dirty", "Available", "Dirty")
     assert operational_status_to_flags("Cleaning") == ("Cleaning", "Available", "Cleaning")
+    assert operational_status_to_flags("Inspected") == ("Inspected", "Available", "Inspected")
     assert operational_status_to_flags("Maintenance") == ("Maintenance", "Maintenance", "Maintenance")
-    assert operational_status_to_flags("Out of Order") == ("Out of Order", "Out of Order", "Maintenance")
+    assert operational_status_to_flags("Blocked") == ("Blocked", "Blocked", "Maintenance")
+    assert operational_status_to_flags("Out of Order") == ("Blocked", "Blocked", "Maintenance")
 
     with pytest.raises(HTTPException) as exc:
         operational_status_to_flags("InvalidState")
     assert exc.value.status_code == 422
 
     # Precedence checks
-    assert derive_effective_operational_status("Out of Order", "Inspected", "Available") == "Out of Order"
+    assert derive_effective_operational_status("Blocked", "Inspected", "Available") == "Blocked"
+    assert derive_effective_operational_status("Out of Order", "Inspected", "Available") == "Blocked"
     assert derive_effective_operational_status("Available", "Maintenance", "Available") == "Maintenance"
     assert derive_effective_operational_status("Occupied", "Clean", "Available") == "Occupied"
     assert derive_effective_operational_status("Available", "Cleaning", "Available") == "Cleaning"
+    assert derive_effective_operational_status("Available", "Dirty", "Available") == "Dirty"
+    assert derive_effective_operational_status("Available", "Inspected", "Inspected") == "Inspected"
     assert derive_effective_operational_status("Available", "Inspected", "Reserved") == "Reserved"
 
 
@@ -1400,7 +1408,7 @@ def test_r1_router_endpoints_dormitory_crud_facilities_photos_and_tenant_isolati
             assert summary["totalDormitoryBeds"] == 8
             assert summary["totalVillas"] == 1
 
-            # 4b. Marking Dormitory Hall A Out of Order must cascade Out of Order to ALL its beds & summary metrics!
+            # 4b. Marking Dormitory Hall A Blocked (OOO) must cascade Blocked to ALL its beds & summary metrics!
             hall_ooo = await client.patch(
                 "/api/v1/rooms/HALL-A/status",
                 headers=headers_a,
@@ -1410,11 +1418,11 @@ def test_r1_router_endpoints_dormitory_crud_facilities_photos_and_tenant_isolati
 
             beds_when_hall_ooo = await client.get("/api/v1/rooms/HALL-A/beds", headers=headers_a)
             assert beds_when_hall_ooo.status_code == 200
-            assert all(b["operationalStatus"] == "Out of Order" for b in beds_when_hall_ooo.json()["beds"])
+            assert all(b["operationalStatus"] == "Blocked" for b in beds_when_hall_ooo.json()["beds"])
 
             bed1_details = await client.get(f"/api/v1/accommodations/{beds[1]['id']}/details", headers=headers_a)
             assert bed1_details.status_code == 200
-            assert bed1_details.json()["operationalStatus"] == "Out of Order"
+            assert bed1_details.json()["operationalStatus"] == "Blocked"
 
             sum_ooo = (await client.get("/api/v1/accommodations/summary", headers=headers_a)).json()
             assert sum_ooo["maintenanceOrOooUnits"] == 9  # 1 hall + 8 beds

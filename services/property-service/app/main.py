@@ -6,7 +6,7 @@ import re
 import secrets
 import sys
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -21,15 +21,19 @@ from vorvik_shared.cache import cache_delete, cache_delete_prefix, cache_get_jso
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import write_outbox_event
 from vorvik_shared.dormitory_locks import (
+    VALID_OPERATIONAL_STATUSES,
     apply_parent_hall_operational_restriction,
     derive_effective_operational_status,
     operational_status_to_flags,
+    record_room_status_change,
+    validate_room_status_transition,
 )
 from vorvik_shared.entitlements import require_feature, require_quota
 from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.phase12a_schema import ensure_phase12a_schema
 from vorvik_shared.phase16_r1_schema import ensure_phase16_r1_schema
+from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
 from vorvik_shared.pricing import PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
@@ -1324,6 +1328,9 @@ async def list_rooms(
 
     hall_bed_counts: dict[str, int] = {}
     hall_avail_bed_counts: dict[str, int] = {}
+    hall_status_breakdowns: dict[str, dict[str, int]] = {
+        hid: {st: 0 for st in VALID_OPERATIONAL_STATUSES} for hid in hall_op_map
+    }
     for r in rows:
         if r["category"] == "dormitory_bed" and r["parent_unit_id"]:
             hid = str(r["parent_unit_id"])
@@ -1331,6 +1338,8 @@ async def list_rooms(
             hall_op = hall_op_map.get(hid)
             raw_bed_op = derive_effective_operational_status(r["occupancy"], r["housekeeping"], r["operational_status"])
             eff_bed_op = apply_parent_hall_operational_restriction(raw_bed_op, hall_op)
+            if hid in hall_status_breakdowns:
+                hall_status_breakdowns[hid][eff_bed_op] = hall_status_breakdowns[hid].get(eff_bed_op, 0) + 1
             if eff_bed_op == "Available":
                 hall_avail_bed_counts[hid] = hall_avail_bed_counts.get(hid, 0) + 1
 
@@ -1348,8 +1357,8 @@ async def list_rooms(
         op_status = apply_parent_hall_operational_restriction(raw_op_status, parent_hall_op)
         effective_occ = (
             op_status
-            if parent_hall_op in ("Out of Order", "Maintenance") and r["occupancy"] not in ("Out of Order", "Maintenance")
-            else r["occupancy"]
+            if parent_hall_op in ("Blocked", "Maintenance") and r["occupancy"] not in ("Blocked", "Maintenance", "Out of Order")
+            else ("Blocked" if r["occupancy"] == "Out of Order" else r["occupancy"])
         )
 
         inherited_facs = rt_fac_map.get(rt_id, [])
@@ -1413,6 +1422,7 @@ async def list_rooms(
                 "bedConfig": r["eff_bed_config"],
                 "bedCount": hall_bed_counts.get(rid, 0) if cat == "dormitory_hall" else None,
                 "availableBedCount": hall_avail_bed_counts.get(rid, 0) if cat == "dormitory_hall" else None,
+                "hallStatusSummary": hall_status_breakdowns.get(rid) if cat == "dormitory_hall" else None,
                 "facilities": eff_fac_names,
                 "facilityIds": eff_fac_ids,
                 "unitFacilityOverrides": {
@@ -1948,87 +1958,25 @@ async def delete_room(
 async def update_room_housekeeping(
     room_key: str,
     body: UpdateHousekeepingRequest,
+    request: Request,
     property_id: str | None = Query(default=None),
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
+    if not (
+        ctx.has_permission("operations:housekeeping")
+        or ctx.has_permission("rooms:manage")
+        or ctx.has_permission("operations:manage")
+    ):
+        raise HTTPException(status_code=403, detail="Housekeeping or Management permission required")
+    await ensure_phase17_r2_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop_id = await _resolve_property_id(session, ctx, property_id)
     prev = (
         await session.execute(
             text(
                 """
-                SELECT id, property_id, housekeeping FROM prop.rooms
-                WHERE organization_id = :org_id AND property_id = :pid AND room_key = :rk AND is_active = TRUE
-                FOR UPDATE
-                """
-            ),
-            {"org_id": ctx.organization_id, "pid": prop_id, "rk": room_key},
-        )
-    ).mappings().first()
-    if not prev:
-        raise HTTPException(status_code=404, detail="Room not found")
-
-    await session.execute(
-        text(
-            """
-            UPDATE prop.rooms
-            SET housekeeping = :hk,
-                operational_status = CASE
-                    WHEN occupancy IN ('Out of Order', 'Maintenance', 'Occupied') THEN operational_status
-                    WHEN :hk IN ('Cleaning', 'Dirty') THEN 'Cleaning'
-                    WHEN :hk = 'Maintenance' THEN 'Maintenance'
-                    WHEN :hk IN ('Inspected', 'Clean') THEN 'Available'
-                    ELSE operational_status
-                END
-            WHERE id = :id
-            """
-        ),
-        {"hk": body.housekeeping, "id": str(prev["id"])},
-    )
-    await session.execute(
-        text(
-            """
-            INSERT INTO prop.room_status_history (organization_id, room_id, actor_id, previous_state, new_state)
-            VALUES (:org_id, :room_id, :actor_id, :prev_s, :new_s)
-            """
-        ),
-        {
-            "org_id": ctx.organization_id,
-            "room_id": str(prev["id"]),
-            "actor_id": ctx.user_id,
-            "prev_s": prev["housekeeping"],
-            "new_s": body.housekeeping,
-        },
-    )
-    await write_outbox_event(
-        session,
-        organization_id=ctx.organization_id,
-        property_id=prev["property_id"],
-        aggregate_type="room",
-        aggregate_id=UUID(str(prev["id"])),
-        event_type="room.status_changed",
-        payload={"room_key": room_key, "housekeeping": body.housekeeping},
-    )
-    await session.commit()
-    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
-    return {"id": room_key, "housekeeping": body.housekeeping}
-
-
-@app.post("/api/v1/rooms/{room_key}/toggle-ooo")
-async def toggle_room_ooo(
-    room_key: str,
-    property_id: str | None = Query(default=None),
-    ctx: TenantContext = Depends(require_permission("rooms:manage")),
-    session: AsyncSession = Depends(get_db_session),
-):
-    await set_tenant_rls_context(session, ctx.organization_id)
-    prop_id = await _resolve_property_id(session, ctx, property_id)
-    prev = (
-        await session.execute(
-            text(
-                """
-                SELECT id, property_id, room_number, occupancy, category, parent_unit_id
+                SELECT id, property_id, room_number, category, parent_unit_id, occupancy, housekeeping, operational_status
                 FROM prop.rooms
                 WHERE organization_id = :org_id AND property_id = :pid
                   AND (room_key = :rk OR room_number = :rk) AND is_active = TRUE
@@ -2041,8 +1989,18 @@ async def toggle_room_ooo(
     if not prev:
         raise HTTPException(status_code=404, detail="Room not found")
 
-    is_ooo = prev["occupancy"] == "Out of Order"
-    if is_ooo and prev["category"] == "dormitory_bed" and prev["parent_unit_id"]:
+    prev_op = derive_effective_operational_status(prev["occupancy"], prev["housekeeping"], prev["operational_status"])
+    hk_clean = body.housekeeping.strip()
+    if hk_clean == "Clean":
+        target_op = "Inspected"
+    elif hk_clean in ("Dirty", "Cleaning", "Inspected", "Maintenance"):
+        target_op = hk_clean
+    else:
+        raise HTTPException(status_code=422, detail=f"Unsupported housekeeping state '{body.housekeeping}'")
+
+    parent_hall_op: str | None = None
+    parent_hall_label: str | None = None
+    if prev["category"] == "dormitory_bed" and prev["parent_unit_id"]:
         hall = (
             await session.execute(
                 text(
@@ -2053,34 +2011,149 @@ async def toggle_room_ooo(
             )
         ).mappings().first()
         if hall:
-            hall_op = derive_effective_operational_status(
+            parent_hall_op = derive_effective_operational_status(
                 hall["occupancy"], hall["housekeeping"], hall["operational_status"]
             )
-            if hall_op in ("Out of Order", "Maintenance"):
-                hall_label = hall["unit_name"] or hall["room_number"]
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Cannot return {prev['room_number']} to service while {hall_label} is {hall_op}. Return the dormitory hall to service first.",
-                )
-    next_occ = "Available" if is_ooo else "Out of Order"
-    next_hk = "Inspected" if is_ooo else "Maintenance"
-    next_op = "Available" if is_ooo else "Out of Order"
+            parent_hall_label = hall["unit_name"] or hall["room_number"]
+
+    validate_room_status_transition(
+        ctx,
+        prev_op,
+        target_op,
+        f"Housekeeping update ({hk_clean})",
+        category=prev["category"] or "standard_room",
+        unit_label=prev["room_number"],
+        parent_hall_status=parent_hall_op,
+        parent_hall_label=parent_hall_label,
+    )
+    next_op, next_occ, next_hk = operational_status_to_flags(target_op)
+    if hk_clean == "Clean":
+        next_hk = "Clean"
+
+    await session.execute(
+        text(
+            "UPDATE prop.rooms SET housekeeping = :hk, operational_status = :op, occupancy = :occ WHERE id = :id"
+        ),
+        {"hk": next_hk, "op": next_op, "occ": next_occ, "id": str(prev["id"])},
+    )
+    if next_op != prev_op:
+        await record_room_status_change(
+            session,
+            organization_id=ctx.organization_id,
+            property_id=prop_id,
+            room_id=prev["id"],
+            room_number=prev["room_number"],
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_name=ctx.full_name,
+            actor_role=ctx.role,
+            previous_state=prev_op,
+            new_state=next_op,
+            reason=f"Housekeeping readiness updated to {hk_clean}",
+            source="housekeeping",
+            ip_address=_client_ip(request),
+        )
+    await write_outbox_event(
+        session,
+        organization_id=ctx.organization_id,
+        property_id=prev["property_id"],
+        aggregate_type="room",
+        aggregate_id=UUID(str(prev["id"])),
+        event_type="room.status_changed",
+        payload={"room_key": room_key, "housekeeping": next_hk, "operationalStatus": next_op},
+    )
+    await session.commit()
+    await cache_set_json(
+        f"room_status:version:{prop_id}",
+        {"ts": datetime.now(timezone.utc).isoformat(), "room": prev["room_number"], "status": next_op},
+        ttl_seconds=3600,
+    )
+    await cache_delete_prefix(f"rooms:{ctx.organization_id}")
+    return {"id": room_key, "housekeeping": next_hk, "operationalStatus": next_op}
+
+
+@app.post("/api/v1/rooms/{room_key}/toggle-ooo")
+async def toggle_room_ooo(
+    room_key: str,
+    request: Request,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase17_r2_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+    prev = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, room_number, occupancy, housekeeping, operational_status, category, parent_unit_id
+                FROM prop.rooms
+                WHERE organization_id = :org_id AND property_id = :pid
+                  AND (room_key = :rk OR room_number = :rk) AND is_active = TRUE
+                FOR UPDATE
+                """
+            ),
+            {"org_id": ctx.organization_id, "pid": prop_id, "rk": room_key},
+        )
+    ).mappings().first()
+    if not prev:
+        raise HTTPException(status_code=404, detail="Room not found")
+
+    prev_op = derive_effective_operational_status(prev["occupancy"], prev["housekeeping"], prev["operational_status"])
+    is_blocked = prev_op in ("Blocked", "Out of Order", "Maintenance")
+    target_status = "Available" if is_blocked else "Blocked"
+
+    parent_hall_op: str | None = None
+    parent_hall_label: str | None = None
+    if prev["category"] == "dormitory_bed" and prev["parent_unit_id"]:
+        hall = (
+            await session.execute(
+                text(
+                    "SELECT room_number, unit_name, occupancy, housekeeping, operational_status "
+                    "FROM prop.rooms WHERE id = :hid AND is_active = TRUE"
+                ),
+                {"hid": str(prev["parent_unit_id"])},
+            )
+        ).mappings().first()
+        if hall:
+            parent_hall_op = derive_effective_operational_status(
+                hall["occupancy"], hall["housekeeping"], hall["operational_status"]
+            )
+            parent_hall_label = hall["unit_name"] or hall["room_number"]
+
+    reason_text = "Returned to service" if is_blocked else "Marked Blocked from inventory"
+    validate_room_status_transition(
+        ctx,
+        prev_op,
+        target_status,
+        reason_text,
+        category=prev["category"] or "standard_room",
+        unit_label=prev["room_number"],
+        parent_hall_status=parent_hall_op,
+        parent_hall_label=parent_hall_label,
+    )
+
+    next_op, next_occ, next_hk = operational_status_to_flags(target_status)
     await session.execute(
         text("UPDATE prop.rooms SET occupancy = :occ, housekeeping = :hk, operational_status = :op WHERE id = :id"),
         {"occ": next_occ, "hk": next_hk, "op": next_op, "id": str(prev["id"])},
     )
-    await session.execute(
-        text(
-            "INSERT INTO prop.room_status_history (organization_id, room_id, actor_id, previous_state, new_state) "
-            "VALUES (:org, :rid, :actor, :prev_s, :new_s)"
-        ),
-        {
-            "org": ctx.organization_id,
-            "rid": str(prev["id"]),
-            "actor": ctx.user_id,
-            "prev_s": prev["occupancy"],
-            "new_s": next_op,
-        },
+    await record_room_status_change(
+        session,
+        organization_id=ctx.organization_id,
+        property_id=prop_id,
+        room_id=prev["id"],
+        room_number=prev["room_number"],
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_name=ctx.full_name,
+        actor_role=ctx.role,
+        previous_state=prev_op,
+        new_state=next_op,
+        reason=reason_text,
+        source="manual",
+        ip_address=_client_ip(request),
     )
     await write_outbox_event(
         session,
@@ -2089,11 +2162,16 @@ async def toggle_room_ooo(
         aggregate_type="room",
         aggregate_id=UUID(str(prev["id"])),
         event_type="room.status_changed",
-        payload={"room_key": room_key, "occupancy": next_occ, "housekeeping": next_hk},
+        payload={"room_key": room_key, "occupancy": next_occ, "housekeeping": next_hk, "operationalStatus": next_op},
     )
     await session.commit()
+    await cache_set_json(
+        f"room_status:version:{prop_id}",
+        {"ts": datetime.now(timezone.utc).isoformat(), "room": prev["room_number"], "status": next_op},
+        ttl_seconds=3600,
+    )
     await cache_delete_prefix(f"rooms:{ctx.organization_id}")
-    return {"id": room_key, "occupancy": next_occ, "housekeeping": next_hk}
+    return {"id": room_key, "occupancy": next_occ, "housekeeping": next_hk, "operationalStatus": next_op}
 
 
 # ---------------------------------------------------------------------------

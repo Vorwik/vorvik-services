@@ -705,8 +705,9 @@ async def mark_reservation_no_show(
     if row["room_number"]:
         await session.execute(
             text(
-                "UPDATE prop.rooms SET occupancy = 'Available' "
-                "WHERE organization_id = :org AND property_id = :pid AND room_number = :rm AND occupancy = 'Reserved'"
+                "UPDATE prop.rooms SET occupancy = 'Available', operational_status = 'Available' "
+                "WHERE organization_id = :org AND property_id = :pid AND room_number = :rm "
+                "AND (occupancy = 'Reserved' OR operational_status = 'Reserved')"
             ),
             {"org": org_id, "pid": str(row["property_id"]), "rm": row["room_number"]},
         )

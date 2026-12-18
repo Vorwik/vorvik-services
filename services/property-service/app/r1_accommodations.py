@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vorvik_shared.audit import record_audit_log
-from vorvik_shared.cache import cache_delete_prefix
+from vorvik_shared.cache import cache_delete_prefix, cache_get_json, cache_set_json
 from vorvik_shared.database import get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import write_outbox_event
 from vorvik_shared.dormitory_locks import (
@@ -23,6 +26,8 @@ from vorvik_shared.dormitory_locks import (
     apply_parent_hall_operational_restriction,
     derive_effective_operational_status,
     operational_status_to_flags,
+    record_room_status_change,
+    validate_room_status_transition,
 )
 from vorvik_shared.entitlements import require_quota
 from vorvik_shared.media_storage import (
@@ -36,6 +41,7 @@ from vorvik_shared.phase16_r1_schema import (
     ensure_phase16_r1_schema,
     ensure_property_default_facilities,
 )
+from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
 from vorvik_shared.security import (
     TenantContext,
     decode_access_token,
@@ -376,12 +382,14 @@ class UpdateBedRequest(BaseModel):
     capacity: int | None = Field(default=None, ge=1, le=6)
     baseRateOverride: Decimal | None = Field(default=None, ge=Decimal("0"))
     operationalStatus: str | None = None
+    reason: str = Field(default="", max_length=320)
 
 
 class UpdateOperationalStatusRequest(BaseModel):
     propertyId: str | None = None
     operationalStatus: str
     note: str | None = Field(default=None, max_length=160)
+    reason: str = Field(default="", max_length=320)
 
 
 class PhotoUploadRequest(BaseModel):
@@ -1001,7 +1009,7 @@ async def list_dormitory_beds(
                 "capacity": int(b["capacity"] or 1),
                 "occupancy": (
                     hall_op
-                    if hall_op in ("Out of Order", "Maintenance") and b["occupancy"] not in ("Out of Order", "Maintenance")
+                    if hall_op in ("Blocked", "Maintenance") and b["occupancy"] not in ("Blocked", "Maintenance", "Out of Order")
                     else b["occupancy"]
                 ),
                 "housekeeping": b["housekeeping"],
@@ -1195,13 +1203,20 @@ async def update_dormitory_bed(
     bed_key: str,
     body: UpdateBedRequest,
     request: Request,
-    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase16_r1_schema(session)
+    await ensure_phase17_r2_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop = await resolve_org_property_scoped(session, ctx, body.propertyId, columns="id")
     prop_id = str(prop["id"])
+
+    if any(
+        val is not None
+        for val in (body.bedNumber, body.bedName, body.bedType, body.capacity, body.baseRateOverride)
+    ) and not ctx.has_permission("rooms:manage"):
+        raise HTTPException(status_code=403, detail="Only Management can modify bed configuration or pricing")
 
     bed = (
         await session.execute(
@@ -1225,17 +1240,22 @@ async def update_dormitory_bed(
     if not bed:
         raise HTTPException(status_code=404, detail="Dormitory bed not found")
 
+    prev_op = derive_effective_operational_status(bed["occupancy"], bed["housekeeping"], bed["operational_status"])
+    hall_op = derive_effective_operational_status(
+        bed["hall_occupancy"], bed["hall_housekeeping"], bed["hall_op_status"]
+    )
+    is_override = False
     if body.operationalStatus is not None:
-        req_op, _, _ = operational_status_to_flags(body.operationalStatus)
-        hall_op = derive_effective_operational_status(
-            bed["hall_occupancy"], bed["hall_housekeeping"], bed["hall_op_status"]
+        is_override = validate_room_status_transition(
+            ctx,
+            prev_op,
+            body.operationalStatus,
+            body.reason,
+            category="dormitory_bed",
+            unit_label=bed["room_number"],
+            parent_hall_status=hall_op,
+            parent_hall_label=bed["hall_name"] or bed["hall_number"],
         )
-        if hall_op in ("Out of Order", "Maintenance") and req_op not in ("Out of Order", "Maintenance"):
-            hall_label = bed["hall_name"] or bed["hall_number"]
-            raise HTTPException(
-                status_code=409,
-                detail=f"Cannot mark {bed['room_number']} as {req_op} while {hall_label} is {hall_op}. Return the hall to service first.",
-            )
 
     if body.bedNumber and body.bedNumber.strip() != bed["room_number"]:
         res_ref = (
@@ -1260,7 +1280,6 @@ async def update_dormitory_bed(
         if dup:
             raise HTTPException(status_code=409, detail=f"Bed identifier '{body.bedNumber.strip()}' already exists")
 
-    prev_op = derive_effective_operational_status(bed["occupancy"], bed["housekeeping"], bed["operational_status"])
     next_op, next_occ, next_hk = (
         operational_status_to_flags(body.operationalStatus)
         if body.operationalStatus is not None
@@ -1297,34 +1316,37 @@ async def update_dormitory_bed(
         },
     )
     if next_op != prev_op:
-        await session.execute(
-            text(
-                """
-                INSERT INTO prop.room_status_history (organization_id, room_id, actor_id, previous_state, new_state)
-                VALUES (:org, :rid, :actor, :prev_s, :new_s)
-                """
-            ),
-            {
-                "org": ctx.organization_id,
-                "rid": str(bed["id"]),
-                "actor": ctx.user_id,
-                "prev_s": prev_op,
-                "new_s": next_op,
-            },
+        await record_room_status_change(
+            session,
+            organization_id=ctx.organization_id,
+            property_id=prop_id,
+            room_id=bed["id"],
+            room_number=new_num,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_name=ctx.full_name,
+            actor_role=ctx.role,
+            previous_state=prev_op,
+            new_state=next_op,
+            reason=body.reason,
+            source="supervisor_override" if is_override else "manual",
+            ip_address=_client_ip(request),
         )
-    await record_audit_log(
-        session,
-        organization_id=ctx.organization_id,
-        actor_id=ctx.user_id,
-        actor_email=ctx.email,
-        actor_role=ctx.role,
-        property_id=prop_id,
-        action="dormitory_bed.updated",
-        entity_ref=new_num,
-        metadata={"operationalStatus": next_op},
-        ip_address=_client_ip(request),
-    )
+    else:
+        await record_audit_log(
+            session,
+            organization_id=ctx.organization_id,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_role=ctx.role,
+            property_id=prop_id,
+            action="dormitory_bed.updated",
+            entity_ref=new_num,
+            metadata={"operationalStatus": next_op},
+            ip_address=_client_ip(request),
+        )
     await session.commit()
+    await cache_set_json(f"room_status:version:{prop_id}", {"ts": datetime.now(timezone.utc).isoformat(), "room": new_num, "status": next_op}, ttl_seconds=3600)
     await cache_delete_prefix(f"rooms:{ctx.organization_id}")
     return {"id": bed["room_key"], "number": new_num, "operationalStatus": next_op}
 
@@ -1407,10 +1429,11 @@ async def update_operational_status(
     body: UpdateOperationalStatusRequest,
     request: Request,
     property_id: str | None = Query(default=None),
-    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase16_r1_schema(session)
+    await ensure_phase17_r2_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop = await resolve_org_property_scoped(session, ctx, body.propertyId or property_id, columns="id")
     prop_id = str(prop["id"])
@@ -1435,7 +1458,9 @@ async def update_operational_status(
     prev_op = derive_effective_operational_status(row["occupancy"], row["housekeeping"], row["operational_status"])
     next_op, next_occ, next_hk = operational_status_to_flags(body.operationalStatus)
 
-    if row["category"] == "dormitory_bed" and row["parent_unit_id"] and next_op not in ("Out of Order", "Maintenance"):
+    parent_hall_op: str | None = None
+    parent_hall_label: str | None = None
+    if row["category"] == "dormitory_bed" and row["parent_unit_id"]:
         parent_hall = (
             await session.execute(
                 text(
@@ -1446,15 +1471,21 @@ async def update_operational_status(
             )
         ).mappings().first()
         if parent_hall:
-            hall_op = derive_effective_operational_status(
+            parent_hall_op = derive_effective_operational_status(
                 parent_hall["occupancy"], parent_hall["housekeeping"], parent_hall["operational_status"]
             )
-            if hall_op in ("Out of Order", "Maintenance"):
-                hall_label = parent_hall["unit_name"] or parent_hall["room_number"]
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Cannot mark {row['room_number']} as {next_op} while {hall_label} is {hall_op}. Return the hall to service first.",
-                )
+            parent_hall_label = parent_hall["unit_name"] or parent_hall["room_number"]
+
+    is_override = validate_room_status_transition(
+        ctx,
+        prev_op,
+        next_op,
+        body.reason,
+        category=row["category"] or "standard_room",
+        unit_label=row["room_number"],
+        parent_hall_status=parent_hall_op,
+        parent_hall_label=parent_hall_label,
+    )
 
     await session.execute(
         text(
@@ -1475,21 +1506,23 @@ async def update_operational_status(
             "id": str(row["id"]),
         },
     )
-    await session.execute(
-        text(
-            """
-            INSERT INTO prop.room_status_history (organization_id, room_id, actor_id, previous_state, new_state)
-            VALUES (:org, :rid, :actor, :prev_s, :new_s)
-            """
-        ),
-        {
-            "org": ctx.organization_id,
-            "rid": str(row["id"]),
-            "actor": ctx.user_id,
-            "prev_s": prev_op,
-            "new_s": next_op,
-        },
-    )
+    if next_op != prev_op:
+        await record_room_status_change(
+            session,
+            organization_id=ctx.organization_id,
+            property_id=prop_id,
+            room_id=row["id"],
+            room_number=row["room_number"],
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_name=ctx.full_name,
+            actor_role=ctx.role,
+            previous_state=prev_op,
+            new_state=next_op,
+            reason=body.reason,
+            source="supervisor_override" if is_override else "manual",
+            ip_address=_client_ip(request),
+        )
     await write_outbox_event(
         session,
         organization_id=ctx.organization_id,
@@ -1497,29 +1530,277 @@ async def update_operational_status(
         aggregate_type="room",
         aggregate_id=UUID(str(row["id"])),
         event_type="room.status_changed",
-        payload={"room_key": room_key, "operationalStatus": next_op, "occupancy": next_occ, "housekeeping": next_hk},
-    )
-    await record_audit_log(
-        session,
-        organization_id=ctx.organization_id,
-        actor_id=ctx.user_id,
-        actor_email=ctx.email,
-        actor_role=ctx.role,
-        property_id=prop_id,
-        action="accommodation.status_updated",
-        entity_ref=row["room_number"],
-        metadata={"previous": prev_op, "next": next_op},
-        ip_address=_client_ip(request),
+        payload={
+            "room_key": room_key,
+            "roomNumber": row["room_number"],
+            "previousStatus": prev_op,
+            "operationalStatus": next_op,
+            "occupancy": next_occ,
+            "housekeeping": next_hk,
+            "reason": body.reason.strip(),
+            "actorEmail": ctx.email,
+        },
     )
     await session.commit()
+    await cache_set_json(
+        f"room_status:version:{prop_id}",
+        {"ts": datetime.now(timezone.utc).isoformat(), "room": row["room_number"], "status": next_op},
+        ttl_seconds=3600,
+    )
     await cache_delete_prefix(f"rooms:{ctx.organization_id}")
     return {
         "id": room_key,
         "number": row["room_number"],
+        "previousStatus": prev_op,
         "operationalStatus": next_op,
         "occupancy": next_occ,
         "housekeeping": next_hk,
+        "overrideApplied": is_override,
         "allowedStatuses": list(VALID_OPERATIONAL_STATUSES),
+    }
+
+
+@router.post("/api/v1/rooms/{room_key}/release")
+async def release_inspected_room(
+    room_key: str,
+    request: Request,
+    property_id: str | None = Query(default=None),
+    reason: str = Query(default="Released to Available after inspection"),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Release an Inspected (or Blocked) accommodation unit back to Available (authorized staff only)."""
+    return await update_operational_status(
+        room_key=room_key,
+        body=UpdateOperationalStatusRequest(
+            propertyId=property_id,
+            operationalStatus="Available",
+            reason=reason,
+        ),
+        request=request,
+        property_id=property_id,
+        ctx=ctx,
+        session=session,
+    )
+
+
+@router.get("/api/v1/rooms/status-summary")
+async def get_room_status_summary(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Live per-status metrics and dormitory hall bed-level status breakdowns."""
+    await ensure_phase16_r1_schema(session)
+    await ensure_phase17_r2_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, property_id, columns="id")
+    prop_id = str(prop["id"])
+
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, room_key, room_number, unit_name, category, parent_unit_id,
+                       occupancy, housekeeping, operational_status
+                FROM prop.rooms
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                ORDER BY room_number ASC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+
+    hall_rows = [r for r in rows if (r["category"] or "standard_room") == "dormitory_hall"]
+    hall_op_map: dict[str, str] = {
+        str(h["id"]): derive_effective_operational_status(
+            h["occupancy"], h["housekeeping"], h["operational_status"]
+        )
+        for h in hall_rows
+    }
+    hall_bed_breakdowns: dict[str, dict[str, int]] = {
+        str(h["id"]): {st: 0 for st in VALID_OPERATIONAL_STATUSES} for h in hall_rows
+    }
+    hall_bed_totals: dict[str, int] = {str(h["id"]): 0 for h in hall_rows}
+    status_counts: dict[str, int] = {st: 0 for st in VALID_OPERATIONAL_STATUSES}
+
+    for r in rows:
+        cat = r["category"] or "standard_room"
+        op = derive_effective_operational_status(r["occupancy"], r["housekeeping"], r["operational_status"])
+        if cat == "dormitory_bed" and r["parent_unit_id"]:
+            hid = str(r["parent_unit_id"])
+            op = apply_parent_hall_operational_restriction(op, hall_op_map.get(hid))
+            if hid in hall_bed_breakdowns:
+                hall_bed_breakdowns[hid][op] = hall_bed_breakdowns[hid].get(op, 0) + 1
+                hall_bed_totals[hid] = hall_bed_totals.get(hid, 0) + 1
+        status_counts[op] = status_counts.get(op, 0) + 1
+
+    return {
+        "propertyId": prop_id,
+        "totalUnits": len(rows),
+        "statusCounts": status_counts,
+        "dormitoryHalls": [
+            {
+                "uuid": str(h["id"]),
+                "id": h["room_key"],
+                "number": h["room_number"],
+                "unitName": h["unit_name"] or h["room_number"],
+                "operationalStatus": hall_op_map[str(h["id"])],
+                "bedCount": hall_bed_totals.get(str(h["id"]), 0),
+                "statusCounts": hall_bed_breakdowns.get(str(h["id"]), {st: 0 for st in VALID_OPERATIONAL_STATUSES}),
+            }
+            for h in hall_rows
+        ],
+    }
+
+
+@router.get("/api/v1/rooms/live-version")
+async def get_room_status_live_version(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Lightweight version probe enabling live cross-tab and multi-client status synchronization."""
+    await ensure_phase17_r2_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, property_id, columns="id")
+    prop_id = str(prop["id"])
+
+    cached = await cache_get_json(f"room_status:version:{prop_id}")
+    latest = (
+        await session.execute(
+            text(
+                """
+                SELECT h.changed_at, h.previous_state, h.new_state, r.room_number
+                FROM prop.room_status_history h
+                JOIN prop.rooms r ON r.id = h.room_id
+                WHERE h.organization_id = :org AND r.property_id = :pid
+                ORDER BY h.changed_at DESC
+                LIMIT 1
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().first()
+
+    db_ts = latest["changed_at"].isoformat() if latest and latest["changed_at"] else ""
+    cache_ts = str(cached.get("ts") or "") if isinstance(cached, dict) else ""
+    version = f"{db_ts}|{cache_ts}"
+    return {
+        "propertyId": prop_id,
+        "version": version,
+        "latestChangedAt": db_ts or cache_ts or None,
+        "latestRoomNumber": (latest["room_number"] if latest else (cached.get("room") if isinstance(cached, dict) else None)),
+        "latestPreviousState": latest["previous_state"] if latest else None,
+        "latestNewState": (latest["new_state"] if latest else (cached.get("status") if isinstance(cached, dict) else None)),
+    }
+
+
+@router.get("/api/v1/rooms/status-stream")
+async def stream_room_status_updates(
+    request: Request,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """SSE stream emitting live room status updates to persistent dashboard connections."""
+    await ensure_phase17_r2_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, property_id, columns="id")
+    prop_id = str(prop["id"])
+
+    async def _event_gen():
+        last_version = ""
+        for _ in range(18):
+            if await request.is_disconnected():
+                break
+            cached = await cache_get_json(f"room_status:version:{prop_id}")
+            cur_version = str(cached.get("ts") or "") if isinstance(cached, dict) else ""
+            if cur_version and cur_version != last_version:
+                last_version = cur_version
+                payload = json.dumps({"propertyId": prop_id, **(cached if isinstance(cached, dict) else {})})
+                yield f"event: room_status_changed\ndata: {payload}\n\n"
+            else:
+                yield ": keepalive\n\n"
+            await asyncio.sleep(2.0)
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get("/api/v1/rooms/{room_key}/status-history")
+async def get_room_status_history(
+    room_key: str,
+    property_id: str | None = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=100),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Return chronological audit history of operational status changes for a room/hall/bed/villa."""
+    await ensure_phase17_r2_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop = await resolve_org_property_scoped(session, ctx, property_id, columns="id")
+    prop_id = str(prop["id"])
+
+    rm = (
+        await session.execute(
+            text(
+                """
+                SELECT id, room_key, room_number, occupancy, housekeeping, operational_status
+                FROM prop.rooms
+                WHERE organization_id = :org AND property_id = :pid
+                  AND (room_key = :rk OR room_number = :rk OR CAST(id AS text) = :rk)
+                  AND is_active = TRUE
+                LIMIT 1
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "rk": room_key},
+        )
+    ).mappings().first()
+    if not rm:
+        raise HTTPException(status_code=404, detail="Accommodation unit not found")
+
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, previous_state, new_state, actor_id, actor_email, actor_name,
+                       actor_role, reason, source, changed_at
+                FROM prop.room_status_history
+                WHERE organization_id = :org AND room_id = :rid
+                ORDER BY changed_at DESC
+                LIMIT :lim
+                """
+            ),
+            {"org": ctx.organization_id, "rid": str(rm["id"]), "lim": limit},
+        )
+    ).mappings().all()
+
+    return {
+        "roomKey": rm["room_key"],
+        "roomNumber": rm["room_number"],
+        "operationalStatus": derive_effective_operational_status(
+            rm["occupancy"], rm["housekeeping"], rm["operational_status"]
+        ),
+        "history": [
+            {
+                "id": str(h["id"]),
+                "previousState": h["previous_state"],
+                "newState": h["new_state"],
+                "actorId": str(h["actor_id"]) if h["actor_id"] else None,
+                "actorEmail": h.get("actor_email") or "",
+                "actorName": h.get("actor_name") or "",
+                "actorRole": h.get("actor_role") or "",
+                "reason": h.get("reason") or "",
+                "source": h.get("source") or "manual",
+                "changedAt": h["changed_at"].isoformat() if h["changed_at"] else None,
+            }
+            for h in rows
+        ],
     }
 
 
@@ -1557,6 +1838,7 @@ async def get_accommodation_summary(
                 r["occupancy"], r["housekeeping"], r["operational_status"]
             )
 
+    status_counts: dict[str, int] = {st: 0 for st in VALID_OPERATIONAL_STATUSES}
     total_standard = 0
     total_halls = 0
     total_beds = 0
@@ -1577,11 +1859,12 @@ async def get_accommodation_summary(
         op = derive_effective_operational_status(r["occupancy"], r["housekeeping"], r["operational_status"])
         if cat == "dormitory_bed" and r["parent_unit_id"]:
             op = apply_parent_hall_operational_restriction(op, hall_op_map.get(str(r["parent_unit_id"])))
+        status_counts[op] = status_counts.get(op, 0) + 1
         if op == "Available":
             available += 1
         elif op in ("Occupied", "Reserved"):
             occupied += 1
-        elif op in ("Maintenance", "Out of Order"):
+        elif op in ("Maintenance", "Blocked"):
             maint_ooo += 1
 
     return {
@@ -1593,6 +1876,7 @@ async def get_accommodation_summary(
         "occupiedUnits": occupied,
         "maintenanceOrOooUnits": maint_ooo,
         "totalUnits": len(rows),
+        "statusCounts": status_counts,
     }
 
 
@@ -1604,6 +1888,7 @@ async def get_accommodation_details(
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase16_r1_schema(session)
+    await ensure_phase17_r2_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop = await resolve_org_property_scoped(session, ctx, property_id, columns="id")
     prop_id = str(prop["id"])
@@ -1726,11 +2011,11 @@ async def get_accommodation_details(
         await session.execute(
             text(
                 """
-                SELECT previous_state, new_state, changed_at
+                SELECT id, previous_state, new_state, actor_email, actor_name, actor_role, reason, source, changed_at
                 FROM prop.room_status_history
                 WHERE organization_id = :org AND room_id = :rid
                 ORDER BY changed_at DESC
-                LIMIT 10
+                LIMIT 20
                 """
             ),
             {"org": ctx.organization_id, "rid": room_id},
@@ -1761,8 +2046,16 @@ async def get_accommodation_details(
         "operationalStatus": unit_op,
         "occupancy": (
             unit_op
-            if parent_hall_op in ("Out of Order", "Maintenance") and rm["occupancy"] not in ("Out of Order", "Maintenance")
+            if parent_hall_op in ("Blocked", "Maintenance") and rm["occupancy"] not in ("Blocked", "Maintenance", "Out of Order")
             else rm["occupancy"]
+        ),
+        "dormitoryHallSummary": (
+            {
+                st: sum(1 for cb in child_beds if cb["operationalStatus"] == st)
+                for st in VALID_OPERATIONAL_STATUSES
+            }
+            if rm["category"] == "dormitory_hall"
+            else None
         ),
         "housekeeping": rm["housekeeping"],
         "parentHall": (
@@ -1800,8 +2093,14 @@ async def get_accommodation_details(
         ],
         "statusHistory": [
             {
+                "id": str(h["id"]) if h.get("id") else None,
                 "previousState": h["previous_state"],
                 "newState": h["new_state"],
+                "actorEmail": h.get("actor_email") or "",
+                "actorName": h.get("actor_name") or "",
+                "actorRole": h.get("actor_role") or "",
+                "reason": h.get("reason") or "",
+                "source": h.get("source") or "manual",
                 "changedAt": h["changed_at"].isoformat() if h["changed_at"] else None,
             }
             for h in history

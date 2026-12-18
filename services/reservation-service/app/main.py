@@ -28,6 +28,7 @@ from vorvik_shared.domain import validate_reservation_transition, write_outbox_e
 from vorvik_shared.dormitory_locks import (
     derive_effective_operational_status,
     expand_unavailable_dormitory_units,
+    record_room_status_change,
     validate_unit_and_hierarchy_availability,
 )
 from vorvik_shared.email import send_booking_confirmation_email
@@ -40,6 +41,7 @@ from vorvik_shared.phase5_schema import ensure_phase5_schema
 from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.phase12a_schema import ensure_phase12a_schema
 from vorvik_shared.phase16_r1_schema import ensure_phase16_r1_schema
+from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
 from vorvik_shared.pricing import PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
@@ -1420,10 +1422,29 @@ async def move_reservation_room(
 
     if res["booking_status"] == "Checked In":
         # Old room becomes Dirty + Available and gets an auto Housekeeping task; new room becomes Occupied
+        await ensure_phase17_r2_schema(session)
+        old_rm_row = (
+            await session.execute(
+                text(
+                    "SELECT id, occupancy, housekeeping, operational_status FROM prop.rooms "
+                    "WHERE property_id = :pid AND room_number = :old_rm AND is_active = TRUE"
+                ),
+                {"pid": prop_id, "old_rm": old_room},
+            )
+        ).mappings().first()
+        new_rm_row = (
+            await session.execute(
+                text(
+                    "SELECT id, occupancy, housekeeping, operational_status FROM prop.rooms "
+                    "WHERE property_id = :pid AND room_number = :new_rm AND is_active = TRUE"
+                ),
+                {"pid": prop_id, "new_rm": target["room_number"]},
+            )
+        ).mappings().first()
         await session.execute(
             text(
                 """
-                UPDATE prop.rooms SET occupancy = 'Available', housekeeping = 'Dirty', occupant_or_note = ''
+                UPDATE prop.rooms SET occupancy = 'Available', housekeeping = 'Dirty', operational_status = 'Dirty', occupant_or_note = ''
                 WHERE property_id = :pid AND room_number = :old_rm
                 """
             ),
@@ -1432,11 +1453,54 @@ async def move_reservation_room(
         await session.execute(
             text(
                 """
-                UPDATE prop.rooms SET occupancy = 'Occupied'
+                UPDATE prop.rooms SET occupancy = 'Occupied', operational_status = 'Occupied'
                 WHERE property_id = :pid AND room_number = :new_rm
                 """
             ),
             {"pid": prop_id, "new_rm": target["room_number"]},
+        )
+        if old_rm_row:
+            await record_room_status_change(
+                session,
+                organization_id=ctx.organization_id,
+                property_id=prop_id,
+                room_id=old_rm_row["id"],
+                room_number=old_room,
+                actor_id=ctx.user_id,
+                actor_email=ctx.email,
+                actor_name=ctx.full_name,
+                actor_role=ctx.role,
+                previous_state=derive_effective_operational_status(
+                    old_rm_row["occupancy"], old_rm_row["housekeeping"], old_rm_row["operational_status"]
+                ),
+                new_state="Dirty",
+                reason=f"Room move out ({code} -> {target['room_number']})",
+                source="reservation",
+                ip_address=_client_ip(request),
+            )
+        if new_rm_row:
+            await record_room_status_change(
+                session,
+                organization_id=ctx.organization_id,
+                property_id=prop_id,
+                room_id=new_rm_row["id"],
+                room_number=target["room_number"],
+                actor_id=ctx.user_id,
+                actor_email=ctx.email,
+                actor_name=ctx.full_name,
+                actor_role=ctx.role,
+                previous_state=derive_effective_operational_status(
+                    new_rm_row["occupancy"], new_rm_row["housekeeping"], new_rm_row["operational_status"]
+                ),
+                new_state="Occupied",
+                reason=f"Room move in ({code})",
+                source="reservation",
+                ip_address=_client_ip(request),
+            )
+        await cache_set_json(
+            f"room_status:version:{prop_id}",
+            {"ts": datetime.now(timezone.utc).isoformat(), "room": target["room_number"], "status": "Occupied"},
+            ttl_seconds=3600,
         )
         hk_seq = (await session.execute(text("SELECT nextval('ops.housekeeping_code_seq')"))).scalar()
         await session.execute(
