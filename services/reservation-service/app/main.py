@@ -45,7 +45,8 @@ from vorvik_shared.phase16_r1_schema import ensure_phase16_r1_schema
 from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
 from vorvik_shared.phase21_r3_schema import ensure_phase21_r3_schema
 from vorvik_shared.phase22_r3_qr_schema import ensure_phase22_r3_qr_schema
-from vorvik_shared.pricing import PromoRule, RatePlanRule, calculate_stay_quote
+from vorvik_shared.phase23_b4_schema import ensure_phase23_b4_schema
+from vorvik_shared.pricing import PackageRule, PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 from vorvik_shared.stay_folio_sync import (
     compute_early_checkin_quote,
@@ -273,7 +274,10 @@ async def _load_rate_plans_and_promo(
             text(
                 """
                 SELECT id, name, room_type_id, start_date, end_date, days_of_week,
-                       modifier_type, modifier_value, min_nights, priority, is_active
+                       modifier_type, modifier_value, min_nights, max_nights, priority, is_active,
+                       COALESCE(rule_type, 'season') AS rule_type,
+                       advance_min_days, advance_max_days,
+                       COALESCE(is_stackable, FALSE) AS is_stackable
                 FROM prop.rate_plans
                 WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
                 """
@@ -295,6 +299,11 @@ async def _load_rate_plans_and_promo(
             min_nights=int(p["min_nights"]),
             priority=int(p["priority"]),
             is_active=bool(p["is_active"]),
+            rule_type=p.get("rule_type") or "season",
+            advance_min_days=p.get("advance_min_days"),
+            advance_max_days=p.get("advance_max_days"),
+            max_nights=p.get("max_nights"),
+            is_stackable=bool(p.get("is_stackable")),
         )
         for p in plan_rows
     ]
@@ -306,7 +315,9 @@ async def _load_rate_plans_and_promo(
                 text(
                     """
                     SELECT code, discount_type, discount_value, valid_from, valid_to,
-                           max_uses, current_uses, is_active
+                           max_uses, current_uses, is_active,
+                           COALESCE(min_nights, 1) AS min_nights,
+                           COALESCE(min_subtotal, 0) AS min_subtotal
                     FROM prop.promo_codes
                     WHERE organization_id = :org AND property_id = :pid
                       AND code = :code AND is_active = TRUE
@@ -325,6 +336,8 @@ async def _load_rate_plans_and_promo(
                 max_uses=pr["max_uses"],
                 current_uses=int(pr["current_uses"] or 0),
                 is_active=bool(pr["is_active"]),
+                min_nights=int(pr.get("min_nights") or 1),
+                min_subtotal=Decimal(str(pr.get("min_subtotal") or 0)),
             )
     return rules, promo_rule
 
@@ -337,8 +350,9 @@ async def _load_phase12a_pricing_context(
     check_out: date,
     meal_plan_code: str | None = None,
     corporate_code: str | None = None,
+    package_code: str | None = None,
 ) -> dict:
-    """Load per-date rate overrides/restrictions, meal plan supplement, and corporate contract terms."""
+    """Load per-date rate overrides/restrictions, meal plan supplements, packages, and corporate contract terms."""
     restr_rows = (
         await session.execute(
             text(
@@ -367,14 +381,52 @@ async def _load_phase12a_pricing_context(
         if row["override_rate"] is not None:
             date_overrides.setdefault(rt_id, {})[sd] = Decimal(str(row["override_rate"]))
 
-    resolved_meal_code = "RO"
+    pkg_rule: PackageRule | None = None
+    resolved_pkg_code = ""
+    if package_code and package_code.strip():
+        pk = (
+            await session.execute(
+                text(
+                    """
+                    SELECT code, name, pricing_mode, adult_price, child_price, flat_price,
+                           discount_pct, meal_plan_code, min_nights, valid_from, valid_to,
+                           room_type_id, is_active
+                    FROM prop.packages
+                    WHERE organization_id = :org AND property_id = :pid
+                      AND UPPER(code) = :pc AND is_active = TRUE
+                    LIMIT 1
+                    """
+                ),
+                {"org": org_id, "pid": prop_id, "pc": package_code.strip().upper()},
+            )
+        ).mappings().first()
+        if pk:
+            resolved_pkg_code = pk["code"]
+            pkg_rule = PackageRule(
+                code=pk["code"],
+                name=pk["name"],
+                pricing_mode=pk["pricing_mode"],
+                adult_price=Decimal(str(pk["adult_price"] or 0)),
+                child_price=Decimal(str(pk["child_price"] or 0)),
+                flat_price=Decimal(str(pk["flat_price"] or 0)),
+                discount_pct=Decimal(str(pk["discount_pct"] or 0)),
+                meal_plan_code=pk["meal_plan_code"],
+                min_nights=int(pk["min_nights"] or 1),
+                valid_from=pk["valid_from"],
+                valid_to=pk["valid_to"],
+                room_type_id=str(pk["room_type_id"]) if pk["room_type_id"] else None,
+                is_active=bool(pk["is_active"]),
+            )
+
+    resolved_meal_code = pkg_rule.meal_plan_code if (pkg_rule and pkg_rule.meal_plan_code) else "RO"
     meal_supplement = Decimal("0.00")
-    if meal_plan_code and meal_plan_code.strip():
+    meal_child_supplement = Decimal("0.00")
+    if not pkg_rule and meal_plan_code and meal_plan_code.strip():
         mp = (
             await session.execute(
                 text(
                     """
-                    SELECT code, adult_supplement
+                    SELECT code, adult_supplement, COALESCE(child_supplement, 0) AS child_supplement
                     FROM prop.meal_plans
                     WHERE organization_id = :org AND property_id = :pid
                       AND UPPER(code) = :mc AND is_active = TRUE
@@ -387,6 +439,7 @@ async def _load_phase12a_pricing_context(
         if mp:
             resolved_meal_code = mp["code"]
             meal_supplement = Decimal(str(mp["adult_supplement"] or 0))
+            meal_child_supplement = Decimal(str(mp["child_supplement"] or 0))
 
     corp_id: str | None = None
     resolved_corp_code = ""
@@ -419,6 +472,9 @@ async def _load_phase12a_pricing_context(
         "dateOverrides": date_overrides,
         "mealPlanCode": resolved_meal_code,
         "mealSupplement": meal_supplement,
+        "mealChildSupplement": meal_child_supplement,
+        "packageCode": resolved_pkg_code,
+        "packageRule": pkg_rule,
         "corporateAccountId": corp_id,
         "corporateCode": resolved_corp_code,
         "corporateDiscountPct": corp_disc,
@@ -468,6 +524,8 @@ class CreateReservationRequest(BaseModel):
     email: str = "guest@example.com"
     phone: str = ""
     guestsLabel: str = "2 Adults"
+    adults: int = Field(default=2, ge=1, le=50)
+    children: int = Field(default=0, ge=0, le=50)
     roomNumber: str
     roomType: str = ""
     roomTypeId: str | None = None
@@ -477,6 +535,7 @@ class CreateReservationRequest(BaseModel):
     channel: str = "Direct"
     promoCode: str | None = None
     mealPlanCode: str | None = None
+    packageCode: str | None = None
     corporateCode: str | None = None
     specialRequests: str = ""
     reason: str = Field(default="", max_length=500)
@@ -545,8 +604,11 @@ async def health():
 async def get_availability_quote(
     check_in: date = Query(...),
     check_out: date = Query(...),
+    adults: int = Query(default=2, ge=1, le=50),
+    children: int = Query(default=0, ge=0, le=50),
     promo_code: str | None = Query(default=None),
     meal_plan_code: str | None = Query(default=None),
+    package_code: str | None = Query(default=None),
     corporate_code: str | None = Query(default=None),
     property_id: str | None = Query(default=None),
     ctx: TenantContext = Depends(require_auth),
@@ -559,6 +621,7 @@ async def get_availability_quote(
     await set_tenant_rls_context(session, ctx.organization_id)
     await ensure_phase12a_schema(session)
     await ensure_phase16_r1_schema(session)
+    await ensure_phase23_b4_schema(session)
     prop = await _resolve_property(session, ctx, property_id)
     prop_id = str(prop["id"])
 
@@ -608,7 +671,11 @@ async def get_availability_quote(
                 SELECT id, code, name, category, description, base_rate,
                        COALESCE(min_rate_floor, 0) AS min_rate_floor,
                        COALESCE(max_rate_ceiling, 100000) AS max_rate_ceiling,
-                       max_adults, max_children, bedroom_count, bed_config, size_sqm
+                       max_adults, max_children,
+                       COALESCE(base_occupancy, 2) AS base_occupancy,
+                       COALESCE(extra_adult_rate, 0) AS extra_adult_rate,
+                       COALESCE(extra_child_rate, 0) AS extra_child_rate,
+                       bedroom_count, bed_config, size_sqm
                 FROM prop.room_types
                 WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
                 ORDER BY base_rate ASC
@@ -648,8 +715,21 @@ async def get_availability_quote(
         available_rooms_by_type.setdefault(key, []).append(item)
 
     p12a_ctx = await _load_phase12a_pricing_context(
-        session, ctx.organization_id, prop_id, check_in, check_out, meal_plan_code, corporate_code
+        session, ctx.organization_id, prop_id, check_in, check_out, meal_plan_code, corporate_code, package_code
     )
+    pkg_list_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT code, name, description, pricing_mode, adult_price, child_price, flat_price, discount_pct, included_items
+                FROM prop.packages
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                ORDER BY name ASC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
     room_type_quotes = []
     for rt in rt_rows:
         rt_id = str(rt["id"])
@@ -669,8 +749,16 @@ async def get_availability_quote(
             rate_floor=Decimal(str(rt["min_rate_floor"] or 0)),
             rate_ceiling=Decimal(str(rt["max_rate_ceiling"] or 100000)),
             meal_supplement_per_night=p12a_ctx["mealSupplement"],
+            meal_child_supplement_per_night=p12a_ctx["mealChildSupplement"],
+            multiply_meal_by_party=True,
             corporate_discount_pct=p12a_ctx["corporateDiscountPct"],
             corporate_fixed_rate=p12a_ctx["corporateFixedRate"],
+            adults=adults,
+            children=children,
+            base_occupancy=int(rt.get("base_occupancy") or 2),
+            extra_adult_rate=Decimal(str(rt.get("extra_adult_rate") or 0)),
+            extra_child_rate=Decimal(str(rt.get("extra_child_rate") or 0)),
+            package=p12a_ctx["packageRule"],
         )
         room_type_quotes.append(
             {
@@ -683,6 +771,9 @@ async def get_availability_quote(
                 "bedroomCount": int(rt["bedroom_count"] or 1),
                 "maxAdults": rt["max_adults"],
                 "maxChildren": rt["max_children"],
+                "baseOccupancy": int(rt.get("base_occupancy") or 2),
+                "extraAdultRate": float(rt.get("extra_adult_rate") or 0),
+                "extraChildRate": float(rt.get("extra_child_rate") or 0),
                 "totalCapacity": int(rt["max_adults"] or 2) + int(rt["max_children"] or 0),
                 "sizeSqm": rt["size_sqm"],
                 "baseRate": float(rt["base_rate"]),
@@ -691,11 +782,17 @@ async def get_availability_quote(
                 "isSellable": restr_note is None,
                 "restrictionNote": restr_note or "",
                 "mealPlanCode": p12a_ctx["mealPlanCode"],
+                "packageCode": p12a_ctx["packageCode"],
                 "corporateCode": p12a_ctx["corporateCode"],
                 "availableCount": len(avail_list),
                 "availableRooms": avail_list,
                 "quote": {
                     "nights": quote.nights,
+                    "roomOnlySubtotal": float(quote.room_only_subtotal),
+                    "occupancySurchargeTotal": float(quote.occupancy_surcharge_total),
+                    "packageTotal": float(quote.package_total),
+                    "packageApplied": quote.package_applied,
+                    "specialOfferDiscountTotal": float(quote.special_offer_discount_total),
                     "roomSubtotal": float(quote.room_subtotal),
                     "discountAmount": float(quote.discount_amount),
                     "promoApplied": quote.promo_applied,
@@ -707,6 +804,9 @@ async def get_availability_quote(
                         {
                             "date": n.stay_date.isoformat(),
                             "effectiveRate": float(n.effective_rate),
+                            "roomRate": float(n.room_rate),
+                            "occupancySurcharge": float(n.occupancy_surcharge),
+                            "packageSurcharge": float(n.package_surcharge),
                             "appliedPlan": n.applied_plan,
                         }
                         for n in quote.nightly_breakdown
@@ -722,6 +822,22 @@ async def get_availability_quote(
         "checkIn": check_in.isoformat(),
         "checkOut": check_out.isoformat(),
         "nights": (check_out - check_in).days,
+        "adults": adults,
+        "children": children,
+        "packages": [
+            {
+                "code": p["code"],
+                "name": p["name"],
+                "description": p["description"],
+                "pricingMode": p["pricing_mode"],
+                "adultPrice": float(p["adult_price"] or 0),
+                "childPrice": float(p["child_price"] or 0),
+                "flatPrice": float(p["flat_price"] or 0),
+                "discountPct": float(p["discount_pct"] or 0),
+                "includedItems": list(p["included_items"] or []),
+            }
+            for p in pkg_list_rows
+        ],
         "availableRoomCount": len(all_available_rooms),
         "availableRooms": all_available_rooms,
         "unavailableRoomNumbers": sorted(unavailable_nums),
@@ -958,6 +1074,7 @@ async def create_reservation(
     await ensure_phase12a_schema(session)
     await ensure_phase16_r1_schema(session)
     await ensure_phase21_r3_schema(session)
+    await ensure_phase23_b4_schema(session)
     prop = await _resolve_property(session, ctx, body.propertyId)
     prop_id = str(prop["id"])
 
@@ -1022,7 +1139,10 @@ async def create_reservation(
                 SELECT r.id, r.room_number, r.room_type, r.room_type_id, r.housekeeping, r.occupancy,
                        COALESCE(r.base_rate_override, rt.base_rate, 150.00) AS base_rate,
                        COALESCE(rt.min_rate_floor, 0) AS min_rate_floor,
-                       COALESCE(rt.max_rate_ceiling, 100000) AS max_rate_ceiling
+                       COALESCE(rt.max_rate_ceiling, 100000) AS max_rate_ceiling,
+                       COALESCE(rt.base_occupancy, 2) AS base_occupancy,
+                       COALESCE(rt.extra_adult_rate, 0) AS extra_adult_rate,
+                       COALESCE(rt.extra_child_rate, 0) AS extra_child_rate
                 FROM prop.rooms r
                 LEFT JOIN prop.room_types rt ON rt.id = r.room_type_id
                 WHERE r.organization_id = :org AND r.property_id = :pid
@@ -1040,10 +1160,13 @@ async def create_reservation(
     base_rate = Decimal(str(rm_row["base_rate"])) if rm_row else Decimal("200.00")
     rate_floor = Decimal(str(rm_row["min_rate_floor"] or 0)) if rm_row else Decimal("0.00")
     rate_ceiling = Decimal(str(rm_row["max_rate_ceiling"] or 100000)) if rm_row else Decimal("100000.00")
+    base_occ = int(rm_row.get("base_occupancy") or 2) if rm_row else 2
+    ex_adult = Decimal(str(rm_row.get("extra_adult_rate") or 0)) if rm_row else Decimal("0.00")
+    ex_child = Decimal(str(rm_row.get("extra_child_rate") or 0)) if rm_row else Decimal("0.00")
 
     # 3. Enforce Rate Calendar restrictions (Stop-Sell, CTA, Min-Stay) & compute dynamic pricing
     p12a_ctx = await _load_phase12a_pricing_context(
-        session, ctx.organization_id, prop_id, check_in, check_out, body.mealPlanCode, body.corporateCode
+        session, ctx.organization_id, prop_id, check_in, check_out, body.mealPlanCode, body.corporateCode, body.packageCode
     )
     restr_block = _validate_stay_restrictions(p12a_ctx["restrictions"], resolved_rt_id, check_in, check_out)
     if restr_block:
@@ -1064,8 +1187,16 @@ async def create_reservation(
         rate_floor=rate_floor,
         rate_ceiling=rate_ceiling,
         meal_supplement_per_night=p12a_ctx["mealSupplement"],
+        meal_child_supplement_per_night=p12a_ctx["mealChildSupplement"],
+        multiply_meal_by_party=True,
         corporate_discount_pct=p12a_ctx["corporateDiscountPct"],
         corporate_fixed_rate=p12a_ctx["corporateFixedRate"],
+        adults=body.adults,
+        children=body.children,
+        base_occupancy=base_occ,
+        extra_adult_rate=ex_adult,
+        extra_child_rate=ex_child,
+        package=p12a_ctx["packageRule"],
     )
 
     avg_nightly = (quote.room_subtotal / Decimal(quote.nights)).quantize(Decimal("0.01"))
@@ -1101,21 +1232,25 @@ async def create_reservation(
                 """
                 INSERT INTO res.reservations (
                     id, organization_id, property_id, room_type_id, code, guest_name, guests_label,
+                    adults, children,
                     email, phone, room_number, room_type, check_in_date, check_out_date,
                     dates_short, dates_full, nights, nightly_rate, subtotal_amount,
                     discount_amount, promo_code, service_charge_amount, tax_amount,
                     total_amount, paid_amount, currency, nightly_breakdown, special_requests,
                     channel, payment_status, booking_status, overview_status,
-                    meal_plan_code, corporate_account_id, corporate_code
+                    meal_plan_code, package_code, package_amount, occupancy_surcharge_amount,
+                    corporate_account_id, corporate_code
                 )
                 VALUES (
                     :id, :org, :prop, :rt_id, :code, :gn, :gl,
+                    :ad_cnt, :ch_cnt,
                     :em, :ph, :rn, :rt, :ci, :co,
                     :ds, :df, :n, :nr, :sub,
                     :disc, :promo, :svc, :tx,
                     :tot, 0, :cur, CAST(:brk AS jsonb), :req,
                     :ch, 'Pending', 'Confirmed', 'Confirmed',
-                    :mp, :ca_id, :cc
+                    :mp, :pkg_c, :pkg_a, :occ_a,
+                    :ca_id, :cc
                 )
                 """
             ),
@@ -1127,6 +1262,8 @@ async def create_reservation(
                 "code": code,
                 "gn": body.guestName.strip(),
                 "gl": body.guestsLabel,
+                "ad_cnt": body.adults,
+                "ch_cnt": body.children,
                 "em": body.email.strip(),
                 "ph": body.phone.strip(),
                 "rn": resolved_room_num,
@@ -1148,6 +1285,9 @@ async def create_reservation(
                 "req": body.specialRequests.strip(),
                 "ch": body.channel,
                 "mp": p12a_ctx["mealPlanCode"],
+                "pkg_c": p12a_ctx["packageCode"],
+                "pkg_a": quote.package_total,
+                "occ_a": quote.occupancy_surcharge_total,
                 "ca_id": p12a_ctx["corporateAccountId"],
                 "cc": p12a_ctx["corporateCode"],
             },
@@ -1253,8 +1393,13 @@ async def create_reservation(
     folio_uuid = str(uuid4())
     curr3 = (prop["currency_code"] or "USD")[:3]
     folio_items = [
-        (f"Room Charges ({quote.nights} nights · {resolved_room_type})", quote.room_subtotal, False)
+        (f"Room Charges ({quote.nights} nights · {resolved_room_type})", quote.room_only_subtotal, False)
     ]
+    if quote.occupancy_surcharge_total > 0:
+        folio_items.append((f"Extra Person Occupancy ({body.adults}A/{body.children}C)", quote.occupancy_surcharge_total, False))
+    if quote.package_total > 0:
+        pkg_lbl = quote.package_applied or f"Meal Plan ({p12a_ctx['mealPlanCode']})"
+        folio_items.append((f"Package / Board ({pkg_lbl})", quote.package_total, False))
     if quote.discount_amount > 0:
         folio_items.append((f"Promo Discount ({quote.promo_applied})", -quote.discount_amount, True))
     if quote.service_charge_amount > 0:
@@ -2676,6 +2821,8 @@ class PublicBookRequest(BaseModel):
     email: EmailStr
     phone: str = Field(default="", max_length=64)
     promoCode: str | None = Field(default=None, max_length=40)
+    packageCode: str | None = Field(default=None, max_length=32)
+    mealPlanCode: str | None = Field(default=None, max_length=16)
     specialRequests: str = Field(default="", max_length=500)
 
 
@@ -2740,7 +2887,13 @@ async def public_hotel_profile(
         await session.execute(
             text(
                 """
-                SELECT id, code, name, category, description, base_rate, max_adults, max_children,
+                SELECT id, code, name, category, description, base_rate,
+                       COALESCE(min_rate_floor, 0) AS min_rate_floor,
+                       COALESCE(max_rate_ceiling, 100000) AS max_rate_ceiling,
+                       max_adults, max_children,
+                       COALESCE(base_occupancy, 2) AS base_occupancy,
+                       COALESCE(extra_adult_rate, 0) AS extra_adult_rate,
+                       COALESCE(extra_child_rate, 0) AS extra_child_rate,
                        bedroom_count, bed_config, size_sqm, amenities, COALESCE(image_url, '') AS image_url
                 FROM prop.room_types
                 WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
@@ -2847,6 +3000,8 @@ async def public_hotel_availability(
     adults: int = Query(default=2, ge=1, le=20),
     children: int = Query(default=0, ge=0, le=20),
     promo_code: str | None = Query(default=None),
+    package_code: str | None = Query(default=None),
+    meal_plan_code: str | None = Query(default=None),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Live date-range availability & dynamic rate quote for guests (rate-limited)."""
@@ -2876,7 +3031,9 @@ async def public_hotel_availability(
     org_id = str(prop["organization_id"])
     await require_feature(session, org_id, "direct_booking")
     await _sync_stale_property_channels(org_id, prop_id)
+    await ensure_phase12a_schema(session)
     await ensure_phase16_r1_schema(session)
+    await ensure_phase23_b4_schema(session)
     await set_tenant_rls_context(session, org_id)
 
     blocked_rows = (
@@ -2926,7 +3083,13 @@ async def public_hotel_availability(
         await session.execute(
             text(
                 """
-                SELECT id, code, name, category, description, base_rate, max_adults, max_children,
+                SELECT id, code, name, category, description, base_rate,
+                       COALESCE(min_rate_floor, 0) AS min_rate_floor,
+                       COALESCE(max_rate_ceiling, 100000) AS max_rate_ceiling,
+                       max_adults, max_children,
+                       COALESCE(base_occupancy, 2) AS base_occupancy,
+                       COALESCE(extra_adult_rate, 0) AS extra_adult_rate,
+                       COALESCE(extra_child_rate, 0) AS extra_child_rate,
                        bedroom_count, bed_config, size_sqm, amenities, COALESCE(image_url, '') AS image_url
                 FROM prop.room_types
                 WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
@@ -2957,6 +3120,22 @@ async def public_hotel_availability(
         )
 
     rate_plans, promo_rule = await _load_rate_plans_and_promo(session, org_id, prop_id, promo_code)
+    p12a_ctx = await _load_phase12a_pricing_context(
+        session, org_id, prop_id, check_in, check_out, meal_plan_code, None, package_code
+    )
+    pub_pkgs = (
+        await session.execute(
+            text(
+                """
+                SELECT code, name, description, pricing_mode, adult_price, child_price, flat_price, discount_pct, included_items
+                FROM prop.packages
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                ORDER BY name ASC
+                """
+            ),
+            {"org": org_id, "pid": prop_id},
+        )
+    ).mappings().all()
     promo_clean = (promo_code or "").strip().upper()
     promo_valid = bool(promo_clean and promo_rule is not None)
     promo_message = (
@@ -2973,6 +3152,7 @@ async def public_hotel_availability(
         cap_total = cap_adults + int(rt["max_children"] or 0)
         fits_party = cap_adults >= adults and cap_total >= total_guests
         cnt = avail_counts.get(rt_id, avail_counts.get(rt["name"], 0))
+        restr_note = _validate_stay_restrictions(p12a_ctx["restrictions"], rt_id, check_in, check_out)
         quote = calculate_stay_quote(
             base_rate=Decimal(str(rt["base_rate"])),
             check_in=check_in,
@@ -2983,6 +3163,18 @@ async def public_hotel_availability(
             tax_rate_pct=Decimal(str(prop["tax_rate_pct"] or 0)),
             service_charge_pct=Decimal(str(prop["service_charge_pct"] or 0)),
             tax_mode=prop["tax_mode"] or "exclusive",
+            date_overrides=p12a_ctx["dateOverrides"].get(rt_id),
+            rate_floor=Decimal(str(rt.get("min_rate_floor") or 0)),
+            rate_ceiling=Decimal(str(rt.get("max_rate_ceiling") or 100000)),
+            meal_supplement_per_night=p12a_ctx["mealSupplement"],
+            meal_child_supplement_per_night=p12a_ctx["mealChildSupplement"],
+            multiply_meal_by_party=True,
+            adults=adults,
+            children=children,
+            base_occupancy=int(rt.get("base_occupancy") or 2),
+            extra_adult_rate=Decimal(str(rt.get("extra_adult_rate") or 0)),
+            extra_child_rate=Decimal(str(rt.get("extra_child_rate") or 0)),
+            package=p12a_ctx["packageRule"],
         )
         results.append(
             {
@@ -2995,16 +3187,24 @@ async def public_hotel_availability(
                 "bedroomCount": int(rt["bedroom_count"] or 1),
                 "maxAdults": cap_adults,
                 "maxChildren": int(rt["max_children"] or 0),
+                "baseOccupancy": int(rt.get("base_occupancy") or 2),
+                "extraAdultRate": float(rt.get("extra_adult_rate") or 0),
+                "extraChildRate": float(rt.get("extra_child_rate") or 0),
                 "sizeSqm": int(rt["size_sqm"] or 26),
                 "amenities": list(rt["amenities"] or []),
                 "imageUrl": (rt_photos_map.get(rt_id, [{}])[0].get("url") or rt["image_url"] or ""),
                 "photos": rt_photos_map.get(rt_id, []),
                 "baseRate": float(rt["base_rate"] or 0),
-                "availableCount": cnt if fits_party else 0,
+                "availableCount": cnt if (fits_party and restr_note is None) else 0,
                 "fitsParty": fits_party,
+                "restrictionNote": restr_note or "",
                 "quote": {
                     "nights": quote.nights,
                     "averageNightlyRate": float(quote.room_subtotal / Decimal(quote.nights)),
+                    "roomOnlySubtotal": float(quote.room_only_subtotal),
+                    "occupancySurchargeTotal": float(quote.occupancy_surcharge_total),
+                    "packageTotal": float(quote.package_total),
+                    "packageApplied": quote.package_applied,
                     "roomSubtotal": float(quote.room_subtotal),
                     "discountAmount": float(quote.discount_amount),
                     "promoApplied": quote.promo_applied,
@@ -3045,6 +3245,20 @@ async def public_hotel_availability(
         "promoCode": promo_clean or None,
         "promoValid": promo_valid,
         "promoMessage": promo_message,
+        "packages": [
+            {
+                "code": p["code"],
+                "name": p["name"],
+                "description": p["description"],
+                "pricingMode": p["pricing_mode"],
+                "adultPrice": float(p["adult_price"] or 0),
+                "childPrice": float(p["child_price"] or 0),
+                "flatPrice": float(p["flat_price"] or 0),
+                "discountPct": float(p["discount_pct"] or 0),
+                "includedItems": list(p["included_items"] or []),
+            }
+            for p in pub_pkgs
+        ],
         "roomTypes": results,
     }
 
@@ -3106,7 +3320,12 @@ async def public_direct_book(
         await session.execute(
             text(
                 """
-                SELECT id, name, base_rate, max_adults, max_children
+                SELECT id, name, base_rate, max_adults, max_children,
+                       COALESCE(min_rate_floor, 0) AS min_rate_floor,
+                       COALESCE(max_rate_ceiling, 100000) AS max_rate_ceiling,
+                       COALESCE(base_occupancy, 2) AS base_occupancy,
+                       COALESCE(extra_adult_rate, 0) AS extra_adult_rate,
+                       COALESCE(extra_child_rate, 0) AS extra_child_rate
                 FROM prop.room_types
                 WHERE organization_id = :org AND property_id = :pid AND CAST(id AS text) = :rtid AND is_active = TRUE
                 """
@@ -3171,7 +3390,15 @@ async def public_direct_book(
             detail=f"No {rt['name']} rooms remain available for {body.checkInDate} to {body.checkOutDate}.",
         )
 
+    await ensure_phase12a_schema(session)
+    await ensure_phase23_b4_schema(session)
     rate_plans, promo_rule = await _load_rate_plans_and_promo(session, org_id, prop_id, body.promoCode)
+    p12a_ctx = await _load_phase12a_pricing_context(
+        session, org_id, prop_id, body.checkInDate, body.checkOutDate, body.mealPlanCode, None, body.packageCode
+    )
+    restr_block = _validate_stay_restrictions(p12a_ctx["restrictions"], str(rt["id"]), body.checkInDate, body.checkOutDate)
+    if restr_block:
+        raise HTTPException(status_code=409, detail=restr_block)
     quote = calculate_stay_quote(
         base_rate=Decimal(str(rt["base_rate"])),
         check_in=body.checkInDate,
@@ -3182,6 +3409,18 @@ async def public_direct_book(
         tax_rate_pct=Decimal(str(prop["tax_rate_pct"] or 0)),
         service_charge_pct=Decimal(str(prop["service_charge_pct"] or 0)),
         tax_mode=prop["tax_mode"] or "exclusive",
+        date_overrides=p12a_ctx["dateOverrides"].get(str(rt["id"])),
+        rate_floor=Decimal(str(rt.get("min_rate_floor") or 0)),
+        rate_ceiling=Decimal(str(rt.get("max_rate_ceiling") or 100000)),
+        meal_supplement_per_night=p12a_ctx["mealSupplement"],
+        meal_child_supplement_per_night=p12a_ctx["mealChildSupplement"],
+        multiply_meal_by_party=True,
+        adults=body.adults,
+        children=body.children,
+        base_occupancy=int(rt.get("base_occupancy") or 2),
+        extra_adult_rate=Decimal(str(rt.get("extra_adult_rate") or 0)),
+        extra_child_rate=Decimal(str(rt.get("extra_child_rate") or 0)),
+        package=p12a_ctx["packageRule"],
     )
 
     seq_val = (await session.execute(text("SELECT nextval('res.reservation_code_seq')"))).scalar()
@@ -3211,17 +3450,21 @@ async def public_direct_book(
                         """
                         INSERT INTO res.reservations (
                             id, organization_id, property_id, room_type_id, code, guest_name, guests_label,
+                            adults, children,
                             email, phone, room_number, room_type, check_in_date, check_out_date,
                             dates_short, dates_full, nights, nightly_rate, subtotal_amount, tax_amount,
                             service_charge_amount, discount_amount, total_amount, promo_code,
+                            meal_plan_code, package_code, package_amount, occupancy_surcharge_amount,
                             paid_amount, currency, nightly_breakdown, special_requests, channel,
                             payment_status, booking_status, overview_status
                         )
                         VALUES (
                             :id, :org, :prop, :rt_id, :code, :gn, :gl,
+                            :ad_cnt, :ch_cnt,
                             :em, :ph, :rn, :rt, :ci, :co,
                             :ds, :df, :n, :nr, :sub, :tax,
                             :svc, :disc, :tot, :promo,
+                            :mpc, :pkg_c, :pkg_a, :occ_a,
                             0, :cur, CAST(:brk AS jsonb), :req, 'Direct Web',
                             'Pending', 'Confirmed', 'Confirmed'
                         )
@@ -3235,6 +3478,8 @@ async def public_direct_book(
                         "code": code,
                         "gn": body.guestName.strip(),
                         "gl": guests_label,
+                        "ad_cnt": body.adults,
+                        "ch_cnt": body.children,
                         "em": str(body.email).strip(),
                         "ph": body.phone.strip(),
                         "rn": cand["room_number"],
@@ -3251,6 +3496,10 @@ async def public_direct_book(
                         "disc": quote.discount_amount,
                         "tot": quote.total_amount,
                         "promo": quote.promo_applied,
+                        "mpc": p12a_ctx["mealPlanCode"],
+                        "pkg_c": p12a_ctx["packageCode"],
+                        "pkg_a": quote.package_total,
+                        "occ_a": quote.occupancy_surcharge_total,
                         "cur": curr3,
                         "brk": breakdown_json,
                         "req": body.specialRequests.strip(),
@@ -3348,7 +3597,12 @@ async def public_direct_book(
     fol_seq = (await session.execute(text("SELECT nextval('bil.folio_code_seq')"))).scalar()
     folio_code = f"FOL-{fol_seq}"
     folio_uuid = str(uuid4())
-    folio_items = [(f"Room Charges ({quote.nights} nights · {rt['name']})", quote.room_subtotal, False)]
+    folio_items = [(f"Room Charges ({quote.nights} nights · {rt['name']})", quote.room_only_subtotal, False)]
+    if quote.occupancy_surcharge_total > 0:
+        folio_items.append((f"Extra Person Occupancy ({body.adults}A/{body.children}C)", quote.occupancy_surcharge_total, False))
+    if quote.package_total > 0:
+        pkg_lbl = quote.package_applied or f"Meal Plan ({p12a_ctx['mealPlanCode']})"
+        folio_items.append((f"Package / Board ({pkg_lbl})", quote.package_total, False))
     if quote.discount_amount > 0:
         folio_items.append((f"Promo Discount ({quote.promo_applied})", -quote.discount_amount, True))
     if quote.service_charge_amount > 0:

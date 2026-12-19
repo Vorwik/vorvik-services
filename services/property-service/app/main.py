@@ -34,8 +34,9 @@ from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.phase12a_schema import ensure_phase12a_schema
 from vorvik_shared.phase16_r1_schema import ensure_phase16_r1_schema
 from vorvik_shared.phase21_r3_schema import ensure_phase21_r3_schema
+from vorvik_shared.phase23_b4_schema import ensure_phase23_b4_schema
 from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
-from vorvik_shared.pricing import PromoRule, RatePlanRule, calculate_stay_quote
+from vorvik_shared.pricing import PackageRule, PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
 DEFAULT_ORG_ID = "11111111-1111-1111-1111-111111111111"
@@ -454,6 +455,9 @@ class RoomTypeCreateRequest(BaseModel):
     maxRateCeiling: Decimal = Field(default=Decimal("100000.00"), ge=Decimal("1"))
     maxAdults: int = Field(default=2, ge=1, le=50)
     maxChildren: int = Field(default=1, ge=0, le=50)
+    baseOccupancy: int = Field(default=2, ge=1, le=50)
+    extraAdultRate: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    extraChildRate: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
     bedroomCount: int = Field(default=1, ge=1, le=30)
     bedConfig: str = Field(default="Queen Bed", max_length=120)
     sizeSqm: int = Field(default=26, ge=2, le=2000)
@@ -470,6 +474,9 @@ class RoomTypeUpdateRequest(BaseModel):
     maxRateCeiling: Decimal | None = Field(default=None, ge=Decimal("1"))
     maxAdults: int | None = Field(default=None, ge=1, le=50)
     maxChildren: int | None = Field(default=None, ge=0, le=50)
+    baseOccupancy: int | None = Field(default=None, ge=1, le=50)
+    extraAdultRate: Decimal | None = Field(default=None, ge=Decimal("0"))
+    extraChildRate: Decimal | None = Field(default=None, ge=Decimal("0"))
     bedroomCount: int | None = Field(default=None, ge=1, le=30)
     bedConfig: str | None = None
     sizeSqm: int | None = Field(default=None, ge=2, le=2000)
@@ -538,7 +545,12 @@ class CreateRatePlanRequest(BaseModel):
     modifierType: str = Field(default="percent")  # fixed | percent | delta
     modifierValue: Decimal
     minNights: int = Field(default=1, ge=1, le=90)
+    maxNights: int | None = Field(default=None, ge=1, le=365)
     priority: int = Field(default=10, ge=1, le=100)
+    ruleType: str = Field(default="season", pattern="^(season|holiday|weekend|weekday|special_offer)$")
+    advanceMinDays: int | None = Field(default=None, ge=0, le=730)
+    advanceMaxDays: int | None = Field(default=None, ge=0, le=730)
+    isStackable: bool = False
 
 
 class CreatePromoCodeRequest(BaseModel):
@@ -550,6 +562,26 @@ class CreatePromoCodeRequest(BaseModel):
     validFrom: date | None = None
     validTo: date | None = None
     maxUses: int | None = Field(default=None, ge=1)
+    minNights: int = Field(default=1, ge=1, le=90)
+    minSubtotal: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+
+
+class CreatePackageRequest(BaseModel):
+    propertyId: str | None = None
+    code: str = Field(min_length=2, max_length=32)
+    name: str = Field(min_length=2, max_length=140)
+    description: str = Field(default="", max_length=400)
+    mealPlanCode: str | None = Field(default=None, max_length=16)
+    includedItems: list[str] = Field(default_factory=list)
+    pricingMode: str = Field(default="per_person_per_night", pattern="^(per_person_per_night|per_room_per_night|flat_per_stay)$")
+    adultPrice: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    childPrice: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    flatPrice: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"))
+    discountPct: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0"), le=Decimal("100"))
+    minNights: int = Field(default=1, ge=1, le=90)
+    validFrom: date | None = None
+    validTo: date | None = None
+    roomTypeId: str | None = None
 
 
 class QuotePreviewRequest(BaseModel):
@@ -557,6 +589,10 @@ class QuotePreviewRequest(BaseModel):
     roomTypeId: str
     checkIn: date
     checkOut: date
+    adults: int = Field(default=2, ge=1, le=50)
+    children: int = Field(default=0, ge=0, le=50)
+    mealPlanCode: str | None = None
+    packageCode: str | None = None
     promoCode: str | None = None
 
 
@@ -911,6 +947,7 @@ async def list_room_types(
 ):
     await ensure_phase12a_schema(session)
     await ensure_phase16_r1_schema(session)
+    await ensure_phase23_b4_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop_id = await _resolve_property_id(session, ctx, property_id)
     rows = (
@@ -920,7 +957,11 @@ async def list_room_types(
                 SELECT rt.id, rt.property_id, rt.code, rt.name, rt.category, rt.description, rt.base_rate,
                        COALESCE(rt.min_rate_floor, 0) AS min_rate_floor,
                        COALESCE(rt.max_rate_ceiling, 100000) AS max_rate_ceiling,
-                       rt.max_adults, rt.max_children, rt.bedroom_count, rt.bed_config, rt.size_sqm,
+                       rt.max_adults, rt.max_children,
+                       COALESCE(rt.base_occupancy, 2) AS base_occupancy,
+                       COALESCE(rt.extra_adult_rate, 0) AS extra_adult_rate,
+                       COALESCE(rt.extra_child_rate, 0) AS extra_child_rate,
+                       rt.bedroom_count, rt.bed_config, rt.size_sqm,
                        rt.amenities, COALESCE(rt.image_url, '') AS image_url,
                        (SELECT COUNT(*) FROM prop.rooms r WHERE r.room_type_id = rt.id AND r.is_active = TRUE) AS room_count
                 FROM prop.room_types rt
@@ -954,6 +995,9 @@ async def list_room_types(
                 "maxRateCeiling": float(r["max_rate_ceiling"] or 100000),
                 "maxAdults": r["max_adults"],
                 "maxChildren": r["max_children"],
+                "baseOccupancy": int(r["base_occupancy"] or 2),
+                "extraAdultRate": float(r["extra_adult_rate"] or 0),
+                "extraChildRate": float(r["extra_child_rate"] or 0),
                 "totalCapacity": int(r["max_adults"] or 2) + int(r["max_children"] or 0),
                 "bedroomCount": int(r["bedroom_count"] or 1),
                 "bedConfig": r["bed_config"],
@@ -978,6 +1022,7 @@ async def create_room_type(
 ):
     await ensure_phase12a_schema(session)
     await ensure_phase16_r1_schema(session)
+    await ensure_phase23_b4_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     if body.category not in _r1_mod.VALID_CATEGORIES:
         raise HTTPException(
@@ -1011,11 +1056,13 @@ async def create_room_type(
             INSERT INTO prop.room_types (
                 id, organization_id, property_id, code, name, category, description,
                 base_rate, min_rate_floor, max_rate_ceiling, max_adults, max_children,
+                base_occupancy, extra_adult_rate, extra_child_rate,
                 bedroom_count, bed_config, size_sqm, amenities
             )
             VALUES (
                 :id, :org, :pid, :code, :name, :cat, :desc,
                 :rate, :rfloor, :rceil, :adults, :children,
+                :base_occ, :ex_ad, :ex_ch,
                 :bcount, :bed, :sqm, CAST(:amen AS jsonb)
             )
             """
@@ -1033,6 +1080,9 @@ async def create_room_type(
             "rceil": body.maxRateCeiling,
             "adults": body.maxAdults,
             "children": body.maxChildren,
+            "base_occ": min(body.baseOccupancy, body.maxAdults),
+            "ex_ad": body.extraAdultRate,
+            "ex_ch": body.extraChildRate,
             "bcount": body.bedroomCount,
             "bed": body.bedConfig.strip(),
             "sqm": body.sizeSqm,
@@ -1073,6 +1123,9 @@ async def create_room_type(
         "maxRateCeiling": float(body.maxRateCeiling),
         "maxAdults": body.maxAdults,
         "maxChildren": body.maxChildren,
+        "baseOccupancy": min(body.baseOccupancy, body.maxAdults),
+        "extraAdultRate": float(body.extraAdultRate),
+        "extraChildRate": float(body.extraChildRate),
         "totalCapacity": body.maxAdults + body.maxChildren,
         "bedroomCount": body.bedroomCount,
         "bedConfig": body.bedConfig.strip(),
@@ -1092,6 +1145,7 @@ async def update_room_type(
 ):
     await ensure_phase12a_schema(session)
     await ensure_phase16_r1_schema(session)
+    await ensure_phase23_b4_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     if body.category is not None and body.category not in _r1_mod.VALID_CATEGORIES:
         raise HTTPException(
@@ -1134,6 +1188,9 @@ async def update_room_type(
                     max_rate_ceiling = COALESCE(:rceil, max_rate_ceiling),
                     max_adults = COALESCE(:adults, max_adults),
                     max_children = COALESCE(:children, max_children),
+                    base_occupancy = COALESCE(:base_occ, base_occupancy),
+                    extra_adult_rate = COALESCE(:ex_ad, extra_adult_rate),
+                    extra_child_rate = COALESCE(:ex_ch, extra_child_rate),
                     bedroom_count = COALESCE(:bcount, bedroom_count),
                     bed_config = COALESCE(:bed, bed_config),
                     size_sqm = COALESCE(:sqm, size_sqm),
@@ -1141,7 +1198,11 @@ async def update_room_type(
                 WHERE organization_id = :org AND id = :id AND is_active = TRUE
                 RETURNING id, property_id, code, name, category, description, base_rate,
                           min_rate_floor, max_rate_ceiling,
-                          max_adults, max_children, bedroom_count, bed_config, size_sqm, amenities
+                          max_adults, max_children,
+                          COALESCE(base_occupancy, 2) AS base_occupancy,
+                          COALESCE(extra_adult_rate, 0) AS extra_adult_rate,
+                          COALESCE(extra_child_rate, 0) AS extra_child_rate,
+                          bedroom_count, bed_config, size_sqm, amenities
                 """
             ),
             {
@@ -1153,6 +1214,9 @@ async def update_room_type(
                 "rceil": body.maxRateCeiling,
                 "adults": body.maxAdults,
                 "children": body.maxChildren,
+                "base_occ": body.baseOccupancy,
+                "ex_ad": body.extraAdultRate,
+                "ex_ch": body.extraChildRate,
                 "bcount": body.bedroomCount,
                 "bed": body.bedConfig.strip() if body.bedConfig else None,
                 "sqm": body.sizeSqm,
@@ -1207,6 +1271,9 @@ async def update_room_type(
         "maxRateCeiling": float(row["max_rate_ceiling"] or 100000),
         "maxAdults": row["max_adults"],
         "maxChildren": row["max_children"],
+        "baseOccupancy": int(row["base_occupancy"] or 2),
+        "extraAdultRate": float(row["extra_adult_rate"] or 0),
+        "extraChildRate": float(row["extra_child_rate"] or 0),
         "totalCapacity": int(row["max_adults"] or 2) + int(row["max_children"] or 0),
         "bedroomCount": int(row["bedroom_count"] or 1),
         "bedConfig": row["bed_config"],
@@ -2211,6 +2278,7 @@ async def list_rate_plans(
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
+    await ensure_phase23_b4_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop_id = await _resolve_property_id(session, ctx, property_id)
     rows = (
@@ -2219,7 +2287,11 @@ async def list_rate_plans(
                 """
                 SELECT rp.id, rp.property_id, rp.room_type_id, rt.name AS room_type_name,
                        rp.name, rp.start_date, rp.end_date, rp.days_of_week,
-                       rp.modifier_type, rp.modifier_value, rp.min_nights, rp.priority, rp.is_active
+                       rp.modifier_type, rp.modifier_value, rp.min_nights, rp.max_nights,
+                       rp.priority, rp.is_active,
+                       COALESCE(rp.rule_type, 'season') AS rule_type,
+                       rp.advance_min_days, rp.advance_max_days,
+                       COALESCE(rp.is_stackable, FALSE) AS is_stackable
                 FROM prop.rate_plans rp
                 LEFT JOIN prop.room_types rt ON rt.id = rp.room_type_id
                 WHERE rp.organization_id = :org AND rp.property_id = :pid AND rp.is_active = TRUE
@@ -2242,7 +2314,12 @@ async def list_rate_plans(
             "modifierType": r["modifier_type"],
             "modifierValue": float(r["modifier_value"]),
             "minNights": r["min_nights"],
+            "maxNights": r["max_nights"],
             "priority": r["priority"],
+            "ruleType": r["rule_type"] or "season",
+            "advanceMinDays": r["advance_min_days"],
+            "advanceMaxDays": r["advance_max_days"],
+            "isStackable": bool(r["is_stackable"]),
         }
         for r in rows
     ]
@@ -2260,6 +2337,7 @@ async def create_rate_plan(
     if body.modifierType not in ("fixed", "percent", "delta"):
         raise HTTPException(status_code=422, detail="modifierType must be 'fixed', 'percent', or 'delta'")
 
+    await ensure_phase23_b4_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     await require_feature(session, ctx.organization_id, "rate_plans_promos")
     prop_id = await _resolve_property_id(session, ctx, body.propertyId)
@@ -2273,17 +2351,20 @@ async def create_rate_plan(
             raise HTTPException(status_code=404, detail="Room type not found in property")
 
     plan_id = str(uuid4())
+    stack_flag = bool(body.isStackable or body.ruleType == "special_offer")
     await session.execute(
         text(
             """
             INSERT INTO prop.rate_plans (
                 id, organization_id, property_id, room_type_id, name,
                 start_date, end_date, days_of_week, modifier_type, modifier_value,
-                min_nights, priority
+                min_nights, max_nights, priority, rule_type, advance_min_days,
+                advance_max_days, is_stackable
             )
             VALUES (
                 :id, :org, :pid, :rt_id, :name,
-                :sd, :ed, CAST(:dow AS jsonb), :mtype, :mval, :min_n, :prio
+                :sd, :ed, CAST(:dow AS jsonb), :mtype, :mval,
+                :min_n, :max_n, :prio, :rtype, :adv_min, :adv_max, :stack
             )
             """
         ),
@@ -2299,7 +2380,12 @@ async def create_rate_plan(
             "mtype": body.modifierType,
             "mval": body.modifierValue,
             "min_n": body.minNights,
+            "max_n": body.maxNights,
             "prio": body.priority,
+            "rtype": body.ruleType,
+            "adv_min": body.advanceMinDays,
+            "adv_max": body.advanceMaxDays,
+            "stack": stack_flag,
         },
     )
     await record_audit_log(
@@ -2311,11 +2397,16 @@ async def create_rate_plan(
         property_id=prop_id,
         action="rate_plan.created",
         entity_ref=body.name.strip(),
-        metadata={"modifierType": body.modifierType, "modifierValue": float(body.modifierValue)},
+        metadata={
+            "modifierType": body.modifierType,
+            "modifierValue": float(body.modifierValue),
+            "ruleType": body.ruleType,
+            "isStackable": stack_flag,
+        },
         ip_address=_client_ip(request),
     )
     await session.commit()
-    return {"id": plan_id, "name": body.name.strip(), "status": "created"}
+    return {"id": plan_id, "name": body.name.strip(), "ruleType": body.ruleType, "status": "created"}
 
 
 @app.delete("/api/v1/rate-plans/{plan_id}")
@@ -2361,6 +2452,7 @@ async def list_promo_codes(
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
+    await ensure_phase23_b4_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop_id = await _resolve_property_id(session, ctx, property_id)
     rows = (
@@ -2368,7 +2460,9 @@ async def list_promo_codes(
             text(
                 """
                 SELECT id, code, description, discount_type, discount_value,
-                       valid_from, valid_to, max_uses, current_uses, is_active
+                       valid_from, valid_to, max_uses, current_uses, is_active,
+                       COALESCE(min_nights, 1) AS min_nights,
+                       COALESCE(min_subtotal, 0) AS min_subtotal
                 FROM prop.promo_codes
                 WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
                 ORDER BY created_at DESC
@@ -2388,6 +2482,8 @@ async def list_promo_codes(
             "validTo": r["valid_to"].isoformat() if r["valid_to"] else None,
             "maxUses": r["max_uses"],
             "currentUses": r["current_uses"],
+            "minNights": int(r["min_nights"] or 1),
+            "minSubtotal": float(r["min_subtotal"] or 0),
         }
         for r in rows
     ]
@@ -2405,6 +2501,7 @@ async def create_promo_code(
     if body.discountType == "percent" and body.discountValue > Decimal("100"):
         raise HTTPException(status_code=422, detail="Percent discount cannot exceed 100%")
 
+    await ensure_phase23_b4_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     await require_feature(session, ctx.organization_id, "rate_plans_promos")
     prop_id = await _resolve_property_id(session, ctx, body.propertyId)
@@ -2425,9 +2522,10 @@ async def create_promo_code(
             """
             INSERT INTO prop.promo_codes (
                 id, organization_id, property_id, code, description,
-                discount_type, discount_value, valid_from, valid_to, max_uses
+                discount_type, discount_value, valid_from, valid_to, max_uses,
+                min_nights, min_subtotal
             )
-            VALUES (:id, :org, :pid, :code, :desc, :dtype, :dval, :vf, :vt, :mu)
+            VALUES (:id, :org, :pid, :code, :desc, :dtype, :dval, :vf, :vt, :mu, :mn, :ms)
             """
         ),
         {
@@ -2441,6 +2539,8 @@ async def create_promo_code(
             "vf": body.validFrom,
             "vt": body.validTo,
             "mu": body.maxUses,
+            "mn": body.minNights,
+            "ms": body.minSubtotal,
         },
     )
     await record_audit_log(
@@ -2496,16 +2596,191 @@ async def delete_promo_code(
     return {"status": "deleted", "id": promo_id}
 
 
+@app.get("/api/v1/packages")
+async def list_packages(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase23_b4_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT p.id, p.code, p.name, p.description, p.meal_plan_code, p.included_items,
+                       p.pricing_mode, p.adult_price, p.child_price, p.flat_price, p.discount_pct,
+                       p.min_nights, p.valid_from, p.valid_to, p.room_type_id,
+                       COALESCE(rt.name, 'All Room Types') AS room_type_name
+                FROM prop.packages p
+                LEFT JOIN prop.room_types rt ON rt.id = p.room_type_id
+                WHERE p.organization_id = :org AND p.property_id = :pid AND p.is_active = TRUE
+                ORDER BY p.created_at DESC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    return [
+        {
+            "id": str(r["id"]),
+            "code": r["code"],
+            "name": r["name"],
+            "description": r["description"],
+            "mealPlanCode": r["meal_plan_code"],
+            "includedItems": list(r["included_items"] or []),
+            "pricingMode": r["pricing_mode"],
+            "adultPrice": float(r["adult_price"] or 0),
+            "childPrice": float(r["child_price"] or 0),
+            "flatPrice": float(r["flat_price"] or 0),
+            "discountPct": float(r["discount_pct"] or 0),
+            "minNights": int(r["min_nights"] or 1),
+            "validFrom": r["valid_from"].isoformat() if r["valid_from"] else None,
+            "validTo": r["valid_to"].isoformat() if r["valid_to"] else None,
+            "roomTypeId": str(r["room_type_id"]) if r["room_type_id"] else None,
+            "roomTypeName": r["room_type_name"],
+        }
+        for r in rows
+    ]
+
+
+@app.post("/api/v1/packages", status_code=status.HTTP_201_CREATED)
+async def create_package(
+    body: CreatePackageRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase23_b4_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, body.propertyId)
+    code = re.sub(r"[^A-Z0-9_-]+", "_", body.code.strip().upper())[:32]
+    if len(code) < 2:
+        raise HTTPException(status_code=422, detail="Package code must be at least 2 characters")
+
+    pkg_id = str(uuid4())
+    row = (
+        await session.execute(
+            text(
+                """
+                INSERT INTO prop.packages (
+                    id, organization_id, property_id, code, name, description,
+                    meal_plan_code, included_items, pricing_mode,
+                    adult_price, child_price, flat_price, discount_pct,
+                    min_nights, valid_from, valid_to, room_type_id, is_active
+                )
+                VALUES (
+                    :id, :org, :pid, :code, :nm, :desc,
+                    :mpc, CAST(:items AS jsonb), :pmode,
+                    :ap, :cp, :fp, :dpct,
+                    :mn, :vf, :vt, :rtid, TRUE
+                )
+                ON CONFLICT (property_id, code) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    description = EXCLUDED.description,
+                    meal_plan_code = EXCLUDED.meal_plan_code,
+                    included_items = EXCLUDED.included_items,
+                    pricing_mode = EXCLUDED.pricing_mode,
+                    adult_price = EXCLUDED.adult_price,
+                    child_price = EXCLUDED.child_price,
+                    flat_price = EXCLUDED.flat_price,
+                    discount_pct = EXCLUDED.discount_pct,
+                    min_nights = EXCLUDED.min_nights,
+                    valid_from = EXCLUDED.valid_from,
+                    valid_to = EXCLUDED.valid_to,
+                    room_type_id = EXCLUDED.room_type_id,
+                    is_active = TRUE
+                RETURNING id, code, name, pricing_mode
+                """
+            ),
+            {
+                "id": pkg_id,
+                "org": ctx.organization_id,
+                "pid": prop_id,
+                "code": code,
+                "nm": body.name.strip(),
+                "desc": body.description.strip(),
+                "mpc": body.mealPlanCode.strip().upper() if body.mealPlanCode else None,
+                "items": json.dumps([i.strip() for i in body.includedItems if i.strip()]),
+                "pmode": body.pricingMode,
+                "ap": body.adultPrice,
+                "cp": body.childPrice,
+                "fp": body.flatPrice,
+                "dpct": body.discountPct,
+                "mn": body.minNights,
+                "vf": body.validFrom,
+                "vt": body.validTo,
+                "rtid": body.roomTypeId,
+            },
+        )
+    ).mappings().first()
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="package.upserted",
+        entity_ref=code,
+        metadata={"name": body.name.strip(), "pricingMode": body.pricingMode},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"id": str(row["id"]), "code": row["code"], "name": row["name"], "status": "saved"}
+
+
+@app.delete("/api/v1/packages/{pkg_id}")
+async def delete_package(
+    pkg_id: str,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase23_b4_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE prop.packages SET is_active = FALSE
+                WHERE id = :id AND organization_id = :org
+                RETURNING property_id, code
+                """
+            ),
+            {"id": pkg_id, "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Package not found")
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(row["property_id"]),
+        action="package.deleted",
+        entity_ref=row["code"],
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"status": "deleted", "id": pkg_id}
+
+
 @app.post("/api/v1/rate-plans/quote")
 async def preview_rate_quote(
     body: QuotePreviewRequest,
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Live commercial Decimal rate calculator preview for staff & onboarding QA."""
+    """Live commercial Decimal rate calculator preview (per room type, night, person count, offers, packages & promo)."""
     if body.checkOut <= body.checkIn:
         raise HTTPException(status_code=422, detail="checkOut must be after checkIn")
 
+    await ensure_phase12a_schema(session)
+    await ensure_phase23_b4_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop_id = await _resolve_property_id(session, ctx, body.propertyId)
 
@@ -2524,7 +2799,13 @@ async def preview_rate_quote(
         await session.execute(
             text(
                 """
-                SELECT id, name, base_rate FROM prop.room_types
+                SELECT id, name, base_rate,
+                       COALESCE(min_rate_floor, 0) AS min_rate_floor,
+                       COALESCE(max_rate_ceiling, 100000) AS max_rate_ceiling,
+                       COALESCE(base_occupancy, 2) AS base_occupancy,
+                       COALESCE(extra_adult_rate, 0) AS extra_adult_rate,
+                       COALESCE(extra_child_rate, 0) AS extra_child_rate
+                FROM prop.room_types
                 WHERE id = :rt_id AND property_id = :pid AND organization_id = :org AND is_active = TRUE
                 """
             ),
@@ -2539,7 +2820,10 @@ async def preview_rate_quote(
             text(
                 """
                 SELECT id, name, room_type_id, start_date, end_date, days_of_week,
-                       modifier_type, modifier_value, min_nights, priority, is_active
+                       modifier_type, modifier_value, min_nights, max_nights, priority, is_active,
+                       COALESCE(rule_type, 'season') AS rule_type,
+                       advance_min_days, advance_max_days,
+                       COALESCE(is_stackable, FALSE) AS is_stackable
                 FROM prop.rate_plans
                 WHERE property_id = :pid AND organization_id = :org AND is_active = TRUE
                 """
@@ -2561,9 +2845,29 @@ async def preview_rate_quote(
             min_nights=int(p["min_nights"]),
             priority=int(p["priority"]),
             is_active=bool(p["is_active"]),
+            rule_type=p.get("rule_type") or "season",
+            advance_min_days=p.get("advance_min_days"),
+            advance_max_days=p.get("advance_max_days"),
+            max_nights=p.get("max_nights"),
+            is_stackable=bool(p.get("is_stackable")),
         )
         for p in plan_rows
     ]
+
+    cal_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT stay_date, override_rate
+                FROM prop.rate_restrictions
+                WHERE organization_id = :org AND property_id = :pid AND room_type_id = :rtid
+                  AND stay_date >= :ci AND stay_date < :co AND override_rate IS NOT NULL
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "rtid": str(rt["id"]), "ci": body.checkIn, "co": body.checkOut},
+        )
+    ).mappings().all()
+    date_overrides = {r["stay_date"]: Decimal(str(r["override_rate"])) for r in cal_rows}
 
     promo_rule: PromoRule | None = None
     if body.promoCode:
@@ -2571,7 +2875,10 @@ async def preview_rate_quote(
             await session.execute(
                 text(
                     """
-                    SELECT code, discount_type, discount_value, valid_from, valid_to, max_uses, current_uses, is_active
+                    SELECT code, discount_type, discount_value, valid_from, valid_to,
+                           max_uses, current_uses, is_active,
+                           COALESCE(min_nights, 1) AS min_nights,
+                           COALESCE(min_subtotal, 0) AS min_subtotal
                     FROM prop.promo_codes
                     WHERE property_id = :pid AND organization_id = :org AND code = :c AND is_active = TRUE
                     """
@@ -2589,7 +2896,64 @@ async def preview_rate_quote(
                 max_uses=pr["max_uses"],
                 current_uses=int(pr["current_uses"] or 0),
                 is_active=bool(pr["is_active"]),
+                min_nights=int(pr.get("min_nights") or 1),
+                min_subtotal=Decimal(str(pr.get("min_subtotal") or 0)),
             )
+
+    pkg_rule: PackageRule | None = None
+    if body.packageCode:
+        pk = (
+            await session.execute(
+                text(
+                    """
+                    SELECT code, name, pricing_mode, adult_price, child_price, flat_price,
+                           discount_pct, meal_plan_code, min_nights, valid_from, valid_to,
+                           room_type_id, is_active
+                    FROM prop.packages
+                    WHERE organization_id = :org AND property_id = :pid AND UPPER(code) = :c AND is_active = TRUE
+                    LIMIT 1
+                    """
+                ),
+                {"org": ctx.organization_id, "pid": prop_id, "c": body.packageCode.strip().upper()},
+            )
+        ).mappings().first()
+        if pk:
+            pkg_rule = PackageRule(
+                code=pk["code"],
+                name=pk["name"],
+                pricing_mode=pk["pricing_mode"],
+                adult_price=Decimal(str(pk["adult_price"] or 0)),
+                child_price=Decimal(str(pk["child_price"] or 0)),
+                flat_price=Decimal(str(pk["flat_price"] or 0)),
+                discount_pct=Decimal(str(pk["discount_pct"] or 0)),
+                meal_plan_code=pk["meal_plan_code"],
+                min_nights=int(pk["min_nights"] or 1),
+                valid_from=pk["valid_from"],
+                valid_to=pk["valid_to"],
+                room_type_id=str(pk["room_type_id"]) if pk["room_type_id"] else None,
+                is_active=bool(pk["is_active"]),
+            )
+
+    meal_ad_supp = Decimal("0.00")
+    meal_ch_supp = Decimal("0.00")
+    if not pkg_rule and body.mealPlanCode and body.mealPlanCode.strip().upper() != "RO":
+        mp = (
+            await session.execute(
+                text(
+                    """
+                    SELECT adult_supplement, child_supplement
+                    FROM prop.meal_plans
+                    WHERE organization_id = :org AND property_id = :pid
+                      AND UPPER(code) = :mc AND is_active = TRUE
+                    LIMIT 1
+                    """
+                ),
+                {"org": ctx.organization_id, "pid": prop_id, "mc": body.mealPlanCode.strip().upper()},
+            )
+        ).mappings().first()
+        if mp:
+            meal_ad_supp = Decimal(str(mp["adult_supplement"] or 0))
+            meal_ch_supp = Decimal(str(mp["child_supplement"] or 0))
 
     quote = calculate_stay_quote(
         base_rate=Decimal(str(rt["base_rate"])),
@@ -2601,20 +2965,43 @@ async def preview_rate_quote(
         tax_rate_pct=Decimal(str(prop["tax_rate_pct"] or 0)),
         service_charge_pct=Decimal(str(prop["service_charge_pct"] or 0)),
         tax_mode=prop["tax_mode"] or "exclusive",
+        date_overrides=date_overrides or None,
+        rate_floor=Decimal(str(rt["min_rate_floor"] or 0)),
+        rate_ceiling=Decimal(str(rt["max_rate_ceiling"] or 100000)),
+        adults=body.adults,
+        children=body.children,
+        base_occupancy=int(rt["base_occupancy"] or 2),
+        extra_adult_rate=Decimal(str(rt["extra_adult_rate"] or 0)),
+        extra_child_rate=Decimal(str(rt["extra_child_rate"] or 0)),
+        meal_supplement_per_night=meal_ad_supp,
+        meal_child_supplement_per_night=meal_ch_supp,
+        multiply_meal_by_party=True,
+        package=pkg_rule,
     )
     return {
         "currencyCode": prop["currency_code"],
         "roomTypeName": rt["name"],
         "nights": quote.nights,
+        "adults": body.adults,
+        "children": body.children,
         "nightlyBreakdown": [
             {
                 "date": n.stay_date.isoformat(),
                 "baseRate": float(n.base_rate),
+                "roomRate": float(n.room_rate),
+                "occupancySurcharge": float(n.occupancy_surcharge),
+                "packageSurcharge": float(n.package_surcharge),
                 "effectiveRate": float(n.effective_rate),
                 "appliedPlan": n.applied_plan,
+                "offerApplied": n.offer_applied,
             }
             for n in quote.nightly_breakdown
         ],
+        "roomOnlySubtotal": float(quote.room_only_subtotal),
+        "occupancySurchargeTotal": float(quote.occupancy_surcharge_total),
+        "packageTotal": float(quote.package_total),
+        "packageApplied": quote.package_applied,
+        "specialOfferDiscountTotal": float(quote.special_offer_discount_total),
         "roomSubtotal": float(quote.room_subtotal),
         "discountAmount": float(quote.discount_amount),
         "promoApplied": quote.promo_applied,
