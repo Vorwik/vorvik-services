@@ -53,6 +53,8 @@ from vorvik_shared.phase21_r3_schema import ensure_phase21_r3_schema
 from vorvik_shared.phase22_r3_qr_schema import ensure_phase22_r3_qr_schema
 from vorvik_shared.phase23_b4_schema import ensure_phase23_b4_schema
 from vorvik_shared.phase26_b7_schema import ensure_phase26_b7_schema
+from vorvik_shared.phase27_b8_schema import ensure_phase27_b8_schema
+from vorvik_shared.cancellation import CancellationPolicySpec, evaluate_cancellation_policy, parse_policy_tiers
 from vorvik_shared.pricing import PackageRule, PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 from vorvik_shared.stay_folio_sync import (
@@ -603,6 +605,12 @@ class MoveRoomRequest(BaseModel):
 
 class CancelReservationRequest(BaseModel):
     reason: str = Field(min_length=2, max_length=500)
+    applyPolicy: bool = True
+    waiveFee: bool = False
+    overrideFee: float | None = Field(default=None, ge=0.0)
+    policyId: str | None = None
+    autoPostBilling: bool = True
+    cancelDate: date | None = None
 
 
 class NoShowReservationRequest(BaseModel):
@@ -1075,6 +1083,9 @@ async def list_reservations(
             "mealPlanCode": r["meal_plan_code"] or "RO",
             "corporateCode": r["corporate_code"] or "",
             "cancellationReason": r["cancellation_reason"] or "",
+            "cancellationFeeAmount": float(r.get("cancellation_fee_amount") or 0),
+            "refundAmount": float(r.get("refund_amount") or 0),
+            "cancellationPolicyName": r.get("cancellation_policy_name") or "",
             "groupCode": r.get("group_code") or "",
         }
         for r in rows
@@ -2636,12 +2647,17 @@ async def cancel_reservation(
 ):
     clean_reason = _require_audit_reason(body.reason, "cancel a reservation")
     await ensure_phase21_r3_schema(session)
+    await ensure_phase27_b8_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     row = (
         await session.execute(
             text(
                 """
-                SELECT id, booking_status, property_id, room_number, cancellation_reason
+                SELECT id, booking_status, property_id, room_number, cancellation_reason,
+                       room_type_id, channel, check_in_date, nights, nightly_rate,
+                       tax_amount, total_amount, paid_amount, currency,
+                       cancellation_policy_id, cancellation_policy_name,
+                       cancellation_fee_amount, refund_amount
                 FROM res.reservations
                 WHERE organization_id = :org_id AND code = :code
                 FOR UPDATE
@@ -2654,23 +2670,106 @@ async def cancel_reservation(
         raise HTTPException(status_code=404, detail="Reservation not found")
 
     if row["booking_status"] == "Cancelled":
-        return {"id": code, "bookingStatus": "Cancelled", "cancellationReason": row.get("cancellation_reason") or "", "idempotent": True}
+        return {
+            "id": code,
+            "bookingStatus": "Cancelled",
+            "cancellationReason": row.get("cancellation_reason") or "",
+            "cancellationFee": float(row.get("cancellation_fee_amount") or 0),
+            "refundAmount": float(row.get("refund_amount") or 0),
+            "policyName": row.get("cancellation_policy_name") or None,
+            "idempotent": True,
+        }
 
     try:
         validate_reservation_transition(row["booking_status"], "Cancelled")
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    nights = max(1, int(row.get("nights") or 1))
+    nr = Decimal(str(row.get("nightly_rate") or 0))
+    tot = Decimal(str(row.get("total_amount") or (nr * nights + Decimal(str(row.get("tax_amount") or 0)))))
+    paid = Decimal(str(row.get("paid_amount") or 0))
+    curr = (row.get("currency") or "USD")[:3]
+
+    penalty_fee = Decimal("0.00")
+    refund_amt = Decimal("0.00")
+    additional_due = Decimal("0.00")
+    pol_id = str(row["cancellation_policy_id"]) if row.get("cancellation_policy_id") else None
+    pol_name = row.get("cancellation_policy_name") or "No Policy Applied"
+    matched_lbl = "Manual Cancellation"
+    days_before: int | None = None
+    explanation = clean_reason
+
+    if (body.applyPolicy or body.overrideFee is not None) and row.get("check_in_date") is not None:
+        pol = await _resolve_reservation_cancellation_policy(
+            session,
+            ctx.organization_id,
+            str(row["property_id"]),
+            policy_id=body.policyId or pol_id,
+            room_type_id=str(row["room_type_id"]) if row.get("room_type_id") else None,
+            channel=row.get("channel") or "Direct",
+        )
+        ev = evaluate_cancellation_policy(
+            policy=pol,
+            check_in_date=row["check_in_date"],
+            cancel_date=body.cancelDate,
+            total_amount=tot,
+            nightly_rate=nr,
+            nights=nights,
+            paid_amount=paid,
+            waive_fee=body.waiveFee,
+            override_fee=Decimal(str(body.overrideFee)) if body.overrideFee is not None else None,
+        )
+        penalty_fee = ev.penalty_fee
+        refund_amt = ev.refund_amount
+        additional_due = ev.additional_charge_due
+        pol_id = pol.id if pol else None
+        pol_name = ev.policy_name
+        matched_lbl = ev.matched_rule_label
+        days_before = ev.days_before_arrival
+        explanation = ev.explanation
+    elif paid > Decimal("0.00"):
+        refund_amt = paid.quantize(Decimal("0.01"))
+
     await session.execute(
         text(
             """
             UPDATE res.reservations
-            SET booking_status = 'Cancelled', overview_status = 'Cancelled', cancellation_reason = :reason
+            SET booking_status = 'Cancelled',
+                overview_status = 'Cancelled',
+                cancellation_reason = :reason,
+                cancellation_policy_id = CAST(:cpid AS UUID),
+                cancellation_policy_name = :cpname,
+                cancellation_fee_amount = :cfee,
+                refund_amount = :rfnd,
+                payment_status = CASE WHEN :rfnd > 0 THEN 'Refunded' ELSE payment_status END,
+                cancelled_at = NOW(),
+                status_updated_at = NOW(),
+                status_updated_by = :by
             WHERE id = :id
             """
         ),
-        {"reason": clean_reason, "id": str(row["id"])},
+        {
+            "reason": clean_reason,
+            "cpid": pol_id,
+            "cpname": pol_name[:160],
+            "cfee": penalty_fee,
+            "rfnd": refund_amt,
+            "by": ctx.email or "system",
+            "id": str(row["id"]),
+        },
     )
+    if body.autoPostBilling and row.get("check_in_date") is not None:
+        await _sync_cancellation_folio(
+            session,
+            org_id=ctx.organization_id,
+            reservation_code=code,
+            penalty_fee=penalty_fee,
+            refund_amount=refund_amt,
+            currency=curr,
+            policy_label=matched_lbl,
+            actor_email=ctx.email or "system",
+        )
     await session.execute(
         text("DELETE FROM ops.front_desk_items WHERE organization_id = :org AND code = :code"),
         {"org": ctx.organization_id, "code": code},
@@ -2686,7 +2785,17 @@ async def cancel_reservation(
         actor_email=ctx.email,
         actor_name=ctx.full_name,
         actor_role=ctx.role,
-        notes=clean_reason,
+        notes=f"{clean_reason} [{matched_lbl} | Fee: {curr} {penalty_fee:.2f} | Refund: {curr} {refund_amt:.2f}]",
+        metadata={
+            "policyId": pol_id,
+            "policyName": pol_name,
+            "matchedRuleLabel": matched_lbl,
+            "daysBeforeArrival": days_before,
+            "penaltyFee": float(penalty_fee),
+            "refundAmount": float(refund_amt),
+            "additionalChargeDue": float(additional_due),
+            "waiveFee": body.waiveFee,
+        },
     )
     await record_audit_log(
         session,
@@ -2697,7 +2806,7 @@ async def cancel_reservation(
         property_id=str(row["property_id"]),
         action="reservation.cancelled",
         entity_ref=code,
-        reason=clean_reason,
+        reason=f"{clean_reason} (Fee {curr} {penalty_fee:.2f}, Refund {curr} {refund_amt:.2f})",
         ip_address=_client_ip(request),
     )
     await write_outbox_event(
@@ -2707,11 +2816,256 @@ async def cancel_reservation(
         aggregate_type="reservation",
         aggregate_id=UUID(str(row["id"])),
         event_type="reservation.cancelled",
-        payload={"code": code, "reason": clean_reason},
+        payload={
+            "code": code,
+            "reason": clean_reason,
+            "policyName": pol_name,
+            "penaltyFee": float(penalty_fee),
+            "refundAmount": float(refund_amt),
+        },
     )
     await session.commit()
     trigger_outbox_relay()
-    return {"id": code, "bookingStatus": "Cancelled", "cancellationReason": clean_reason}
+    return {
+        "id": code,
+        "bookingStatus": "Cancelled",
+        "cancellationReason": clean_reason,
+        "policyId": pol_id,
+        "policyName": pol_name,
+        "matchedRuleLabel": matched_lbl,
+        "daysBeforeArrival": days_before,
+        "cancellationFee": float(penalty_fee),
+        "refundAmount": float(refund_amt),
+        "additionalChargeDue": float(additional_due),
+        "explanation": explanation,
+    }
+
+
+async def _resolve_reservation_cancellation_policy(
+    session: AsyncSession,
+    org_id: str | UUID,
+    prop_id: str,
+    *,
+    policy_id: str | None = None,
+    room_type_id: str | None = None,
+    channel: str = "Direct",
+) -> CancellationPolicySpec | None:
+    """Resolve explicit -> room_type/channel -> property default CancellationPolicySpec cleanly."""
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, name, description, channel, room_type_id, is_default,
+                       tiers, no_show_fee_type, no_show_fee_value
+                FROM prop.cancellation_policies
+                WHERE organization_id = :org AND property_id = :pid AND is_active = TRUE
+                ORDER BY is_default DESC, created_at DESC
+                """
+            ),
+            {"org": org_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    if not rows:
+        return None
+
+    chosen = None
+    if policy_id:
+        chosen = next((r for r in rows if str(r["id"]) == str(policy_id)), None)
+    if not chosen and room_type_id:
+        chosen = next(
+            (
+                r
+                for r in rows
+                if str(r.get("room_type_id") or "") == str(room_type_id)
+                and (r.get("channel") in (None, "", "All", channel))
+            ),
+            None,
+        )
+    if not chosen:
+        chosen = next((r for r in rows if r.get("channel") == channel), None)
+    if not chosen:
+        chosen = next((r for r in rows if r.get("is_default")), rows[0])
+
+    return CancellationPolicySpec(
+        id=str(chosen["id"]),
+        name=chosen["name"],
+        description=chosen.get("description") or "",
+        tiers=parse_policy_tiers(chosen.get("tiers") or []),
+        no_show_fee_type=chosen.get("no_show_fee_type") or "first_night",
+        no_show_fee_value=Decimal(str(chosen.get("no_show_fee_value") or 1)),
+    )
+
+
+async def _sync_cancellation_folio(
+    session: AsyncSession,
+    *,
+    org_id: str | UUID,
+    reservation_code: str,
+    penalty_fee: Decimal,
+    refund_amount: Decimal,
+    currency: str,
+    policy_label: str,
+    actor_email: str,
+) -> None:
+    """Adjust open folio on cancellation: write-off unconsumed stay, post penalty fee & automatic refund credit."""
+    folio = (
+        await session.execute(
+            text(
+                "SELECT id, total_amount, balance_amount, currency FROM bil.folios "
+                "WHERE organization_id = :org AND reservation_id = :rc LIMIT 1 FOR UPDATE"
+            ),
+            {"org": org_id, "rc": reservation_code},
+        )
+    ).mappings().first()
+    if not folio:
+        return
+
+    fid = str(folio["id"])
+    curr = (folio.get("currency") or currency or "USD")[:3]
+    old_tot = to_money(folio.get("total_amount") or 0)
+    old_bal = to_money(folio.get("balance_amount") or 0)
+    paid = max(Decimal("0.00"), old_tot - old_bal)
+
+    if old_tot > penalty_fee:
+        waive_amt = (old_tot - penalty_fee).quantize(Decimal("0.01"))
+        await session.execute(
+            text(
+                """
+                INSERT INTO bil.folio_items (
+                    organization_id, folio_id, label, amount, currency, is_credit, category, posted_by
+                )
+                VALUES (:org, :fid, :lbl, :amt, :cur, TRUE, 'adjustment', :by)
+                """
+            ),
+            {
+                "org": org_id,
+                "fid": fid,
+                "lbl": f"Cancelled Stay Reversal ({policy_label})"[:250],
+                "amt": -waive_amt,
+                "cur": curr,
+                "by": actor_email,
+            },
+        )
+    if penalty_fee > Decimal("0.00"):
+        await session.execute(
+            text(
+                """
+                INSERT INTO bil.folio_items (
+                    organization_id, folio_id, label, amount, currency, is_credit, category, posted_by
+                )
+                VALUES (:org, :fid, :lbl, :amt, :cur, FALSE, 'fee', :by)
+                """
+            ),
+            {
+                "org": org_id,
+                "fid": fid,
+                "lbl": f"Cancellation Penalty ({policy_label})"[:250],
+                "amt": penalty_fee,
+                "cur": curr,
+                "by": actor_email,
+            },
+        )
+    if refund_amount > Decimal("0.00"):
+        await session.execute(
+            text(
+                """
+                INSERT INTO bil.folio_items (
+                    organization_id, folio_id, label, amount, currency, is_credit, category, posted_by
+                )
+                VALUES (:org, :fid, :lbl, :amt, :cur, FALSE, 'refund', :by)
+                """
+            ),
+            {
+                "org": org_id,
+                "fid": fid,
+                "lbl": f"Auto Cancellation Refund ({policy_label})"[:250],
+                "amt": refund_amount,
+                "cur": curr,
+                "by": actor_email,
+            },
+        )
+
+    new_bal = max(Decimal("0.00"), (penalty_fee - paid).quantize(Decimal("0.01")))
+    new_st = "Refunded" if refund_amount > Decimal("0.00") else ("Settled" if new_bal <= Decimal("0.01") else "Open")
+    await session.execute(
+        text(
+            "UPDATE bil.folios SET total_amount = :tot, balance_amount = :bal, status = :st "
+            "WHERE id = :fid AND organization_id = :org"
+        ),
+        {"tot": penalty_fee, "bal": new_bal, "st": new_st, "fid": fid, "org": org_id},
+    )
+
+
+@app.get("/api/v1/reservations/{code}/cancellation-quote")
+async def preview_reservation_cancellation(
+    code: str,
+    cancel_date: date | None = Query(default=None),
+    policy_id: str | None = Query(default=None),
+    waive_fee: bool = Query(default=False),
+    ctx: TenantContext = Depends(require_permission("reservations:read")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Live B8 pre-cancellation preview: computes penalty fee & automatic refund from active policy tiers."""
+    await ensure_phase27_b8_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, room_type_id, channel, check_in_date, check_out_date,
+                       nights, nightly_rate, tax_amount, total_amount, paid_amount, currency,
+                       booking_status, cancellation_policy_id
+                FROM res.reservations
+                WHERE organization_id = :org_id AND code = :code
+                """
+            ),
+            {"org_id": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+
+    nights = max(1, int(row.get("nights") or 1))
+    nr = Decimal(str(row.get("nightly_rate") or 0))
+    tot = Decimal(str(row.get("total_amount") or (nr * nights + Decimal(str(row.get("tax_amount") or 0)))))
+    paid = Decimal(str(row.get("paid_amount") or 0))
+
+    pol = await _resolve_reservation_cancellation_policy(
+        session,
+        ctx.organization_id,
+        str(row["property_id"]),
+        policy_id=policy_id or (str(row["cancellation_policy_id"]) if row.get("cancellation_policy_id") else None),
+        room_type_id=str(row["room_type_id"]) if row.get("room_type_id") else None,
+        channel=row.get("channel") or "Direct",
+    )
+    ev = evaluate_cancellation_policy(
+        policy=pol,
+        check_in_date=row["check_in_date"],
+        cancel_date=cancel_date,
+        total_amount=tot,
+        nightly_rate=nr,
+        nights=nights,
+        paid_amount=paid,
+        waive_fee=waive_fee,
+    )
+    return {
+        "id": code,
+        "bookingStatus": row["booking_status"],
+        "currency": row.get("currency") or "USD",
+        "checkInDate": row["check_in_date"].isoformat() if row.get("check_in_date") else None,
+        "totalAmount": float(tot),
+        "paidAmount": float(paid),
+        "policyId": pol.id if pol else None,
+        "policyName": ev.policy_name,
+        "daysBeforeArrival": ev.days_before_arrival,
+        "matchedRuleLabel": ev.matched_rule_label,
+        "feeType": ev.fee_type,
+        "penaltyFee": float(ev.penalty_fee),
+        "refundAmount": float(ev.refund_amount),
+        "additionalChargeDue": float(ev.additional_charge_due),
+        "retainedPaidAmount": float(ev.retained_paid_amount),
+        "explanation": ev.explanation,
+    }
 
 
 @app.get("/api/v1/reservations/statuses/meta")
@@ -3269,6 +3623,7 @@ async def public_hotel_availability(
     await ensure_phase12a_schema(session)
     await ensure_phase16_r1_schema(session)
     await ensure_phase23_b4_schema(session)
+    await ensure_phase27_b8_schema(session)
     await set_tenant_rls_context(session, org_id)
 
     blocked_rows = (
@@ -3459,6 +3814,8 @@ async def public_hotel_availability(
             }
         )
 
+    default_pol = await _resolve_reservation_cancellation_policy(session, org_id, prop_id)
+
     return {
         "hotel": {
             "slug": prop["slug"],
@@ -3480,6 +3837,25 @@ async def public_hotel_availability(
         "promoCode": promo_clean or None,
         "promoValid": promo_valid,
         "promoMessage": promo_message,
+        "cancellationPolicy": (
+            {
+                "id": default_pol.id,
+                "name": default_pol.name,
+                "description": default_pol.description,
+                "tiers": [
+                    {
+                        "minDaysBefore": t.min_days_before,
+                        "maxDaysBefore": t.max_days_before,
+                        "feeType": t.fee_type,
+                        "feeValue": float(t.fee_value),
+                        "label": t.label,
+                    }
+                    for t in default_pol.tiers
+                ],
+            }
+            if default_pol
+            else None
+        ),
         "packages": [
             {
                 "code": p["code"],

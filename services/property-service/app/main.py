@@ -35,7 +35,9 @@ from vorvik_shared.phase12a_schema import ensure_phase12a_schema
 from vorvik_shared.phase16_r1_schema import ensure_phase16_r1_schema
 from vorvik_shared.phase21_r3_schema import ensure_phase21_r3_schema
 from vorvik_shared.phase23_b4_schema import ensure_phase23_b4_schema
+from vorvik_shared.phase27_b8_schema import ensure_phase27_b8_schema
 from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
+from vorvik_shared.cancellation import CancellationPolicySpec, evaluate_cancellation_policy, parse_policy_tiers
 from vorvik_shared.pricing import PackageRule, PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
@@ -2767,6 +2769,339 @@ async def delete_package(
     )
     await session.commit()
     return {"status": "deleted", "id": pkg_id}
+
+
+# ---------------------------------------------------------------------------
+# B8 Cancellation Policy Engine (Days Before Arrival Tiers & Preview)
+# ---------------------------------------------------------------------------
+class CancellationTierInput(BaseModel):
+    minDaysBefore: int = Field(ge=0, le=3650)
+    maxDaysBefore: int | None = Field(default=None, ge=0, le=3650)
+    feeType: str = Field(pattern="^(free|first_night|n_nights|percent_total|fixed|full_stay)$")
+    feeValue: float = Field(default=0.0, ge=0.0)
+    label: str = Field(default="", max_length=120)
+
+
+class CreateCancellationPolicyRequest(BaseModel):
+    propertyId: str | None = None
+    name: str = Field(min_length=2, max_length=140)
+    code: str = Field(default="", max_length=32)
+    description: str = Field(default="", max_length=400)
+    channel: str = Field(default="All", max_length=32)
+    roomTypeId: str | None = None
+    isDefault: bool = False
+    noShowFeeType: str = Field(default="first_night", pattern="^(free|first_night|n_nights|percent_total|fixed|full_stay)$")
+    noShowFeeValue: float = Field(default=1.0, ge=0.0)
+    tiers: list[CancellationTierInput] = Field(min_length=1, max_length=20)
+
+
+class UpdateCancellationPolicyRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=140)
+    description: str | None = Field(default=None, max_length=400)
+    channel: str | None = Field(default=None, max_length=32)
+    roomTypeId: str | None = None
+    isDefault: bool | None = None
+    noShowFeeType: str | None = Field(default=None, pattern="^(free|first_night|n_nights|percent_total|fixed|full_stay)$")
+    noShowFeeValue: float | None = Field(default=None, ge=0.0)
+    tiers: list[CancellationTierInput] | None = None
+
+
+class CancelPreviewRequest(BaseModel):
+    propertyId: str | None = None
+    policyId: str | None = None
+    checkInDate: date
+    cancelDate: date | None = None
+    totalAmount: float = Field(gt=0)
+    nightlyRate: float = Field(default=0.0, ge=0.0)
+    nights: int = Field(default=1, ge=1, le=365)
+    paidAmount: float = Field(default=0.0, ge=0.0)
+
+
+@app.get("/api/v1/cancellation-policies")
+async def list_cancellation_policies(
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase27_b8_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT cp.id, cp.code, cp.name, cp.description, cp.channel, cp.room_type_id,
+                       COALESCE(rt.name, 'All Room Types') AS room_type_name,
+                       cp.is_default, cp.tiers, cp.no_show_fee_type, cp.no_show_fee_value
+                FROM prop.cancellation_policies cp
+                LEFT JOIN prop.room_types rt ON rt.id = cp.room_type_id
+                WHERE cp.organization_id = :org AND cp.property_id = :pid AND cp.is_active = TRUE
+                ORDER BY cp.is_default DESC, cp.created_at DESC
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+    return [
+        {
+            "id": str(r["id"]),
+            "code": r["code"],
+            "name": r["name"],
+            "description": r["description"],
+            "channel": r["channel"] or "All",
+            "roomTypeId": str(r["room_type_id"]) if r["room_type_id"] else None,
+            "roomTypeName": r["room_type_name"],
+            "isDefault": bool(r["is_default"]),
+            "tiers": list(r["tiers"] or []),
+            "noShowFeeType": r["no_show_fee_type"],
+            "noShowFeeValue": float(r["no_show_fee_value"] or 0),
+        }
+        for r in rows
+    ]
+
+
+@app.post("/api/v1/cancellation-policies", status_code=status.HTTP_201_CREATED)
+async def create_cancellation_policy(
+    body: CreateCancellationPolicyRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase27_b8_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, body.propertyId)
+
+    if body.isDefault:
+        await session.execute(
+            text(
+                "UPDATE prop.cancellation_policies SET is_default = FALSE "
+                "WHERE organization_id = :org AND property_id = :pid"
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+
+    pid = str(uuid4())
+    code = (body.code.strip().upper() or f"CXL-{secrets.token_hex(2).upper()}")[:32]
+    tiers_json = json.dumps([t.model_dump() for t in body.tiers])
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO prop.cancellation_policies (
+                id, organization_id, property_id, code, name, description,
+                channel, room_type_id, is_default, tiers, no_show_fee_type, no_show_fee_value
+            )
+            VALUES (
+                :id, :org, :pid, :code, :nm, :desc,
+                :ch, :rtid, :isdef, CAST(:tiers AS jsonb), :nsft, :nsfv
+            )
+            """
+        ),
+        {
+            "id": pid,
+            "org": ctx.organization_id,
+            "pid": prop_id,
+            "code": code,
+            "nm": body.name.strip(),
+            "desc": body.description.strip(),
+            "ch": body.channel.strip() or "All",
+            "rtid": body.roomTypeId,
+            "isdef": body.isDefault,
+            "tiers": tiers_json,
+            "nsft": body.noShowFeeType,
+            "nsfv": body.noShowFeeValue,
+        },
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="cancellation_policy.created",
+        entity_ref=code,
+        metadata={"name": body.name.strip(), "isDefault": body.isDefault, "tiersCount": len(body.tiers)},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"id": pid, "code": code, "name": body.name.strip(), "isDefault": body.isDefault}
+
+
+@app.patch("/api/v1/cancellation-policies/{policy_id}")
+async def update_cancellation_policy(
+    policy_id: str,
+    body: UpdateCancellationPolicyRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase27_b8_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    cur = (
+        await session.execute(
+            text("SELECT property_id, name FROM prop.cancellation_policies WHERE id = :id AND organization_id = :org AND is_active = TRUE"),
+            {"id": policy_id, "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not cur:
+        raise HTTPException(status_code=404, detail="Cancellation policy not found")
+
+    if body.isDefault is True:
+        await session.execute(
+            text(
+                "UPDATE prop.cancellation_policies SET is_default = FALSE "
+                "WHERE organization_id = :org AND property_id = :pid"
+            ),
+            {"org": ctx.organization_id, "pid": str(cur["property_id"])},
+        )
+
+    tiers_json = json.dumps([t.model_dump() for t in body.tiers]) if body.tiers is not None else None
+    await session.execute(
+        text(
+            """
+            UPDATE prop.cancellation_policies
+            SET name = COALESCE(:nm, name),
+                description = COALESCE(:desc, description),
+                channel = COALESCE(:ch, channel),
+                room_type_id = COALESCE(:rtid, room_type_id),
+                is_default = COALESCE(:isdef, is_default),
+                no_show_fee_type = COALESCE(:nsft, no_show_fee_type),
+                no_show_fee_value = COALESCE(:nsfv, no_show_fee_value),
+                tiers = CASE WHEN :tiers IS NOT NULL THEN CAST(:tiers AS jsonb) ELSE tiers END,
+                updated_at = NOW()
+            WHERE id = :id AND organization_id = :org
+            """
+        ),
+        {
+            "id": policy_id,
+            "org": ctx.organization_id,
+            "nm": body.name.strip() if body.name else None,
+            "desc": body.description.strip() if body.description is not None else None,
+            "ch": body.channel.strip() if body.channel else None,
+            "rtid": body.roomTypeId,
+            "isdef": body.isDefault,
+            "nsft": body.noShowFeeType,
+            "nsfv": body.noShowFeeValue,
+            "tiers": tiers_json,
+        },
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(cur["property_id"]),
+        action="cancellation_policy.updated",
+        entity_ref=policy_id,
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"id": policy_id, "status": "updated"}
+
+
+@app.delete("/api/v1/cancellation-policies/{policy_id}")
+async def delete_cancellation_policy(
+    policy_id: str,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("rooms:manage")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    await ensure_phase27_b8_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    row = (
+        await session.execute(
+            text(
+                "UPDATE prop.cancellation_policies SET is_active = FALSE, is_default = FALSE "
+                "WHERE id = :id AND organization_id = :org RETURNING property_id, code"
+            ),
+            {"id": policy_id, "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Cancellation policy not found")
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(row["property_id"]),
+        action="cancellation_policy.deleted",
+        entity_ref=row["code"] or policy_id,
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"status": "deleted", "id": policy_id}
+
+
+@app.post("/api/v1/cancellation-policies/preview")
+async def preview_cancellation_policy(
+    body: CancelPreviewRequest,
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Live B8 calculator preview: penalty fee & refund due for a reservation & cancel date."""
+    await ensure_phase27_b8_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, body.propertyId)
+
+    if body.policyId:
+        pol_row = (
+            await session.execute(
+                text(
+                    "SELECT id, name, description, tiers, no_show_fee_type, no_show_fee_value "
+                    "FROM prop.cancellation_policies WHERE id = :id AND organization_id = :org AND is_active = TRUE"
+                ),
+                {"id": body.policyId, "org": ctx.organization_id},
+            )
+        ).mappings().first()
+    else:
+        pol_row = (
+            await session.execute(
+                text(
+                    "SELECT id, name, description, tiers, no_show_fee_type, no_show_fee_value "
+                    "FROM prop.cancellation_policies WHERE organization_id = :org AND property_id = :pid "
+                    "AND is_active = TRUE ORDER BY is_default DESC, created_at DESC LIMIT 1"
+                ),
+                {"org": ctx.organization_id, "pid": prop_id},
+            )
+        ).mappings().first()
+
+    spec = (
+        CancellationPolicySpec(
+            id=str(pol_row["id"]),
+            name=pol_row["name"],
+            description=pol_row.get("description") or "",
+            tiers=parse_policy_tiers(pol_row.get("tiers") or []),
+            no_show_fee_type=pol_row.get("no_show_fee_type") or "first_night",
+            no_show_fee_value=Decimal(str(pol_row.get("no_show_fee_value") or 1)),
+        )
+        if pol_row
+        else None
+    )
+    ev = evaluate_cancellation_policy(
+        policy=spec,
+        check_in_date=body.checkInDate,
+        cancel_date=body.cancelDate,
+        total_amount=body.totalAmount,
+        nightly_rate=body.nightlyRate,
+        nights=body.nights,
+        paid_amount=body.paidAmount,
+    )
+    return {
+        "policyId": spec.id if spec else None,
+        "policyName": ev.policy_name,
+        "daysBeforeArrival": ev.days_before_arrival,
+        "matchedRuleLabel": ev.matched_rule_label,
+        "feeType": ev.fee_type,
+        "penaltyFee": float(ev.penalty_fee),
+        "refundAmount": float(ev.refund_amount),
+        "additionalChargeDue": float(ev.additional_charge_due),
+        "retainedPaidAmount": float(ev.retained_paid_amount),
+        "explanation": ev.explanation,
+    }
 
 
 @app.post("/api/v1/rate-plans/quote")
