@@ -215,6 +215,38 @@ sys.modules["vorvik_billing_pos"] = _pos_mod
 _pos_spec.loader.exec_module(_pos_mod)
 app.include_router(_pos_mod.router)
 
+_fnb_dir = str(Path(__file__).resolve().parent)
+if _fnb_dir not in sys.path:
+    sys.path.insert(0, _fnb_dir)
+
+_fnb_f_spec = importlib.util.spec_from_file_location(
+    "fnb_foundation", Path(__file__).resolve().parent / "fnb_foundation.py"
+)
+assert _fnb_f_spec is not None and _fnb_f_spec.loader is not None
+_fnb_f_mod = importlib.util.module_from_spec(_fnb_f_spec)
+sys.modules["fnb_foundation"] = _fnb_f_mod
+sys.modules["vorvik_billing_fnb_foundation"] = _fnb_f_mod
+_fnb_f_spec.loader.exec_module(_fnb_f_mod)
+app.include_router(_fnb_f_mod.router)
+
+_fnb_o_spec = importlib.util.spec_from_file_location(
+    "vorvik_billing_fnb_orders", Path(__file__).resolve().parent / "fnb_orders_engine.py"
+)
+assert _fnb_o_spec is not None and _fnb_o_spec.loader is not None
+_fnb_o_mod = importlib.util.module_from_spec(_fnb_o_spec)
+sys.modules["vorvik_billing_fnb_orders"] = _fnb_o_mod
+_fnb_o_spec.loader.exec_module(_fnb_o_mod)
+app.include_router(_fnb_o_mod.router)
+
+_fnb_b_spec = importlib.util.spec_from_file_location(
+    "vorvik_billing_fnb_billing", Path(__file__).resolve().parent / "fnb_billing_inventory_reports.py"
+)
+assert _fnb_b_spec is not None and _fnb_b_spec.loader is not None
+_fnb_b_mod = importlib.util.module_from_spec(_fnb_b_spec)
+sys.modules["vorvik_billing_fnb_billing"] = _fnb_b_mod
+_fnb_b_spec.loader.exec_module(_fnb_b_mod)
+app.include_router(_fnb_b_mod.router)
+
 _bil_schema_ready = False
 
 

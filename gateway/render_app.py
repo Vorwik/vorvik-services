@@ -305,11 +305,16 @@ async def serverless_outbox_flush(request, call_next):
                 logger.debug("Serverless outbox flush skipped: %s", exc)
     return response
 
-# Mount all /api/v1/* routes from all 7 microservices cleanly
+# Mount all /api/v1/* routes (including APIRouter includes) from all 7 microservices cleanly
 for _mod in _SERVICE_MODULES:
     for _route in _mod.app.router.routes:
         _path = getattr(_route, "path", "")
         if _path.startswith("/api/v1"):
+            app.router.routes.append(_route)
+        elif hasattr(_route, "original_router") and any(
+            getattr(_sub, "path", "").startswith("/api/v1")
+            for _sub in getattr(_route.original_router, "routes", ())
+        ):
             app.router.routes.append(_route)
 
 
