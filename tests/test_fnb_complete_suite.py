@@ -1186,14 +1186,34 @@ def test_fnb_acceptance_scenarios_1_through_13(monkeypatch):
 
 
 def test_fnb_schema_lock_sql_casts_and_cors_errors(monkeypatch):
-    """Verify PostgreSQL SQL safety fixes, schema advisory locking, and CORS headers on 500 errors."""
+    """Verify PostgreSQL SQL safety fixes, DDL compile hygiene, schema advisory locking, and CORS headers on 500 errors."""
     from fastapi import FastAPI
-    from vorvik_shared import phase10_schema, phase28_fnb_schema, vercel_adapter
+    from sqlalchemy import text
+    from sqlalchemy.dialects import postgresql
+    from vorvik_shared import (
+        phase10_schema,
+        phase28_fnb_schema,
+        phase29_finance_schema,
+        phase30_billing_invoicing_schema,
+        vercel_adapter,
+    )
 
     engine_src = (ROOT / "services" / "billing-service" / "app" / "fnb_orders_engine.py").read_text(encoding="utf-8")
     assert "r.guest_id" not in engine_src
     assert "CAST(:tids AS uuid[])" in engine_src
     assert "CAST(:mids AS uuid[])" in engine_src
+
+    # Ensure no DDL statement accidentally contains :param placeholders (e.g. colons inside JSON defaults)
+    pg_dialect = postgresql.dialect()
+    for mod_name, ddl_seq in (
+        ("phase10", phase10_schema.PHASE10_DDL),
+        ("phase28", phase28_fnb_schema.ALL_PHASE28_FNB_DDL),
+        ("phase29", phase29_finance_schema.ALL_PHASE29_FINANCE_DDL),
+        ("phase30", phase30_billing_invoicing_schema.PHASE30_BILLING_DDL),
+    ):
+        for idx, stmt in enumerate(ddl_seq):
+            params = text(stmt).compile(dialect=pg_dialect).params
+            assert not params, f"{mod_name}[{idx}] unexpectedly binds params {list(params.keys())}"
 
     async def _run() -> None:
         executed: list[str] = []

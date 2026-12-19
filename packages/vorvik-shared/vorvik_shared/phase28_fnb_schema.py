@@ -52,7 +52,7 @@ PHASE28_FNB_DDL: tuple[str, ...] = (
         ticket_prefix         VARCHAR(8) NOT NULL DEFAULT 'KOT',
         display_device        VARCHAR(100) NOT NULL DEFAULT '',
         assigned_roles        JSONB NOT NULL DEFAULT '["Owner","Manager","F&B Manager","Kitchen / Chef","Bartender"]'::jsonb,
-        settings              JSONB NOT NULL DEFAULT '{"soundAlert":true,"warnMinutes":12,"criticalMinutes":20}'::jsonb,
+        settings              JSONB NOT NULL DEFAULT jsonb_build_object('soundAlert', true, 'warnMinutes', 12, 'criticalMinutes', 20),
         is_default_for_outlet BOOLEAN NOT NULL DEFAULT FALSE,
         is_fallback           BOOLEAN NOT NULL DEFAULT FALSE,
         sort_order            INT NOT NULL DEFAULT 0,
