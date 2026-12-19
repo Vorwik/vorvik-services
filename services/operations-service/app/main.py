@@ -42,10 +42,13 @@ from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
 from vorvik_shared.phase18_r4_schema import ensure_phase18_r4_schema
 from vorvik_shared.phase19_r6_schema import ensure_phase19_r6_schema
 from vorvik_shared.phase21_r3_schema import ensure_phase21_r3_schema
+from vorvik_shared.phase22_r3_qr_schema import ensure_phase22_r3_qr_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 from vorvik_shared.stay_folio_sync import (
     compute_early_checkin_quote,
+    compute_extension_financials,
     compute_late_checkout_quote,
+    compute_room_move_financials,
     compute_tax_breakdown,
     load_property_stay_policy,
     local_hhmm_now,
@@ -309,6 +312,14 @@ class StayTimeRequest(BaseModel):
     feeAction: str = Field(default="none", pattern="^(none|charge|waive)$")
     feeAmount: float | None = Field(default=None, ge=0.0)
     reason: str = Field(default="", max_length=300)
+
+
+class QrRequestDecision(BaseModel):
+    decision: str = Field(pattern="^(approve|decline)$")
+    waiveFee: bool = False
+    overrideAmount: float | None = Field(default=None, ge=0.0)
+    targetRoomNumber: str = Field(default="", max_length=32)
+    staffNotes: str = Field(default="", max_length=500)
 
 
 class AssignRoomRequest(BaseModel):
@@ -875,6 +886,489 @@ async def configure_early_late_request(
         "feeAction": body.feeAction,
         "feePosted": fee_posted,
         "balance": folio_res["balance"] if folio_res else float(fd["balance"] or 0),
+    }
+
+
+@app.get("/api/v1/front-desk/qr-requests")
+async def list_front_desk_qr_requests(
+    property_id: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    ctx: TenantContext = Depends(require_permission("operations:front_desk")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """List guest self-service QR stay requests (extensions, early C/I, late C/O, upgrades, express C/O)."""
+    await ensure_phase22_r3_qr_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, reservation_code, guest_name, room_number, source, request_type,
+                       requested_check_out, delta_nights, requested_time, target_room_type,
+                       target_room_number, quoted_amount, currency, guest_notes, status,
+                       fee_waived, reviewed_by, reviewed_at, staff_notes, created_at
+                FROM ops.stay_qr_requests
+                WHERE organization_id = :org AND property_id = :pid
+                ORDER BY CASE status WHEN 'pending' THEN 1 ELSE 2 END, created_at DESC
+                LIMIT 100
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id},
+        )
+    ).mappings().all()
+
+    st_q = (status_filter or "").strip().lower()
+    items = []
+    for r in rows:
+        if st_q and st_q != "all" and r["status"] != st_q:
+            continue
+        items.append(
+            {
+                "id": str(r["id"]),
+                "reservationCode": r["reservation_code"],
+                "guestName": r["guest_name"],
+                "roomNumber": r["room_number"],
+                "source": r["source"],
+                "requestType": r["request_type"],
+                "requestedCheckOut": r["requested_check_out"].isoformat() if r["requested_check_out"] else None,
+                "deltaNights": int(r["delta_nights"] or 0),
+                "requestedTime": r["requested_time"] or "",
+                "targetRoomType": r["target_room_type"] or "",
+                "targetRoomNumber": r["target_room_number"] or "",
+                "quotedAmount": float(r["quoted_amount"] or 0),
+                "currency": r["currency"] or "USD",
+                "guestNotes": r["guest_notes"] or "",
+                "status": r["status"],
+                "feeWaived": bool(r["fee_waived"]),
+                "reviewedBy": r["reviewed_by"] or "",
+                "reviewedAt": r["reviewed_at"].isoformat() if r["reviewed_at"] else None,
+                "staffNotes": r["staff_notes"] or "",
+                "createdAt": r["created_at"].isoformat() if r["created_at"] else None,
+            }
+        )
+    return items
+
+
+@app.post("/api/v1/front-desk/qr-requests/{req_id}/decide")
+async def decide_front_desk_qr_request(
+    req_id: str,
+    body: QrRequestDecision,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("operations:front_desk")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Approve & atomically execute (or Decline) a guest self-service QR request."""
+    await ensure_phase16_r1_schema(session)
+    await ensure_phase17_r2_schema(session)
+    await ensure_phase21_r3_schema(session)
+    await ensure_phase22_r3_qr_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+
+    req_row = (
+        await session.execute(
+            text(
+                """
+                SELECT * FROM ops.stay_qr_requests
+                WHERE id = :rid AND organization_id = :org
+                FOR UPDATE
+                """
+            ),
+            {"rid": req_id, "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not req_row:
+        raise HTTPException(status_code=404, detail="Guest QR request not found")
+    if req_row["status"] != "pending":
+        raise HTTPException(status_code=409, detail=f"Request is already '{req_row['status']}'.")
+
+    res_code = req_row["reservation_code"]
+    prop_id = str(req_row["property_id"])
+    reviewer = ctx.full_name or ctx.email
+
+    if body.decision == "decline":
+        await session.execute(
+            text(
+                """
+                UPDATE ops.stay_qr_requests
+                SET status = 'declined', reviewed_by = :by, reviewed_at = NOW(),
+                    staff_notes = :sn, updated_at = NOW()
+                WHERE id = :rid
+                """
+            ),
+            {"by": reviewer, "sn": body.staffNotes.strip() or "Declined by Front Desk", "rid": req_id},
+        )
+        await record_stay_event(
+            session,
+            org_id=ctx.organization_id,
+            prop_id=prop_id,
+            reservation_code=res_code,
+            event_type="guest_qr_declined",
+            room_number=req_row["room_number"] or "",
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_name=ctx.full_name,
+            actor_role=ctx.role,
+            notes=body.staffNotes.strip() or f"Declined {req_row['request_type']}",
+        )
+        await record_audit_log(
+            session,
+            organization_id=ctx.organization_id,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_role=ctx.role,
+            property_id=prop_id,
+            action=f"frontdesk.qr_{req_row['request_type']}_declined",
+            entity_ref=res_code,
+            reason=body.staffNotes.strip(),
+            ip_address=_client_ip(request),
+        )
+        await session.commit()
+        return {"id": req_id, "status": "declined", "reservationCode": res_code}
+
+    # Approve & execute underlying R3 workflow atomically
+    res = (
+        await session.execute(
+            text(
+                """
+                SELECT id, guest_name, room_number, room_type, room_type_id,
+                       check_in_date, check_out_date, dates_full, nights, nightly_rate,
+                       tax_amount, total_amount, currency, channel, booking_status
+                FROM res.reservations
+                WHERE organization_id = :org AND code = :code
+                FOR UPDATE
+                """
+            ),
+            {"org": ctx.organization_id, "code": res_code},
+        )
+    ).mappings().first()
+    if not res:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+
+    policy = await load_property_stay_policy(session, ctx.organization_id, prop_id)
+    curr = res.get("currency") or policy["currencyCode"]
+    rtype = req_row["request_type"]
+    applied_charge = 0.0
+
+    if rtype == "stay_extension":
+        new_co = req_row["requested_check_out"]
+        ci: date = res["check_in_date"]
+        old_co: date = res["check_out_date"]
+        if not new_co or new_co <= ci:
+            raise HTTPException(status_code=422, detail="Invalid requested check-out date")
+        if new_co > old_co and res["room_number"]:
+            await validate_unit_and_hierarchy_availability(
+                session, prop_id, res["room_number"], ci, new_co, exclude_reservation_id=str(res["id"])
+            )
+        old_nights = int(res["nights"] or (old_co - ci).days or 1)
+        new_nights = (new_co - ci).days
+        rate_used = (
+            Decimal(str(body.overrideAmount))
+            if body.overrideAmount is not None
+            else Decimal(str(res["nightly_rate"] or 0))
+        )
+        fin = compute_extension_financials(
+            old_nights=old_nights,
+            new_nights=new_nights,
+            effective_rate=rate_used,
+            tax_rate_pct=policy["taxRatePct"],
+            tax_mode=policy["taxMode"],
+        )
+        dates_short = f"{ci.strftime('%b %d')} – {new_co.strftime('%d')}"
+        dates_full = f"{ci.strftime('%b %d')} – {new_co.strftime('%b %d')}"
+        await session.execute(
+            text(
+                """
+                UPDATE res.reservations
+                SET nights = :n, check_out_date = :co, dates_short = :ds, dates_full = :df,
+                    tax_amount = GREATEST(0, COALESCE(tax_amount, 0) + :tdelta)
+                WHERE id = :id
+                """
+            ),
+            {
+                "n": new_nights,
+                "co": new_co,
+                "ds": dates_short,
+                "df": dates_full,
+                "tdelta": Decimal(0) if body.waiveFee else fin["roomTaxDelta"],
+                "id": str(res["id"]),
+            },
+        )
+        ch_lbl = res.get("channel") or "Direct"
+        await session.execute(
+            text(
+                "UPDATE ops.front_desk_items SET meta = :meta, eta_or_time = :eta "
+                "WHERE organization_id = :org AND code = :code"
+            ),
+            {
+                "meta": f"{ch_lbl} · {new_nights} Night{'s' if new_nights != 1 else ''}",
+                "eta": new_co.strftime("%b %d") if res["booking_status"] == "Checked In" else ci.strftime("%b %d"),
+                "org": ctx.organization_id,
+                "code": res_code,
+            },
+        )
+        await session.execute(
+            text("UPDATE bil.folios SET stay_dates = :sd WHERE organization_id = :org AND reservation_id = :code"),
+            {"sd": dates_full, "org": ctx.organization_id, "code": res_code},
+        )
+        if not body.waiveFee and fin["roomGrossDelta"] != 0.0:
+            applied_charge = fin["roomGrossDelta"]
+            await post_stay_folio_adjustment(
+                session,
+                org_id=ctx.organization_id,
+                prop_id=prop_id,
+                reservation_code=res_code,
+                guest_name=res["guest_name"],
+                room_label=res["room_number"] or "TBD",
+                stay_dates=dates_full,
+                currency=curr,
+                label=f"QR Stay Extension (+{fin['deltaNights']} Night(s) → {new_co.isoformat()})",
+                category="room" if fin["deltaNights"] > 0 else "room_adjustment",
+                gross_amount=applied_charge,
+                tax_amount=fin["roomTaxDelta"],
+                posted_by=ctx.email,
+            )
+        await record_stay_event(
+            session,
+            org_id=ctx.organization_id,
+            prop_id=prop_id,
+            reservation_code=res_code,
+            event_type="stay_extended",
+            room_number=res["room_number"] or "",
+            previous_co_date=old_co,
+            new_co_date=new_co,
+            rate_delta=applied_charge,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_name=ctx.full_name,
+            actor_role=ctx.role,
+            notes=f"Approved Guest QR extension ({old_co.isoformat()} → {new_co.isoformat()})",
+        )
+
+    elif rtype in ("early_checkin", "late_checkout"):
+        tm = req_row["requested_time"] or ("11:00" if rtype == "early_checkin" else "15:00")
+        if not body.waiveFee:
+            raw_amt = (
+                Decimal(str(body.overrideAmount))
+                if body.overrideAmount is not None
+                else Decimal(str(req_row["quoted_amount"] or 0))
+            )
+            # quoted_amount is already gross; if overrideAmount supplied, compute tax cleanly
+            if body.overrideAmount is not None:
+                _, f_tax, f_gross = compute_tax_breakdown(raw_amt, policy["taxRatePct"], policy["taxMode"])
+                applied_charge = float(f_gross)
+            else:
+                _, f_tax, f_gross = compute_tax_breakdown(raw_amt, policy["taxRatePct"], "inclusive")
+                applied_charge = float(raw_amt)
+            if applied_charge > 0:
+                await post_stay_folio_adjustment(
+                    session,
+                    org_id=ctx.organization_id,
+                    prop_id=prop_id,
+                    reservation_code=res_code,
+                    guest_name=res["guest_name"],
+                    room_label=res["room_number"] or "TBD",
+                    stay_dates=res.get("dates_full") or "",
+                    currency=curr,
+                    label=f"QR {'Early Check-In' if rtype == 'early_checkin' else 'Late Check-Out'} Fee ({tm})",
+                    category="fee",
+                    gross_amount=applied_charge,
+                    tax_amount=f_tax,
+                    posted_by=ctx.email,
+                )
+        col_prefix = "early_checkin" if rtype == "early_checkin" else "late_checkout"
+        eta_lbl = f"{'Early' if rtype == 'early_checkin' else 'Late'} {tm}"
+        await session.execute(
+            text(
+                f"UPDATE res.reservations SET {col_prefix}_approved = TRUE, {col_prefix}_time = :tm, "
+                f"{col_prefix}_fee = GREATEST({col_prefix}_fee, :fee) WHERE organization_id = :org AND code = :code"
+            ),
+            {"tm": tm, "fee": applied_charge, "org": ctx.organization_id, "code": res_code},
+        )
+        await session.execute(
+            text(
+                f"UPDATE ops.front_desk_items SET {col_prefix}_approved = TRUE, {col_prefix}_time = :tm, "
+                f"{col_prefix}_fee = GREATEST({col_prefix}_fee, :fee), eta_or_time = :eta "
+                "WHERE organization_id = :org AND code = :code"
+            ),
+            {"tm": tm, "fee": applied_charge, "eta": eta_lbl, "org": ctx.organization_id, "code": res_code},
+        )
+        if rtype == "early_checkin" and res["room_number"]:
+            await session.execute(
+                text(
+                    "UPDATE ops.housekeeping_tasks SET priority = 'Urgent', subtitle = :sub "
+                    "WHERE organization_id = :org AND property_id = :pid AND room = :rm AND status <> 'Inspected'"
+                ),
+                {
+                    "sub": f"Rush Turn — Guest QR Early C/I approved at {tm} ({res_code})",
+                    "org": ctx.organization_id,
+                    "pid": prop_id,
+                    "rm": res["room_number"],
+                },
+            )
+        await record_stay_event(
+            session,
+            org_id=ctx.organization_id,
+            prop_id=prop_id,
+            reservation_code=res_code,
+            event_type=f"{col_prefix}_fee_posted" if applied_charge > 0 else f"{col_prefix}_approved",
+            room_number=res["room_number"] or "",
+            fee_amount=applied_charge,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_name=ctx.full_name,
+            actor_role=ctx.role,
+            notes=f"Approved Guest QR {col_prefix.replace('_', ' ')} at {tm}" + (" (Fee waived)" if body.waiveFee else ""),
+        )
+
+    elif rtype == "room_change" and body.targetRoomNumber.strip():
+        new_rm_num = body.targetRoomNumber.strip()
+        old_rm_num = res["room_number"]
+        tgt = (
+            await session.execute(
+                text(
+                    """
+                    SELECT r.id, r.room_number, r.room_type, r.room_type_id, r.housekeeping,
+                           r.occupancy, r.operational_status, r.base_rate_override, COALESCE(rt.base_rate, 0) AS rt_rate
+                    FROM prop.rooms r LEFT JOIN prop.room_types rt ON rt.id = r.room_type_id
+                    WHERE r.organization_id = :org AND r.property_id = :pid AND (r.room_number = :rn OR r.room_key = :rn) AND r.is_active = TRUE
+                    """
+                ),
+                {"org": ctx.organization_id, "pid": prop_id, "rn": new_rm_num},
+            )
+        ).mappings().first()
+        if not tgt:
+            raise HTTPException(status_code=404, detail=f"Room '{new_rm_num}' not found")
+        await validate_unit_and_hierarchy_availability(
+            session, prop_id, tgt["room_number"], res["check_in_date"], res["check_out_date"], exclude_reservation_id=str(res["id"])
+        )
+        tgt_rate = (
+            Decimal(str(body.overrideAmount))
+            if body.overrideAmount is not None
+            else (
+                Decimal(str(tgt["base_rate_override"]))
+                if tgt.get("base_rate_override") is not None
+                else Decimal(str(tgt.get("rt_rate") or res["nightly_rate"] or 0))
+            )
+        )
+        mv = compute_room_move_financials(
+            old_nightly_rate=float(res["nightly_rate"] or 0),
+            target_room_rate=tgt_rate,
+            check_in_date=res["check_in_date"],
+            check_out_date=res["check_out_date"],
+            strategy="keep_original" if body.waiveFee else "use_target_rate",
+            tax_rate_pct=policy["taxRatePct"],
+            tax_mode=policy["taxMode"],
+        )
+        await session.execute(
+            text(
+                "UPDATE res.reservations SET room_number = :rm, room_type = :rt, room_type_id = :rtid, "
+                "nightly_rate = :nrate, room_move_count = COALESCE(room_move_count, 0) + 1 WHERE id = :id"
+            ),
+            {
+                "rm": tgt["room_number"],
+                "rt": tgt["room_type"],
+                "rtid": str(tgt["room_type_id"]) if tgt["room_type_id"] else None,
+                "nrate": mv["newNightlyRate"],
+                "id": str(res["id"]),
+            },
+        )
+        await session.execute(
+            text("UPDATE ops.front_desk_items SET room = :rm, room_type = :rt WHERE organization_id = :org AND code = :code"),
+            {"rm": tgt["room_number"], "rt": tgt["room_type"], "org": ctx.organization_id, "code": res_code},
+        )
+        if mv["grossDelta"] != 0.0:
+            applied_charge = mv["grossDelta"]
+            await post_stay_folio_adjustment(
+                session,
+                org_id=ctx.organization_id,
+                prop_id=prop_id,
+                reservation_code=res_code,
+                guest_name=res["guest_name"],
+                room_label=tgt["room_number"],
+                stay_dates=res.get("dates_full") or "",
+                currency=curr,
+                label=f"QR Room Upgrade ({old_rm_num} → {tgt['room_number']})",
+                category="room" if applied_charge > 0 else "room_adjustment",
+                gross_amount=applied_charge,
+                tax_amount=mv["taxDelta"],
+                posted_by=ctx.email,
+            )
+        if res["booking_status"] == "Checked In":
+            await session.execute(
+                text(
+                    "UPDATE prop.rooms SET occupancy = 'Available', housekeeping = 'Dirty', operational_status = 'Dirty', occupant_or_note = '' "
+                    "WHERE property_id = :pid AND room_number = :old_rm"
+                ),
+                {"pid": prop_id, "old_rm": old_rm_num},
+            )
+            await session.execute(
+                text(
+                    "UPDATE prop.rooms SET occupancy = 'Occupied', operational_status = 'Occupied', occupant_or_note = :gn "
+                    "WHERE id = :rid"
+                ),
+                {"gn": res["guest_name"], "rid": str(tgt["id"])},
+            )
+        await record_stay_event(
+            session,
+            org_id=ctx.organization_id,
+            prop_id=prop_id,
+            reservation_code=res_code,
+            event_type="room_moved",
+            room_number=tgt["room_number"],
+            previous_room=old_rm_num,
+            rate_delta=applied_charge,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_name=ctx.full_name,
+            actor_role=ctx.role,
+            notes=f"Approved Guest QR room change ({old_rm_num} → {tgt['room_number']})",
+        )
+
+    await session.execute(
+        text(
+            """
+            UPDATE ops.stay_qr_requests
+            SET status = 'approved',
+                fee_waived = :waived,
+                target_room_number = CASE WHEN :trm <> '' THEN :trm ELSE target_room_number END,
+                reviewed_by = :by,
+                reviewed_at = NOW(),
+                staff_notes = :sn,
+                updated_at = NOW()
+            WHERE id = :rid
+            """
+        ),
+        {
+            "waived": body.waiveFee,
+            "trm": body.targetRoomNumber.strip(),
+            "by": reviewer,
+            "sn": body.staffNotes.strip() or ("Approved (Complimentary)" if body.waiveFee else "Approved & applied"),
+            "rid": req_id,
+        },
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action=f"frontdesk.qr_{rtype}_approved",
+        entity_ref=res_code,
+        metadata={"requestId": req_id, "appliedCharge": applied_charge, "feeWaived": body.waiveFee},
+        reason=body.staffNotes.strip(),
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {
+        "id": req_id,
+        "status": "approved",
+        "reservationCode": res_code,
+        "requestType": rtype,
+        "appliedCharge": applied_charge,
+        "feeWaived": body.waiveFee,
     }
 
 

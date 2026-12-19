@@ -33,6 +33,7 @@ sys.path.insert(0, str(ROOT / "packages" / "vorvik-shared"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from vorvik_shared.phase21_r3_schema import PHASE21_R3_DDL
+from vorvik_shared.phase22_r3_qr_schema import PHASE22_R3_QR_DDL
 from vorvik_shared.security import create_access_token
 from vorvik_shared.stay_folio_sync import (
     compute_early_checkin_quote,
@@ -65,6 +66,7 @@ class SharedR3State(r6_mod.SharedR6State):
     def __init__(self):
         super().__init__()
         self.stay_events: list[dict] = []
+        self.stay_qr_requests: list[dict] = []
         self.folios: list[dict] = []
         self.folio_items: list[dict] = []
         self.payments: list[dict] = []
@@ -88,6 +90,11 @@ class SharedR3State(r6_mod.SharedR6State):
                 "late_checkout_fee_type": "percent_nightly",
                 "late_checkout_fee_value": Decimal("50.00"),
                 "late_checkout_cutoff_time": "14:00",
+                "city": "Galle",
+                "country": "Sri Lanka",
+                "google_review_url": "",
+                "map_url": "",
+                "returning_promo_code": "WELCOME10",
                 "is_active": True,
             }
         )
@@ -211,6 +218,9 @@ class SharedR3State(r6_mod.SharedR6State):
                 "late_checkout_time": "",
                 "late_checkout_fee": Decimal("0.00"),
                 "room_move_count": 0,
+                "checkin_token": "",
+                "pre_checkin_completed": False,
+                "checked_in_at": datetime.now(timezone.utc),
             }
         )
         self.front_desk_items.append(
@@ -300,13 +310,136 @@ class StatefulR3Session(r6_mod.StatefulR6Session):
         # Schema readiness probes
         if (
             "to_regclass('ops.stay_events')" in sql
+            or "to_regclass('ops.stay_qr_requests')" in sql
             or "table_name = 'properties'" in sql
+            or "table_name = 'checkin_token'" in sql
             or "table_name = 'room_blocks'" in sql
             or "table_name = 'room_status_history'" in sql
             or "to_regclass('ops.maintenance_logs')" in sql
             or "SELECT set_config(" in sql
         ):
             return _FakeR3Result([{"ready": True, "exists": True}])
+
+        # Public QR endpoints: lookup property by slug
+        if "FROM prop.properties WHERE slug = :slug" in sql:
+            rows = [pr for pr in st.properties if pr["slug"] == p["slug"]]
+            return _FakeR3Result(rows[:1])
+
+        # Public QR endpoints: lookup reservation by checkin_token (joined with property)
+        if "FROM res.reservations r JOIN prop.properties p ON p.id = r.property_id WHERE r.checkin_token = :tok" in sql:
+            r = next((res for res in st.reservations if res.get("checkin_token") == p["tok"]), None)
+            if not r:
+                return _FakeR3Result([])
+            pr = next((prop for prop in st.properties if prop["id"] == r["property_id"]), st.properties[0])
+            return _FakeR3Result(
+                [
+                    {
+                        **r,
+                        "property_slug": pr["slug"],
+                        "property_name": pr["name"],
+                        "city": pr.get("city", ""),
+                        "country": pr.get("country", ""),
+                        "currency_code": pr["currency_code"],
+                        "timezone": pr["timezone"],
+                        "tax_mode": pr["tax_mode"],
+                        "tax_rate_pct": pr["tax_rate_pct"],
+                        "check_in_time": pr["check_in_time"],
+                        "check_out_time": pr["check_out_time"],
+                        "late_checkout_cutoff_time": pr["late_checkout_cutoff_time"],
+                        "early_checkin_fee_type": pr["early_checkin_fee_type"],
+                        "early_checkin_fee_value": pr["early_checkin_fee_value"],
+                        "late_checkout_fee_type": pr["late_checkout_fee_type"],
+                        "late_checkout_fee_value": pr["late_checkout_fee_value"],
+                        "google_review_url": pr.get("google_review_url", ""),
+                        "map_url": pr.get("map_url", ""),
+                        "returning_promo_code": pr.get("returning_promo_code", ""),
+                    }
+                ]
+            )
+
+        # Public Room QR verify active stay
+        if "booking_status = 'Checked In'" in sql and "FROM res.reservations" in sql:
+            rm_norm = p["rm"]
+            rows = [
+                r
+                for r in st.reservations
+                if r["organization_id"] == p["org"]
+                and r["property_id"] == p["pid"]
+                and r["booking_status"] == "Checked In"
+                and r["room_number"].lower() == rm_norm
+            ]
+            return _FakeR3Result(rows[:1])
+
+        # Room types list / lookup
+        if "FROM prop.room_types WHERE organization_id = :org AND property_id = :pid" in sql:
+            rows = [t for t in st.room_types if t["organization_id"] == p["org"] and t["property_id"] == p["pid"]]
+            if "AND name = :nm" in sql:
+                rows = [t for t in rows if t["name"] == p["nm"]]
+            return _FakeR3Result(rows)
+
+        # Stay QR requests CRUD
+        if sql.startswith("INSERT INTO ops.stay_qr_requests"):
+            now = datetime.now(timezone.utc)
+            st.stay_qr_requests.append(
+                {
+                    "id": p["id"],
+                    "organization_id": p["org"],
+                    "property_id": p["pid"],
+                    "reservation_code": p["rcode"],
+                    "guest_name": p["gn"],
+                    "room_number": p["rm"],
+                    "source": p["src"],
+                    "request_type": p["rtype"],
+                    "requested_check_out": p["rco"],
+                    "delta_nights": p["dn"],
+                    "requested_time": p["rtm"],
+                    "target_room_type": p["trt"],
+                    "target_room_number": "",
+                    "quoted_amount": p["qamt"],
+                    "currency": p["cur"],
+                    "guest_notes": p["notes"],
+                    "status": "pending",
+                    "fee_waived": False,
+                    "reviewed_by": "",
+                    "reviewed_at": None,
+                    "staff_notes": "",
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            )
+            return _FakeR3Result([], rowcount=1)
+
+        if "FROM ops.stay_qr_requests WHERE organization_id = :org AND property_id = :pid" in sql:
+            rows = [q for q in st.stay_qr_requests if q["organization_id"] == p["org"] and q["property_id"] == p["pid"]]
+            rows.sort(key=lambda x: (0 if x["status"] == "pending" else 1, -st.stay_qr_requests.index(x)))
+            return _FakeR3Result(rows)
+
+        if "FROM ops.stay_qr_requests WHERE organization_id = :org AND reservation_code = :code" in sql:
+            rows = [q for q in st.stay_qr_requests if q["organization_id"] == p["org"] and q["reservation_code"] == p["code"]]
+            rows.sort(key=lambda x: (x["created_at"], st.stay_qr_requests.index(x)), reverse=True)
+            return _FakeR3Result(rows)
+
+        if "FROM ops.stay_qr_requests WHERE id = :rid AND organization_id = :org" in sql:
+            rows = [q for q in st.stay_qr_requests if q["id"] == p["rid"] and q["organization_id"] == p["org"]]
+            return _FakeR3Result(rows[:1])
+
+        if sql.startswith("UPDATE ops.stay_qr_requests SET"):
+            for q in st.stay_qr_requests:
+                if q["id"] == p["rid"]:
+                    if "status = 'declined'" in sql:
+                        q["status"] = "declined"
+                        q["reviewed_by"] = p["by"]
+                        q["reviewed_at"] = datetime.now(timezone.utc)
+                        q["staff_notes"] = p["sn"]
+                    elif "status = 'approved'" in sql:
+                        q["status"] = "approved"
+                        q["fee_waived"] = p["waived"]
+                        if p.get("trm"):
+                            q["target_room_number"] = p["trm"]
+                        q["reviewed_by"] = p["by"]
+                        q["reviewed_at"] = datetime.now(timezone.utc)
+                        q["staff_notes"] = p["sn"]
+            return _FakeR3Result([], rowcount=1)
 
         if sql.startswith("INSERT INTO iam.audit_logs") or sql.startswith("INSERT INTO ops.outbox_events"):
             return _FakeR3Result([], rowcount=1)
@@ -428,7 +561,8 @@ class StatefulR3Session(r6_mod.StatefulR6Session):
             if not rm:
                 return _FakeR3Result([])
             rt = next((t for t in st.room_types if t["id"] == rm["room_type_id"]), None)
-            return _FakeR3Result([{**rm, "type_base_rate": rt["base_rate"] if rt else Decimal("0")}])
+            rate_val = rt["base_rate"] if rt else Decimal("0")
+            return _FakeR3Result([{**rm, "type_base_rate": rate_val, "rt_rate": rate_val}])
 
         # Single reservation lookup (stay-summary, move-room, extend-stay)
         if "FROM res.reservations r WHERE r.organization_id = :org AND r.code = :code" in sql or (
@@ -475,7 +609,7 @@ class StatefulR3Session(r6_mod.StatefulR6Session):
                 and r["check_in_date"] < co
                 and r["check_out_date"] > ci
             ]
-            return _FakeR3Result(conflicts)
+            return _FakeR3Result([{"code": r["code"]} for r in conflicts])
 
         # Stay Events
         if sql.startswith("INSERT INTO ops.stay_events"):
@@ -594,9 +728,9 @@ class StatefulR3Session(r6_mod.StatefulR6Session):
                         f["late_checkout_fee"] = max(Decimal(str(f["late_checkout_fee"])), Decimal(str(p["fee"])))
                         if "eta" in p:
                             f["eta_or_time"] = p["eta"]
-                    if "room = :new_rm" in sql:
-                        f["room"] = p["new_rm"]
-                        f["room_type"] = p["new_rt"]
+                    if "room = :new_rm" in sql or "room = :rm" in sql:
+                        f["room"] = p.get("new_rm") or p.get("rm")
+                        f["room_type"] = p.get("new_rt") or p.get("rt")
                     if "meta = :meta" in sql:
                         f["meta"] = p["meta"]
                         f["eta_or_time"] = p["eta"]
@@ -609,6 +743,8 @@ class StatefulR3Session(r6_mod.StatefulR6Session):
                     r["organization_id"] == (p.get("org") or p.get("org_id"))
                     and r["code"] == (p.get("code") or p.get("rcode"))
                 ):
+                    if "checkin_token = :tok" in sql:
+                        r["checkin_token"] = p["tok"]
                     if "booking_status = 'Checked In'" in sql:
                         r["booking_status"] = "Checked In"
                         r["overview_status"] = "Checked In"
@@ -620,13 +756,13 @@ class StatefulR3Session(r6_mod.StatefulR6Session):
                         r["check_out_date"] = p["co"]
                         r["dates_short"] = p["ds"]
                         r["dates_full"] = p["df"]
-                        r["tax_amount"] = max(Decimal("0"), r["tax_amount"] + p["tax_delta"])
-                    if "room_number = :new_rm" in sql:
-                        r["room_number"] = p["new_rm"]
-                        r["room_type"] = p["new_rt"]
-                        r["room_type_id"] = p["new_rt_id"]
-                        r["nightly_rate"] = p["nrate"]
-                        r["tax_amount"] = max(Decimal("0"), r["tax_amount"] + p["tdelta"])
+                        r["tax_amount"] = max(Decimal("0"), r["tax_amount"] + Decimal(str(p.get("tax_delta", p.get("tdelta", 0)))))
+                    if "room_number = :new_rm" in sql or "room_number = :rm" in sql:
+                        r["room_number"] = p.get("new_rm") or p.get("rm")
+                        r["room_type"] = p.get("new_rt") or p.get("rt")
+                        r["room_type_id"] = p.get("new_rt_id") or p.get("rtid")
+                        r["nightly_rate"] = Decimal(str(p["nrate"]))
+                        r["tax_amount"] = max(Decimal("0"), r["tax_amount"] + Decimal(str(p.get("tdelta", 0))))
                         r["room_move_count"] = r.get("room_move_count", 0) + 1
                     if "total_amount = :tot" in sql:
                         r["total_amount"] = p["tot"]
@@ -728,9 +864,10 @@ def _make_apps(state: SharedR3State, ops_mod, res_mod):
     return ops_mod.app, res_mod.app
 
 
-def _req(apps: tuple[FastAPI, FastAPI], method: str, url: str, token: str, **kwargs) -> httpx.Response:
+def _req(apps: tuple[FastAPI, FastAPI], method: str, url: str, token: str | None, **kwargs) -> httpx.Response:
     ops_app, res_app = apps
-    target_app = res_app if url.startswith("/api/v1/reservations") else ops_app
+    target_app = res_app if url.startswith(("/api/v1/reservations", "/api/v1/public/stay")) else ops_app
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
 
     async def _do():
         transport = httpx.ASGITransport(app=target_app)
@@ -738,7 +875,7 @@ def _req(apps: tuple[FastAPI, FastAPI], method: str, url: str, token: str, **kwa
             return await client.request(
                 method,
                 url,
-                headers={"Authorization": f"Bearer {token}"},
+                headers=headers,
                 **kwargs,
             )
 
@@ -916,3 +1053,99 @@ def test_r3_city_ledger_checkout_and_tenant_isolation(monkeypatch):
     assert _req(app, "POST", "/api/v1/front-desk/RES-CL/check-in", rec, json={"guestIdType": "passport", "guestIdNumber": "A12"}).status_code == 200
     r_cl = _req(app, "POST", "/api/v1/front-desk/RES-CL/check-out", rec, json={"allowUnsettled": True, "reason": "Corporate Direct Bill INV-99"})
     assert r_cl.status_code == 200 and r_cl.json()["remainingBalance"] == 110.0
+
+
+def test_r3_guest_qr_extensions_upgrades_late_co_and_approvals(monkeypatch):
+    _install_prom_stub(monkeypatch)
+    assert "ops.stay_qr_requests" in "\n".join(PHASE22_R3_QR_DDL)
+
+    # Verify reversible Alembic 20261219_05 migration
+    executed: list[str] = []
+    monkeypatch.setitem(sys.modules, "alembic", SimpleNamespace(op=SimpleNamespace(execute=lambda s: executed.append(str(s)))))
+    mig5 = _load_service("mig_r3_qr_test", "migrations/versions/20261219_05_r3_guest_qr_requests.py")
+    assert mig5.revision == "20261219_05" and mig5.down_revision == "20261219_04"
+    mig5.upgrade()
+    assert len(executed) == len(PHASE22_R3_QR_DDL)
+    executed.clear()
+    mig5.downgrade()
+    assert any("DROP TABLE IF EXISTS ops.stay_qr_requests" in s for s in executed)
+
+    ops_mod = _load_service("ops_main_r3", "services/operations-service/app/main.py")
+    res_mod = _load_service("res_main_r3", "services/reservation-service/app/main.py")
+
+    st = SharedR3State()
+    today = date.today()
+    st.seed_stay("RES-QR1", "102", "Standard Queen", today, nights=2, rate=100.0)
+    st.rooms[2]["housekeeping"] = "Inspected"
+    st.rooms[2]["operational_status"] = "Available"
+    # Seed a later booking on Room 102 starting on day 5 to test live QR availability conflict checks
+    st.reservations.append(
+        {
+            "id": str(uuid4()), "organization_id": ORG_A, "property_id": PROP_A,
+            "code": "RES-COLLIDE", "guest_name": "Other Guest", "email": "o@x.lk", "phone": "",
+            "room_number": "102", "room_type": "Standard Queen", "room_type_id": st.rt_std_id,
+            "check_in_date": today + timedelta(days=4), "check_out_date": today + timedelta(days=6),
+            "nights": 2, "nightly_rate": Decimal("100"), "tax_amount": Decimal("20"),
+            "total_amount": Decimal("220"), "paid_amount": Decimal("0"), "currency": "USD",
+            "booking_status": "Confirmed", "overview_status": "Confirmed", "payment_status": "Pending",
+        }
+    )
+
+    app = _make_apps(st, ops_mod, res_mod)
+    rec = _tok("Receptionist")
+
+    # 1. Check in RES-QR1 so In-Room QR + Express C/O unlock
+    assert _req(app, "POST", "/api/v1/front-desk/RES-QR1/check-in", rec, json={"guestIdType": "passport", "guestIdNumber": "Q8821"}).status_code == 200
+
+    # 2. Mint Guest Stay Pass QR token AND verify via In-Room Tabletop QR (wrong last name -> 403, real last name -> 200)
+    r_link = _req(app, "POST", "/api/v1/reservations/RES-QR1/checkin-link", rec)
+    assert r_link.status_code == 200
+    tok = r_link.json()["checkinToken"]
+    assert _req(app, "POST", "/api/v1/public/stay/room/thalsewana/102/verify", None, json={"guestLastName": "WrongName"}).status_code == 403
+    r_ver = _req(app, "POST", "/api/v1/public/stay/room/thalsewana/102/verify", None, json={"guestLastName": "Perera"})
+    assert r_ver.status_code == 200 and r_ver.json()["stayToken"] == tok
+
+    # 3. Live Extension Quote via QR: day 4 -> available (+2 nt, +$220 incl tax); day 5 -> unavailable (overlaps RES-COLLIDE)
+    q_ok = _req(app, "GET", f"/api/v1/public/stay/{tok}/quote-extension?new_check_out={(today + timedelta(days=4)).isoformat()}", None).json()
+    assert q_ok["available"] is True and q_ok["deltaNights"] == 2 and q_ok["roomGrossDelta"] == 220.0
+    q_bad = _req(app, "GET", f"/api/v1/public/stay/{tok}/quote-extension?new_check_out={(today + timedelta(days=5)).isoformat()}", None).json()
+    assert q_bad["available"] is False and "RES-COLLIDE" in q_bad["conflictReason"]
+
+    # Conflict stay extension POST fails cleanly with 409
+    assert _req(app, "POST", f"/api/v1/public/stay/{tok}/request", None, json={"requestType": "stay_extension", "newCheckOutDate": (today + timedelta(days=5)).isoformat()}).status_code == 409
+
+    # 4. Guest submits 3 self-service requests via QR: Stay Extension (+2 nt), Late Check-Out (16:00), Room Upgrade (Lighthouse Villa)
+    req_ext = _req(app, "POST", f"/api/v1/public/stay/{tok}/request", None, json={"requestType": "stay_extension", "newCheckOutDate": (today + timedelta(days=4)).isoformat(), "notes": "Delayed flight"})
+    assert req_ext.status_code == 201 and req_ext.json()["quotedAmount"] == 220.0
+
+    req_lco = _req(app, "POST", f"/api/v1/public/stay/{tok}/request", None, json={"requestType": "late_checkout", "requestedTime": "16:00"})
+    assert req_lco.status_code == 201 and req_lco.json()["quotedAmount"] == 110.0  # past 14:00 cutoff -> 1 full night + 10% tax
+
+    req_upg = _req(app, "POST", f"/api/v1/public/stay/{tok}/request", None, json={"requestType": "room_change", "targetRoomType": "Lighthouse Villa"})
+    assert req_upg.status_code == 201 and req_upg.json()["quotedAmount"] > 0
+
+    # 5. Front Desk sees all 3 pending QR requests & executes 1-click approvals/waivers
+    qr_queue = _req(app, "GET", "/api/v1/front-desk/qr-requests?status=pending", rec).json()
+    assert len(qr_queue) == 3
+
+    # Approve Stay Extension -> syncs nights=4 & folio +$220 -> $440 total
+    d_ext = _req(app, "POST", f"/api/v1/front-desk/qr-requests/{req_ext.json()['id']}/decide", rec, json={"decision": "approve"})
+    assert d_ext.status_code == 200 and d_ext.json()["appliedCharge"] == 220.0
+
+    # Approve Late Check-Out WITH Complimentary Fee Waiver -> late_checkout_approved=True, charge=0
+    d_lco = _req(app, "POST", f"/api/v1/front-desk/qr-requests/{req_lco.json()['id']}/decide", rec, json={"decision": "approve", "waiveFee": True})
+    assert d_lco.status_code == 200 and d_lco.json()["feeWaived"] is True and d_lco.json()["appliedCharge"] == 0.0
+
+    # Approve Room Upgrade into VILLA-1 -> moves guest & posts upgrade delta!
+    d_upg = _req(app, "POST", f"/api/v1/front-desk/qr-requests/{req_upg.json()['id']}/decide", rec, json={"decision": "approve", "targetRoomNumber": "VILLA-1"})
+    assert d_upg.status_code == 200 and d_upg.json()["appliedCharge"] == 880.0
+    assert st.rooms[2]["occupancy"] == "Occupied"  # VILLA-1 occupied
+
+    # Verify Guest Stay Portal shows updated dates, approved Late C/O, updated folio balance ($1320), & approved requests feed!
+    portal = _req(app, "GET", f"/api/v1/public/stay/{tok}", None).json()
+    assert portal["nights"] == 4
+    assert portal["roomNumber"] == "VILLA-1"
+    assert portal["lateCheckoutApproved"] is True and portal["lateCheckoutTime"] == "16:00"
+    assert portal["balanceAmount"] == 1320.0
+    assert all(r["status"] == "approved" for r in portal["requests"])
+

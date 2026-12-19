@@ -43,12 +43,17 @@ from vorvik_shared.phase12a_schema import ensure_phase12a_schema
 from vorvik_shared.phase16_r1_schema import ensure_phase16_r1_schema
 from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
 from vorvik_shared.phase21_r3_schema import ensure_phase21_r3_schema
+from vorvik_shared.phase22_r3_qr_schema import ensure_phase22_r3_qr_schema
 from vorvik_shared.pricing import PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 from vorvik_shared.stay_folio_sync import (
+    compute_early_checkin_quote,
     compute_extension_financials,
+    compute_late_checkout_quote,
     compute_room_move_financials,
+    compute_tax_breakdown,
     load_property_stay_policy,
+    local_hhmm_now,
     post_stay_folio_adjustment,
     record_stay_event,
     to_money,
@@ -3949,23 +3954,51 @@ async def public_submit_pre_checkin(
     }
 
 
+class PublicStayQrRequestCreate(BaseModel):
+    requestType: str = Field(pattern="^(stay_extension|early_checkin|late_checkout|room_change|express_checkout)$")
+    newCheckOutDate: date | None = None
+    requestedTime: str = Field(default="", max_length=10)
+    targetRoomType: str = Field(default="", max_length=80)
+    notes: str = Field(default="", max_length=500)
+    source: str = Field(default="stay_qr", pattern="^(stay_qr|room_qr)$")
+
+
+class PublicRoomStayVerifyRequest(BaseModel):
+    guestLastName: str = Field(min_length=2, max_length=100)
+
+
 @app.get("/api/v1/public/stay/{token}")
 async def public_get_stay_receipt_and_review(
     token: str,
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Public post-checkout digital stay receipt + 5-Star Google Review Booster + Returning Guest Promo."""
+    """Public Mews/Cloudbeds Guest Self-Service Stay Portal (Receipt + Live Folio + Extension/Time/Upgrade QR Actions)."""
     await ensure_phase7_schema(session)
+    await ensure_phase21_r3_schema(session)
+    await ensure_phase22_r3_qr_schema(session)
     row = (
         await session.execute(
             text(
                 """
-                SELECT r.code, r.guest_name, r.room_type, r.room_number,
-                       r.check_in_date, r.check_out_date, r.nights,
+                SELECT r.id, r.organization_id, r.property_id, r.code, r.guest_name, r.room_type, r.room_number,
+                       r.check_in_date, r.check_out_date, r.nights, COALESCE(r.nightly_rate, 0) AS nightly_rate,
                        COALESCE(NULLIF(r.total_amount, 0), r.nightly_rate * r.nights + r.tax_amount) AS total_amount,
-                       r.paid_amount, r.booking_status,
+                       COALESCE(r.paid_amount, 0) AS paid_amount, r.booking_status,
+                       COALESCE(r.pre_checkin_completed, FALSE) AS pre_checkin_completed,
+                       COALESCE(r.early_checkin_approved, FALSE) AS early_checkin_approved,
+                       COALESCE(r.early_checkin_time, '') AS early_checkin_time,
+                       COALESCE(r.late_checkout_approved, FALSE) AS late_checkout_approved,
+                       COALESCE(r.late_checkout_time, '') AS late_checkout_time,
                        p.slug AS property_slug, p.name AS property_name, p.city, p.country,
-                       p.currency_code, COALESCE(p.google_review_url, '') AS google_review_url,
+                       p.currency_code, p.timezone, p.tax_mode, COALESCE(p.tax_rate_pct, 0) AS tax_rate_pct,
+                       COALESCE(p.check_in_time, '15:00') AS check_in_time,
+                       COALESCE(p.check_out_time, '11:00') AS check_out_time,
+                       COALESCE(p.late_checkout_cutoff_time, '14:00') AS late_checkout_cutoff_time,
+                       COALESCE(p.early_checkin_fee_type, 'percent_nightly') AS early_checkin_fee_type,
+                       COALESCE(p.early_checkin_fee_value, 50) AS early_checkin_fee_value,
+                       COALESCE(p.late_checkout_fee_type, 'percent_nightly') AS late_checkout_fee_type,
+                       COALESCE(p.late_checkout_fee_value, 50) AS late_checkout_fee_value,
+                       COALESCE(p.google_review_url, '') AS google_review_url,
                        COALESCE(p.map_url, '') AS map_url,
                        COALESCE(p.returning_promo_code, '') AS returning_promo_code
                 FROM res.reservations r
@@ -3978,6 +4011,110 @@ async def public_get_stay_receipt_and_review(
     ).mappings().first()
     if not row:
         raise HTTPException(status_code=404, detail="Stay summary link not found")
+
+    org_id = str(row["organization_id"])
+    prop_id = str(row["property_id"])
+    await set_tenant_rls_context(session, org_id)
+
+    total_amt = round(float(row["total_amount"] or 0), 2)
+    paid_amt = round(float(row["paid_amount"] or 0), 2)
+    balance_amt = round(max(0.0, total_amt - paid_amt), 2)
+    nightly_rate = round(float(row["nightly_rate"] or 0), 2)
+
+    folio = (
+        await session.execute(
+            text(
+                """
+                SELECT id, balance_amount, total_amount
+                FROM bil.folios
+                WHERE organization_id = :org AND reservation_id = :code
+                LIMIT 1
+                """
+            ),
+            {"org": org_id, "code": row["code"]},
+        )
+    ).mappings().first()
+    folio_items = []
+    if folio:
+        total_amt = round(float(folio["total_amount"] or total_amt), 2)
+        balance_amt = round(float(folio["balance_amount"] or 0), 2)
+        fi_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT label, category, amount, charge_date
+                    FROM bil.folio_items
+                    WHERE organization_id = :org AND folio_id = :fid AND COALESCE(is_voided, FALSE) = FALSE
+                    ORDER BY created_at ASC
+                    """
+                ),
+                {"org": org_id, "fid": str(folio["id"])},
+            )
+        ).mappings().all()
+        folio_items = [
+            {
+                "label": i["label"],
+                "category": i.get("category") or "charge",
+                "amount": round(float(i["amount"] or 0), 2),
+                "chargeDate": i["charge_date"].isoformat() if i.get("charge_date") else None,
+            }
+            for i in fi_rows
+        ]
+
+    rt_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, name, category, base_rate
+                FROM prop.room_types
+                WHERE organization_id = :org AND property_id = :pid
+                ORDER BY base_rate ASC
+                """
+            ),
+            {"org": org_id, "pid": prop_id},
+        )
+    ).mappings().all()
+
+    qr_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, request_type, requested_check_out, delta_nights, requested_time,
+                       target_room_type, quoted_amount, currency, guest_notes, status,
+                       fee_waived, staff_notes, created_at
+                FROM ops.stay_qr_requests
+                WHERE organization_id = :org AND reservation_code = :code
+                ORDER BY created_at DESC
+                LIMIT 20
+                """
+            ),
+            {"org": org_id, "code": row["code"]},
+        )
+    ).mappings().all()
+
+    now_hhmm = local_hhmm_now(row["timezone"])
+    early_q = compute_early_checkin_quote(
+        standard_checkin_time=row["check_in_time"],
+        fee_type=row["early_checkin_fee_type"],
+        fee_value=row["early_checkin_fee_value"],
+        nightly_rate=nightly_rate,
+        check_in_date=row["check_in_date"],
+        arrival_hhmm=now_hhmm,
+        tax_rate_pct=row["tax_rate_pct"],
+        tax_mode=row["tax_mode"],
+    )
+    late_q = compute_late_checkout_quote(
+        standard_checkout_time=row["check_out_time"],
+        cutoff_time=row["late_checkout_cutoff_time"],
+        fee_type=row["late_checkout_fee_type"],
+        fee_value=row["late_checkout_fee_value"],
+        nightly_rate=nightly_rate,
+        check_out_date=row["check_out_date"],
+        departure_hhmm="15:00",
+        tax_rate_pct=row["tax_rate_pct"],
+        tax_mode=row["tax_mode"],
+    )
+
     return {
         "reservationCode": row["code"],
         "guestName": row["guest_name"],
@@ -3986,10 +4123,53 @@ async def public_get_stay_receipt_and_review(
         "checkInDate": row["check_in_date"].isoformat() if row["check_in_date"] else "",
         "checkOutDate": row["check_out_date"].isoformat() if row["check_out_date"] else "",
         "nights": int(row["nights"] or 1),
-        "totalAmount": round(float(row["total_amount"] or 0), 2),
-        "paidAmount": round(float(row["paid_amount"] or 0), 2),
+        "nightlyRate": nightly_rate,
+        "totalAmount": total_amt,
+        "paidAmount": paid_amt,
+        "balanceAmount": balance_amt,
         "currencyCode": row["currency_code"] or "USD",
+        "taxMode": row["tax_mode"] or "exclusive",
+        "taxRatePct": float(row["tax_rate_pct"] or 0),
         "bookingStatus": row["booking_status"],
+        "preCheckinCompleted": bool(row["pre_checkin_completed"]),
+        "earlyCheckinApproved": bool(row["early_checkin_approved"]),
+        "earlyCheckinTime": row["early_checkin_time"] or "",
+        "lateCheckoutApproved": bool(row["late_checkout_approved"]),
+        "lateCheckoutTime": row["late_checkout_time"] or "",
+        "checkInTime": row["check_in_time"] or "15:00",
+        "checkOutTime": row["check_out_time"] or "11:00",
+        "lateCheckoutCutoffTime": row["late_checkout_cutoff_time"] or "14:00",
+        "earlyCheckinQuote": early_q,
+        "lateCheckoutQuote": late_q,
+        "folioItems": folio_items,
+        "roomTypes": [
+            {
+                "id": str(rt["id"]),
+                "name": rt["name"],
+                "category": rt.get("category") or "standard_room",
+                "baseRate": round(float(rt["base_rate"] or 0), 2),
+                "nightlyDiff": round(float(rt["base_rate"] or 0) - nightly_rate, 2),
+            }
+            for rt in rt_rows
+        ],
+        "requests": [
+            {
+                "id": str(q["id"]),
+                "requestType": q["request_type"],
+                "requestedCheckOut": q["requested_check_out"].isoformat() if q["requested_check_out"] else None,
+                "deltaNights": int(q["delta_nights"] or 0),
+                "requestedTime": q["requested_time"] or "",
+                "targetRoomType": q["target_room_type"] or "",
+                "quotedAmount": round(float(q["quoted_amount"] or 0), 2),
+                "currency": q["currency"] or (row["currency_code"] or "USD"),
+                "guestNotes": q["guest_notes"] or "",
+                "status": q["status"],
+                "feeWaived": bool(q["fee_waived"]),
+                "staffNotes": q["staff_notes"] or "",
+                "createdAt": q["created_at"].isoformat() if q["created_at"] else None,
+            }
+            for q in qr_rows
+        ],
         "propertySlug": row["property_slug"],
         "propertyName": row["property_name"],
         "city": row["city"] or "",
@@ -3999,4 +4179,363 @@ async def public_get_stay_receipt_and_review(
         "returningPromoCode": row["returning_promo_code"] or "",
         "rebookUrl": f"https://vorwik.com/book/{row['property_slug']}"
         + (f"?promo={row['returning_promo_code']}" if row["returning_promo_code"] else ""),
+    }
+
+
+@app.get("/api/v1/public/stay/{token}/quote-extension")
+async def public_quote_stay_extension(
+    token: str,
+    new_check_out: date = Query(...),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Live availability & pricing quote for a guest scanning QR to extend their stay."""
+    await ensure_phase16_r1_schema(session)
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT r.id, r.organization_id, r.property_id, r.code, r.room_number,
+                       r.check_in_date, r.check_out_date, r.nights, COALESCE(r.nightly_rate, 0) AS nightly_rate,
+                       COALESCE(r.total_amount, 0) AS total_amount, r.booking_status,
+                       p.currency_code, p.tax_mode, COALESCE(p.tax_rate_pct, 0) AS tax_rate_pct
+                FROM res.reservations r
+                JOIN prop.properties p ON p.id = r.property_id
+                WHERE r.checkin_token = :tok
+                LIMIT 1
+                """
+            ),
+            {"tok": token},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Stay link not found")
+    if row["booking_status"] in ("Cancelled", "No-Show", "Checked Out"):
+        raise HTTPException(status_code=409, detail="Extensions are closed for completed stays.")
+
+    ci: date = row["check_in_date"]
+    old_co: date = row["check_out_date"]
+    if new_check_out <= ci:
+        raise HTTPException(status_code=422, detail="New check-out date must be after check-in date.")
+
+    await set_tenant_rls_context(session, str(row["organization_id"]))
+    available = True
+    conflict_reason = ""
+    if new_check_out > old_co and row["room_number"]:
+        try:
+            await validate_unit_and_hierarchy_availability(
+                session,
+                str(row["property_id"]),
+                row["room_number"],
+                ci,
+                new_check_out,
+                exclude_reservation_id=str(row["id"]),
+            )
+        except HTTPException as exc:
+            available = False
+            conflict_reason = str(exc.detail)
+
+    old_nights = int(row["nights"] or (old_co - ci).days or 1)
+    new_nights = (new_check_out - ci).days
+    fin = compute_extension_financials(
+        old_nights=old_nights,
+        new_nights=new_nights,
+        effective_rate=float(row["nightly_rate"] or 0),
+        tax_rate_pct=float(row["tax_rate_pct"] or 0),
+        tax_mode=row["tax_mode"] or "exclusive",
+    )
+    return {
+        "available": available,
+        "conflictReason": conflict_reason,
+        "oldCheckOutDate": old_co.isoformat(),
+        "newCheckOutDate": new_check_out.isoformat(),
+        "oldNights": old_nights,
+        "newNights": new_nights,
+        "deltaNights": fin["deltaNights"],
+        "nightlyRate": float(row["nightly_rate"] or 0),
+        "roomNetDelta": fin["roomNetDelta"],
+        "roomTaxDelta": fin["roomTaxDelta"],
+        "roomGrossDelta": fin["roomGrossDelta"],
+        "newProjectedTotal": round(float(row["total_amount"] or 0) + fin["roomGrossDelta"], 2),
+        "currencyCode": row["currency_code"] or "USD",
+    }
+
+
+@app.post("/api/v1/public/stay/{token}/request", status_code=status.HTTP_201_CREATED)
+async def public_submit_stay_qr_request(
+    token: str,
+    body: PublicStayQrRequestCreate,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Submit a guest self-service Stay Extension, Early C/I, Late C/O, Room Upgrade, or Express C/O request."""
+    await ensure_phase16_r1_schema(session)
+    await ensure_phase21_r3_schema(session)
+    await ensure_phase22_r3_qr_schema(session)
+
+    rl = await check_rate_limit(f"rl:stayqr:{_client_ip(request)}", limit=25, window_seconds=60)
+    if not rl.allowed:
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait a minute.")
+
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT r.id, r.organization_id, r.property_id, r.code, r.guest_name, r.room_number,
+                       r.check_in_date, r.check_out_date, r.nights, COALESCE(r.nightly_rate, 0) AS nightly_rate,
+                       r.booking_status,
+                       p.currency_code, p.tax_mode, COALESCE(p.tax_rate_pct, 0) AS tax_rate_pct,
+                       COALESCE(p.check_in_time, '15:00') AS check_in_time,
+                       COALESCE(p.check_out_time, '11:00') AS check_out_time,
+                       COALESCE(p.late_checkout_cutoff_time, '14:00') AS late_checkout_cutoff_time,
+                       COALESCE(p.early_checkin_fee_type, 'percent_nightly') AS early_checkin_fee_type,
+                       COALESCE(p.early_checkin_fee_value, 50) AS early_checkin_fee_value,
+                       COALESCE(p.late_checkout_fee_type, 'percent_nightly') AS late_checkout_fee_type,
+                       COALESCE(p.late_checkout_fee_value, 50) AS late_checkout_fee_value
+                FROM res.reservations r
+                JOIN prop.properties p ON p.id = r.property_id
+                WHERE r.checkin_token = :tok
+                LIMIT 1
+                """
+            ),
+            {"tok": token},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Stay link not found")
+    if row["booking_status"] in ("Cancelled", "No-Show", "Checked Out"):
+        raise HTTPException(status_code=409, detail="Self-service changes are closed for this reservation.")
+
+    org_id = str(row["organization_id"])
+    prop_id = str(row["property_id"])
+    await set_tenant_rls_context(session, org_id)
+
+    curr = row["currency_code"] or "USD"
+    tax_mode = row["tax_mode"] or "exclusive"
+    tax_pct = float(row["tax_rate_pct"] or 0)
+    nightly = float(row["nightly_rate"] or 0)
+    delta_nights = 0
+    quoted_amt = 0.0
+    req_time = body.requestedTime.strip()[:10]
+    req_co = body.newCheckOutDate
+    target_rt = body.targetRoomType.strip()
+
+    if body.requestType == "stay_extension":
+        if not req_co:
+            raise HTTPException(status_code=422, detail="Select a new check-out date to extend stay.")
+        ci: date = row["check_in_date"]
+        old_co: date = row["check_out_date"]
+        if req_co <= ci or req_co == old_co:
+            raise HTTPException(status_code=422, detail="Choose a different check-out date after check-in.")
+        if req_co > old_co and row["room_number"]:
+            await validate_unit_and_hierarchy_availability(
+                session,
+                prop_id,
+                row["room_number"],
+                ci,
+                req_co,
+                exclude_reservation_id=str(row["id"]),
+            )
+        old_n = int(row["nights"] or (old_co - ci).days or 1)
+        new_n = (req_co - ci).days
+        fin = compute_extension_financials(
+            old_nights=old_n,
+            new_nights=new_n,
+            effective_rate=nightly,
+            tax_rate_pct=tax_pct,
+            tax_mode=tax_mode,
+        )
+        delta_nights = fin["deltaNights"]
+        quoted_amt = fin["netTotalDelta"]
+    elif body.requestType == "early_checkin":
+        req_time = req_time or "11:00"
+        q = compute_early_checkin_quote(
+            standard_checkin_time=row["check_in_time"],
+            fee_type=row["early_checkin_fee_type"],
+            fee_value=row["early_checkin_fee_value"],
+            nightly_rate=nightly,
+            check_in_date=row["check_in_date"],
+            arrival_hhmm=req_time,
+            tax_rate_pct=tax_pct,
+            tax_mode=tax_mode,
+        )
+        quoted_amt = q["suggestedGrossAmount"]
+    elif body.requestType == "late_checkout":
+        req_time = req_time or "15:00"
+        q = compute_late_checkout_quote(
+            standard_checkout_time=row["check_out_time"],
+            cutoff_time=row["late_checkout_cutoff_time"],
+            fee_type=row["late_checkout_fee_type"],
+            fee_value=row["late_checkout_fee_value"],
+            nightly_rate=nightly,
+            check_out_date=row["check_out_date"],
+            departure_hhmm=req_time,
+            tax_rate_pct=tax_pct,
+            tax_mode=tax_mode,
+        )
+        quoted_amt = q["suggestedGrossAmount"]
+    elif body.requestType == "room_change":
+        if not target_rt:
+            raise HTTPException(status_code=422, detail="Select target room category for upgrade / move.")
+        rt_row = (
+            await session.execute(
+                text(
+                    "SELECT base_rate FROM prop.room_types WHERE organization_id = :org AND property_id = :pid AND name = :nm LIMIT 1"
+                ),
+                {"org": org_id, "pid": prop_id, "nm": target_rt},
+            )
+        ).mappings().first()
+        tgt_rate = float(rt_row["base_rate"] or nightly) if rt_row else nightly
+        mv = compute_room_move_financials(
+            old_nightly_rate=nightly,
+            target_room_rate=tgt_rate,
+            check_in_date=row["check_in_date"],
+            check_out_date=row["check_out_date"],
+            strategy="use_target_rate",
+            tax_rate_pct=tax_pct,
+            tax_mode=tax_mode,
+        )
+        quoted_amt = mv["grossDelta"]
+    elif body.requestType == "express_checkout":
+        if row["booking_status"] != "Checked In":
+            raise HTTPException(status_code=409, detail="Express check-out is only available while checked in.")
+
+    req_id = str(uuid4())
+    await session.execute(
+        text(
+            """
+            INSERT INTO ops.stay_qr_requests (
+                id, organization_id, property_id, reservation_code, guest_name, room_number,
+                source, request_type, requested_check_out, delta_nights, requested_time,
+                target_room_type, quoted_amount, currency, guest_notes, status
+            )
+            VALUES (
+                :id, :org, :pid, :rcode, :gn, :rm,
+                :src, :rtype, :rco, :dn, :rtm,
+                :trt, :qamt, :cur, :notes, 'pending'
+            )
+            """
+        ),
+        {
+            "id": req_id,
+            "org": org_id,
+            "pid": prop_id,
+            "rcode": row["code"],
+            "gn": row["guest_name"],
+            "rm": row["room_number"] or "",
+            "src": body.source,
+            "rtype": body.requestType,
+            "rco": req_co,
+            "dn": delta_nights,
+            "rtm": req_time,
+            "trt": target_rt,
+            "qamt": to_money(quoted_amt),
+            "cur": curr,
+            "notes": body.notes.strip(),
+        },
+    )
+
+    await record_stay_event(
+        session,
+        org_id=org_id,
+        prop_id=prop_id,
+        reservation_code=row["code"],
+        event_type="guest_qr_requested",
+        room_number=row["room_number"] or "",
+        new_co_date=req_co,
+        fee_amount=quoted_amt,
+        actor_email="guest-qr-portal",
+        actor_name=row["guest_name"],
+        actor_role="Guest",
+        notes=f"Guest QR {body.requestType.replace('_', ' ')} submitted ({curr} {quoted_amt:.2f})",
+    )
+    await record_audit_log(
+        session,
+        organization_id=org_id,
+        actor_id=None,
+        actor_email="guest-qr-portal",
+        actor_role="Guest",
+        property_id=prop_id,
+        action=f"guest.qr_{body.requestType}_requested",
+        entity_ref=row["code"],
+        metadata={"requestId": req_id, "quotedAmount": quoted_amt, "source": body.source},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {
+        "id": req_id,
+        "requestType": body.requestType,
+        "status": "pending",
+        "quotedAmount": quoted_amt,
+        "currency": curr,
+        "message": "Request sent to Front Desk! You will see live approval updates here.",
+    }
+
+
+@app.post("/api/v1/public/stay/room/{slug}/{room_number}/verify")
+async def public_verify_room_stay_qr(
+    slug: str,
+    room_number: str,
+    body: PublicRoomStayVerifyRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Verify in-room QR guest by last name and return their personal Stay Pass portal token."""
+    await ensure_phase7_schema(session)
+    rl = await check_rate_limit(f"rl:roomstay:{_client_ip(request)}", limit=20, window_seconds=60)
+    if not rl.allowed:
+        raise HTTPException(status_code=429, detail="Too many verification attempts. Please wait a minute.")
+
+    prop = (
+        await session.execute(
+            text("SELECT id, organization_id FROM prop.properties WHERE slug = :slug LIMIT 1"),
+            {"slug": slug},
+        )
+    ).mappings().first()
+    if not prop:
+        raise HTTPException(status_code=404, detail="Property not found")
+
+    org_id = str(prop["organization_id"])
+    prop_id = str(prop["id"])
+    await set_tenant_rls_context(session, org_id)
+
+    norm_rm = room_number.strip().lower()
+    active_stay = (
+        await session.execute(
+            text(
+                """
+                SELECT id, code, guest_name, room_number, check_out_date, checkin_token
+                FROM res.reservations
+                WHERE organization_id = :org AND property_id = :pid
+                  AND booking_status = 'Checked In'
+                  AND (LOWER(room_number) = :rm OR LOWER(REPLACE(room_number, ' ', '')) = LOWER(REPLACE(:rm, ' ', '')))
+                ORDER BY checked_in_at DESC NULLS LAST, created_at DESC
+                LIMIT 1
+                """
+            ),
+            {"org": org_id, "pid": prop_id, "rm": norm_rm},
+        )
+    ).mappings().first()
+    if not active_stay:
+        raise HTTPException(status_code=403, detail="No active checked-in stay found in this room.")
+
+    entered_last = body.guestLastName.strip().lower()
+    guest_tokens = [t.lower() for t in (active_stay["guest_name"] or "").replace(",", " ").split() if t]
+    if not guest_tokens or (entered_last not in guest_tokens and entered_last not in (active_stay["guest_name"] or "").lower()):
+        raise HTTPException(status_code=403, detail="Last name does not match the registered guest in this room.")
+
+    tok = active_stay["checkin_token"]
+    if not tok:
+        tok = secrets.token_urlsafe(24)
+        await session.execute(
+            text("UPDATE res.reservations SET checkin_token = :tok WHERE id = :id"),
+            {"tok": tok, "id": str(active_stay["id"])},
+        )
+        await session.commit()
+
+    return {
+        "stayToken": tok,
+        "reservationCode": active_stay["code"],
+        "guestName": active_stay["guest_name"],
+        "roomNumber": active_stay["room_number"],
+        "checkOutDate": active_stay["check_out_date"].isoformat() if active_stay["check_out_date"] else "",
     }
