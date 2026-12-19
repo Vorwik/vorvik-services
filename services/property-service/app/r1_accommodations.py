@@ -2677,6 +2677,31 @@ async def get_accommodation_details(
             {"org": ctx.organization_id, "pid": prop_id, "targets": res_targets},
         )
     ).mappings().all()
+
+    maint_rows = []
+    try:
+        async with session.begin_nested():
+            maint_rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT code, room_number, title, category, priority, status,
+                               blocks_room, ooo_start_date, ooo_end_date,
+                               reported_by, assigned_to, resolved_by, resolution_notes,
+                               estimated_cost, resolved_at, created_at
+                        FROM ops.maintenance_tickets
+                        WHERE organization_id = :org AND property_id = :pid
+                          AND room_number = ANY(:targets)
+                        ORDER BY created_at DESC
+                        LIMIT 20
+                        """
+                    ),
+                    {"org": ctx.organization_id, "pid": prop_id, "targets": res_targets},
+                )
+            ).mappings().all()
+    except Exception:
+        maint_rows = []
+
     today_d = date.today()
 
     return {
@@ -2759,6 +2784,27 @@ async def get_accommodation_details(
             for h in history
         ],
         "roomBlocks": [_serialize_room_block(dict(b), today_d) for b in rel_blocks],
+        "maintenanceHistory": [
+            {
+                "id": m["code"],
+                "roomNumber": m["room_number"],
+                "title": m["title"],
+                "category": m.get("category") or "General",
+                "priority": m["priority"],
+                "status": m["status"],
+                "blocksRoom": bool(m["blocks_room"]),
+                "oooStartDate": m["ooo_start_date"].isoformat() if m.get("ooo_start_date") else None,
+                "oooEndDate": m["ooo_end_date"].isoformat() if m.get("ooo_end_date") else None,
+                "reportedBy": m.get("reported_by") or "",
+                "assignedTo": m.get("assigned_to"),
+                "resolvedBy": m.get("resolved_by") or "",
+                "resolutionNotes": m.get("resolution_notes") or "",
+                "estimatedCost": float(m.get("estimated_cost") or 0),
+                "resolvedAt": m["resolved_at"].isoformat() if m.get("resolved_at") else None,
+                "createdAt": m["created_at"].isoformat() if m.get("created_at") else None,
+            }
+            for m in maint_rows
+        ],
     }
 
 

@@ -106,7 +106,7 @@ class StatefulR4Session(r2_mod.StatefulR2Session):
                     "property_id": str(p["pid"]),
                     "room_id": p.get("rid"),
                     "room_number": rn,
-                    "block_type": p["btype"],
+                    "block_type": p.get("btype", "OOO"),
                     "start_date": sd,
                     "end_date": ed,
                     "reason": p.get("reason", ""),

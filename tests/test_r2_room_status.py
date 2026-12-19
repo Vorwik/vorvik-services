@@ -87,6 +87,7 @@ class StatefulR2Session(r1_mod.StatefulR1Session):
                     "reason": p.get("reason", ""),
                     "source": p.get("src", "manual"),
                     "changed_at": datetime.now(timezone.utc),
+                    "_seq": len(st.status_history),
                 }
             )
             return r1_mod._FakeResult([])
@@ -102,9 +103,10 @@ class StatefulR2Session(r1_mod.StatefulR1Session):
                             "previous_state": h["previous_state"],
                             "new_state": h["new_state"],
                             "room_number": rm["room_number"],
+                            "_seq": h.get("_seq", 0),
                         }
                     )
-            rows.sort(key=lambda x: x["changed_at"], reverse=True)
+            rows.sort(key=lambda x: (x["changed_at"], x.get("_seq", 0)), reverse=True)
             return r1_mod._FakeResult(rows[:1])
 
         if "FROM prop.room_status_history" in sql:
@@ -113,7 +115,7 @@ class StatefulR2Session(r1_mod.StatefulR1Session):
                 for h in st.status_history
                 if h["room_id"] == p["rid"] and (":org" not in sql or h["organization_id"] == p["org"])
             ]
-            rows.sort(key=lambda x: x["changed_at"], reverse=True)
+            rows.sort(key=lambda x: (x["changed_at"], x.get("_seq", 0)), reverse=True)
             return r1_mod._FakeResult(rows)
 
         if "SELECT id, room_key, room_number, unit_name, category, parent_unit_id, occupancy, housekeeping, operational_status FROM prop.rooms" in sql:

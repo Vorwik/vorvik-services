@@ -1692,8 +1692,15 @@ async def delete_staff_roster_entry(
 
 @app.get("/api/v1/audit-logs")
 async def list_audit_logs(
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int = Query(default=100, ge=1, le=500),
     action: str | None = Query(default=None),
+    action_prefix: str | None = Query(default=None),
+    entity_ref: str | None = Query(default=None),
+    actor: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    property_id: str | None = Query(default=None),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
     ctx: TenantContext = Depends(require_permission("audit:read")),
     session: AsyncSession = Depends(get_db_session),
 ):
@@ -1703,14 +1710,39 @@ async def list_audit_logs(
     params: dict = {"org_id": ctx.organization_id, "limit": limit}
     if action:
         where += " AND action = :action"
-        params["action"] = action
+        params["action"] = action.strip()
+    if action_prefix:
+        where += " AND LOWER(action) LIKE :action_prefix"
+        params["action_prefix"] = f"{action_prefix.strip().lower()}%"
+    if entity_ref:
+        where += " AND LOWER(entity_ref) = LOWER(:entity_ref)"
+        params["entity_ref"] = entity_ref.strip()
+    if actor:
+        where += " AND LOWER(actor_email) LIKE :actor"
+        params["actor"] = f"%{actor.strip().lower()}%"
+    if property_id:
+        where += " AND CAST(property_id AS text) = :prop_id"
+        params["prop_id"] = property_id.strip()
+    if date_from:
+        where += " AND created_at >= CAST(:date_from AS timestamptz)"
+        params["date_from"] = date_from.strip()
+    if date_to:
+        where += " AND created_at <= CAST(:date_to AS timestamptz) + INTERVAL '1 day'"
+        params["date_to"] = date_to.strip()
+    if search and search.strip():
+        where += (
+            " AND (LOWER(action) LIKE :q OR LOWER(entity_ref) LIKE :q "
+            "OR LOWER(actor_email) LIKE :q OR LOWER(COALESCE(reason, '')) LIKE :q "
+            "OR LOWER(CAST(metadata AS text)) LIKE :q)"
+        )
+        params["q"] = f"%{search.strip().lower()}%"
 
     rows = (
         await session.execute(
             text(
                 f"""
                 SELECT id, actor_id, actor_email, actor_role, property_id,
-                       action, entity_ref, metadata, reason, ip_address, created_at
+                       action, entity_ref, metadata, reason, ip_address, correlation_id, created_at
                 FROM iam.audit_logs
                 {where}
                 ORDER BY created_at DESC
@@ -1733,6 +1765,7 @@ async def list_audit_logs(
             "metadata": r["metadata"] or {},
             "reason": r["reason"],
             "ipAddress": r["ip_address"],
+            "correlationId": r.get("correlation_id") or "",
             "createdAt": r["created_at"].isoformat() if r["created_at"] else None,
         }
         for r in rows

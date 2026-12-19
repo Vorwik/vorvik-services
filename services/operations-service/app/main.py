@@ -40,6 +40,7 @@ from vorvik_shared.phase8_schema import ensure_phase8_schema
 from vorvik_shared.phase16_r1_schema import ensure_phase16_r1_schema
 from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
 from vorvik_shared.phase18_r4_schema import ensure_phase18_r4_schema
+from vorvik_shared.phase19_r6_schema import ensure_phase19_r6_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 
 logger = logging.getLogger("vorvik.operations")
@@ -307,14 +308,39 @@ class CreateMaintenanceRequest(BaseModel):
     title: str = Field(min_length=2, max_length=160)
     description: str = Field(default="", max_length=1000)
     priority: str = Field(default="High")  # Low | Normal | High | Urgent
+    category: str = Field(default="General", max_length=48)
     blocksRoom: bool = False
     oooStartDate: date | None = None
     oooEndDate: date | None = None
     assignedTo: str | None = None
+    estimatedCost: float = Field(default=0.0, ge=0.0)
+
+
+class AssignMaintenanceRequest(BaseModel):
+    assignedTo: str = Field(min_length=2, max_length=160)
+    priority: str | None = None
+    notes: str = Field(default="", max_length=500)
+
+
+class UpdateMaintenanceRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=2, max_length=160)
+    description: str | None = Field(default=None, max_length=1000)
+    priority: str | None = None
+    category: str | None = Field(default=None, max_length=48)
+    assignedTo: str | None = None
+    estimatedCost: float | None = Field(default=None, ge=0.0)
+    notes: str = Field(default="", max_length=500)
 
 
 class ResolveMaintenanceRequest(BaseModel):
-    resolutionNotes: str = ""
+    resolutionNotes: str = Field(default="", max_length=1000)
+    resolvedBy: str | None = Field(default=None, max_length=160)
+    actualCost: float | None = Field(default=None, ge=0.0)
+
+
+class ReopenMaintenanceRequest(BaseModel):
+    reason: str = Field(min_length=2, max_length=500)
+    assignedTo: str | None = Field(default=None, max_length=160)
 
 
 @app.get("/health")
@@ -897,6 +923,18 @@ async def assign_room(
             source="reservation",
             ip_address=_client_ip(request),
         )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="frontdesk.room_assigned",
+        entity_ref=code,
+        metadata={"room": real_num, "readiness": real_hk},
+        ip_address=_client_ip(request),
+    )
     await session.commit()
     await cache_set_json(
         f"room_status:version:{prop_id}",
@@ -1050,6 +1088,18 @@ async def create_walk_in(
                 source="checkin",
                 ip_address=_client_ip(request),
             )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="frontdesk.walk_in",
+        entity_ref=code,
+        metadata={"guestName": body.guestName.strip(), "room": room_num, "nights": body.nights},
+        ip_address=_client_ip(request),
+    )
     await session.commit()
     await cache_set_json(
         f"room_status:version:{prop_id}",
@@ -1151,6 +1201,17 @@ async def create_housekeeping_task(
         ),
         {"st": st, "pid": prop_id, "rm": body.room},
     )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="housekeeping.task_created",
+        entity_ref=code,
+        metadata={"room": body.room, "taskType": body.taskType, "priority": body.priority, "assignedStaff": body.assignedStaff},
+    )
     await session.commit()
     await cache_set_json(
         f"room_status:version:{prop_id}",
@@ -1240,6 +1301,18 @@ async def assign_housekeeping_task(
             f"room_status:version:{row['property_id']}",
             {"ts": datetime.now(timezone.utc).isoformat(), "room": row["room"], "status": "Cleaning"},
             ttl_seconds=3600,
+        )
+        await record_audit_log(
+            session,
+            organization_id=ctx.organization_id,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_role=ctx.role,
+            property_id=str(row["property_id"]),
+            action="housekeeping.task_assigned",
+            entity_ref=code,
+            metadata={"room": row["room"], "assignedStaff": body.staffName},
+            ip_address=_client_ip(request),
         )
     await session.commit()
     await cache_delete_prefix(f"rooms:{ctx.organization_id}")
@@ -1365,6 +1438,18 @@ async def complete_housekeeping_task(
         ),
         {"pid": str(row["property_id"]), "rm": row["room"]},
     )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(row["property_id"]),
+        action="housekeeping.task_completed",
+        entity_ref=code,
+        metadata={"room": row["room"], "amenitiesLogged": amenities_logged, "photoSaved": bool(photo_url)},
+        ip_address=_client_ip(request),
+    )
     await session.commit()
     await cache_set_json(
         f"room_status:version:{row['property_id']}",
@@ -1421,50 +1506,111 @@ async def list_housekeeping_amenities(
 
 
 # ---------------------------------------------------------------------------
-# Maintenance Work Orders + OOO Date Blocking
+# Maintenance Work Orders + OOO Date Blocking + Room Repair History (R6)
 # ---------------------------------------------------------------------------
+async def _record_maintenance_event(
+    session: AsyncSession,
+    *,
+    organization_id: str,
+    property_id: str,
+    ticket_id: str,
+    ticket_code: str,
+    room_number: str,
+    event_type: str,
+    ctx: TenantContext,
+    from_status: str = "",
+    to_status: str = "",
+    assigned_to: str | None = None,
+    notes: str = "",
+) -> None:
+    await session.execute(
+        text(
+            """
+            INSERT INTO ops.maintenance_logs (
+                organization_id, property_id, ticket_id, ticket_code, room_number,
+                event_type, actor_id, actor_email, actor_name, actor_role,
+                from_status, to_status, assigned_to, notes
+            )
+            VALUES (
+                :org, :pid, :tid, :tcode, :rn,
+                :etype, :aid, :aemail, :aname, :arole,
+                :fst, :tst, :asg, :notes
+            )
+            """
+        ),
+        {
+            "org": organization_id,
+            "pid": property_id,
+            "tid": ticket_id,
+            "tcode": ticket_code,
+            "rn": room_number,
+            "etype": event_type,
+            "aid": ctx.user_id,
+            "aemail": ctx.email,
+            "aname": ctx.full_name or ctx.email,
+            "arole": ctx.role,
+            "fst": from_status,
+            "tst": to_status,
+            "asg": assigned_to,
+            "notes": (notes or "").strip(),
+        },
+    )
+
+
+def _serialize_maintenance_ticket(r: dict) -> dict:
+    return {
+        "uuid": str(r["id"]),
+        "id": r["code"],
+        "roomNumber": r["room_number"],
+        "title": r["title"],
+        "description": r.get("description") or "",
+        "category": r.get("category") or "General",
+        "priority": r["priority"],
+        "status": r["status"],
+        "blocksRoom": bool(r["blocks_room"]),
+        "oooStartDate": r["ooo_start_date"].isoformat() if r.get("ooo_start_date") else None,
+        "oooEndDate": r["ooo_end_date"].isoformat() if r.get("ooo_end_date") else None,
+        "reportedBy": r.get("reported_by") or "",
+        "assignedTo": r.get("assigned_to"),
+        "assignedBy": r.get("assigned_by") or "",
+        "assignedAt": r["assigned_at"].isoformat() if r.get("assigned_at") else None,
+        "startedAt": r["started_at"].isoformat() if r.get("started_at") else None,
+        "resolvedBy": r.get("resolved_by") or "",
+        "resolutionNotes": r.get("resolution_notes") or "",
+        "estimatedCost": float(r.get("estimated_cost") or 0),
+        "resolvedAt": r["resolved_at"].isoformat() if r.get("resolved_at") else None,
+        "createdAt": r["created_at"].isoformat() if r.get("created_at") else None,
+    }
+
+
 @app.get("/api/v1/maintenance")
 async def list_maintenance(
     property_id: str | None = Query(default=None),
+    room_number: str | None = Query(default=None),
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
+    await ensure_phase19_r6_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop_id = await _resolve_property_id(session, ctx, property_id)
     rows = (
         await session.execute(
             text(
                 """
-                SELECT id, code, room_number, title, description, priority, status,
+                SELECT id, code, room_number, title, description, category, priority, status,
                        blocks_room, ooo_start_date, ooo_end_date, reported_by,
-                       assigned_to, resolved_at, created_at
+                       assigned_to, assigned_by, assigned_at, started_at,
+                       resolved_by, resolution_notes, estimated_cost, resolved_at, created_at
                 FROM ops.maintenance_tickets
                 WHERE organization_id = :org AND property_id = :pid
+                  AND (:rn IS NULL OR LOWER(room_number) = LOWER(:rn))
                 ORDER BY CASE WHEN status = 'Resolved' THEN 1 ELSE 0 END ASC, created_at DESC
                 """
             ),
-            {"org": ctx.organization_id, "pid": prop_id},
+            {"org": ctx.organization_id, "pid": prop_id, "rn": room_number.strip() if room_number else None},
         )
     ).mappings().all()
-    return [
-        {
-            "uuid": str(r["id"]),
-            "id": r["code"],
-            "roomNumber": r["room_number"],
-            "title": r["title"],
-            "description": r["description"],
-            "priority": r["priority"],
-            "status": r["status"],
-            "blocksRoom": bool(r["blocks_room"]),
-            "oooStartDate": r["ooo_start_date"].isoformat() if r["ooo_start_date"] else None,
-            "oooEndDate": r["ooo_end_date"].isoformat() if r["ooo_end_date"] else None,
-            "reportedBy": r["reported_by"],
-            "assignedTo": r["assigned_to"],
-            "resolvedAt": r["resolved_at"].isoformat() if r["resolved_at"] else None,
-            "createdAt": r["created_at"].isoformat() if r["created_at"] else None,
-        }
-        for r in rows
-    ]
+    return [_serialize_maintenance_ticket(dict(r)) for r in rows]
 
 
 @app.post("/api/v1/maintenance", status_code=status.HTTP_201_CREATED)
@@ -1474,7 +1620,8 @@ async def create_maintenance_ticket(
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Create Maintenance Work Order and optionally place an ACID Out-of-Order (OOO) date block on the Tape Chart."""
+    """Create Maintenance Work Order, optionally assign immediately, and optionally place an ACID OOO date block."""
+    await ensure_phase19_r6_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     await require_feature(session, ctx.organization_id, "maintenance_ooo")
     prop_id = await _resolve_property_id(session, ctx)
@@ -1534,19 +1681,22 @@ async def create_maintenance_ticket(
     mt_seq = (await session.execute(text("SELECT nextval('ops.maintenance_code_seq')"))).scalar()
     mt_code = f"MT-{mt_seq}"
     mt_id = str(uuid4())
+    assignee = (body.assignedTo or "").strip() or None
+    initial_status = "In Progress" if assignee else "Open"
+    now_ts = datetime.now(timezone.utc)
 
     await session.execute(
         text(
             """
             INSERT INTO ops.maintenance_tickets (
                 id, organization_id, property_id, code, room_number, title, description,
-                priority, status, blocks_room, ooo_start_date, ooo_end_date,
-                reported_by, assigned_to
+                category, priority, status, blocks_room, ooo_start_date, ooo_end_date,
+                reported_by, assigned_to, assigned_by, assigned_at, started_at, estimated_cost
             )
             VALUES (
                 :id, :org, :pid, :code, :rn, :title, :desc,
-                :prio, 'Open', :blk, :sd, :ed,
-                :rep, :asg
+                :cat, :prio, :st, :blk, :sd, :ed,
+                :rep, :asg, :asg_by, :asg_at, :st_at, :ecost
             )
             """
         ),
@@ -1558,14 +1708,48 @@ async def create_maintenance_ticket(
             "rn": rm["room_number"],
             "title": body.title.strip(),
             "desc": body.description.strip(),
+            "cat": (body.category or "General").strip()[:48],
             "prio": body.priority,
+            "st": initial_status,
             "blk": body.blocksRoom,
             "sd": ooo_start if body.blocksRoom else None,
             "ed": ooo_end if body.blocksRoom else None,
             "rep": ctx.full_name or ctx.email,
-            "asg": body.assignedTo,
+            "asg": assignee,
+            "asg_by": ctx.email if assignee else "",
+            "asg_at": now_ts if assignee else None,
+            "st_at": now_ts if assignee else None,
+            "ecost": float(body.estimatedCost or 0),
         },
     )
+    await _record_maintenance_event(
+        session,
+        organization_id=ctx.organization_id,
+        property_id=prop_id,
+        ticket_id=mt_id,
+        ticket_code=mt_code,
+        room_number=rm["room_number"],
+        event_type="reported",
+        ctx=ctx,
+        from_status="",
+        to_status="Open",
+        notes=f"[{body.priority}] {body.title.strip()}" + (f" — {body.description.strip()}" if body.description.strip() else ""),
+    )
+    if assignee:
+        await _record_maintenance_event(
+            session,
+            organization_id=ctx.organization_id,
+            property_id=prop_id,
+            ticket_id=mt_id,
+            ticket_code=mt_code,
+            room_number=rm["room_number"],
+            event_type="assigned",
+            ctx=ctx,
+            from_status="Open",
+            to_status="In Progress",
+            assigned_to=assignee,
+            notes=f"Assigned on fault creation to {assignee}",
+        )
 
     if body.blocksRoom:
         await ensure_phase18_r4_schema(session)
@@ -1644,7 +1828,14 @@ async def create_maintenance_ticket(
         property_id=prop_id,
         action="maintenance.created",
         entity_ref=mt_code,
-        metadata={"room": rm["room_number"], "blocksRoom": body.blocksRoom, "title": body.title.strip()},
+        metadata={
+            "room": rm["room_number"],
+            "blocksRoom": body.blocksRoom,
+            "title": body.title.strip(),
+            "category": body.category,
+            "priority": body.priority,
+            "assignedTo": assignee,
+        },
         ip_address=_client_ip(request),
     )
     await session.commit()
@@ -1659,12 +1850,169 @@ async def create_maintenance_ticket(
         "id": mt_code,
         "roomNumber": rm["room_number"],
         "title": body.title.strip(),
+        "category": (body.category or "General").strip()[:48],
         "priority": body.priority,
-        "status": "Open",
+        "status": initial_status,
+        "assignedTo": assignee,
         "blocksRoom": body.blocksRoom,
         "oooStartDate": ooo_start.isoformat() if body.blocksRoom else None,
         "oooEndDate": ooo_end.isoformat() if body.blocksRoom else None,
     }
+
+
+@app.post("/api/v1/maintenance/{code}/assign")
+async def assign_maintenance_ticket(
+    code: str,
+    body: AssignMaintenanceRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Assign or reassign a maintenance fault to a technician and move Open -> In Progress."""
+    await ensure_phase19_r6_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prev = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, room_number, status, assigned_to, priority
+                FROM ops.maintenance_tickets
+                WHERE organization_id = :org AND code = :code
+                FOR UPDATE
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not prev:
+        raise HTTPException(status_code=404, detail="Maintenance ticket not found")
+    if prev["status"] == "Resolved":
+        raise HTTPException(status_code=409, detail="Cannot assign a resolved ticket; reopen it first.")
+
+    assignee = body.assignedTo.strip()
+    new_prio = body.priority or prev["priority"]
+    await session.execute(
+        text(
+            """
+            UPDATE ops.maintenance_tickets
+            SET assigned_to = :asg,
+                assigned_by = :asg_by,
+                assigned_at = COALESCE(assigned_at, NOW()),
+                started_at = COALESCE(started_at, NOW()),
+                status = 'In Progress',
+                priority = :prio
+            WHERE id = :id
+            """
+        ),
+        {"asg": assignee, "asg_by": ctx.email, "prio": new_prio, "id": str(prev["id"])},
+    )
+    prop_id = str(prev["property_id"])
+    await _record_maintenance_event(
+        session,
+        organization_id=ctx.organization_id,
+        property_id=prop_id,
+        ticket_id=str(prev["id"]),
+        ticket_code=code,
+        room_number=prev["room_number"],
+        event_type="assigned",
+        ctx=ctx,
+        from_status=prev["status"],
+        to_status="In Progress",
+        assigned_to=assignee,
+        notes=body.notes.strip() or f"Assigned to {assignee}" + (f" (previously {prev['assigned_to']})" if prev["assigned_to"] else ""),
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="maintenance.assigned",
+        entity_ref=code,
+        metadata={"room": prev["room_number"], "assignedTo": assignee, "previousAssignee": prev["assigned_to"], "priority": new_prio},
+        reason=body.notes.strip(),
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"id": code, "roomNumber": prev["room_number"], "assignedTo": assignee, "status": "In Progress", "priority": new_prio}
+
+
+@app.patch("/api/v1/maintenance/{code}")
+async def update_maintenance_ticket(
+    code: str,
+    body: UpdateMaintenanceRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Update fault details, priority, category, or estimated repair cost."""
+    await ensure_phase19_r6_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prev = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, room_number, title, description, category, priority, status, assigned_to, estimated_cost
+                FROM ops.maintenance_tickets
+                WHERE organization_id = :org AND code = :code
+                FOR UPDATE
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not prev:
+        raise HTTPException(status_code=404, detail="Maintenance ticket not found")
+
+    new_title = body.title.strip() if body.title is not None else prev["title"]
+    new_desc = body.description.strip() if body.description is not None else prev["description"]
+    new_cat = body.category.strip()[:48] if body.category is not None else prev["category"]
+    new_prio = body.priority if body.priority is not None else prev["priority"]
+    new_asg = (body.assignedTo.strip() or None) if body.assignedTo is not None else prev["assigned_to"]
+    new_cost = float(body.estimatedCost) if body.estimatedCost is not None else float(prev["estimated_cost"] or 0)
+
+    await session.execute(
+        text(
+            """
+            UPDATE ops.maintenance_tickets
+            SET title = :t, description = :d, category = :c, priority = :p,
+                assigned_to = :a, estimated_cost = :ec
+            WHERE id = :id
+            """
+        ),
+        {"t": new_title, "d": new_desc, "c": new_cat, "p": new_prio, "a": new_asg, "ec": new_cost, "id": str(prev["id"])},
+    )
+    prop_id = str(prev["property_id"])
+    await _record_maintenance_event(
+        session,
+        organization_id=ctx.organization_id,
+        property_id=prop_id,
+        ticket_id=str(prev["id"]),
+        ticket_code=code,
+        room_number=prev["room_number"],
+        event_type="updated",
+        ctx=ctx,
+        from_status=prev["status"],
+        to_status=prev["status"],
+        assigned_to=new_asg,
+        notes=body.notes.strip() or f"Updated ticket details (Priority: {new_prio}, Category: {new_cat})",
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="maintenance.updated",
+        entity_ref=code,
+        metadata={"room": prev["room_number"], "priority": new_prio, "category": new_cat, "estimatedCost": new_cost},
+        reason=body.notes.strip(),
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"id": code, "status": prev["status"], "priority": new_prio, "category": new_cat, "estimatedCost": new_cost}
 
 
 @app.post("/api/v1/maintenance/{code}/resolve")
@@ -1675,19 +2023,30 @@ async def resolve_maintenance_ticket(
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Resolve ticket, release OOO date block, and auto-create a Post-Maintenance Housekeeping Inspection task."""
+    """Resolve ticket, record closure notes, release OOO date block, and auto-create Post-Maintenance Housekeeping Inspect task."""
+    await ensure_phase19_r6_schema(session)
+    await ensure_phase18_r4_schema(session)
+    await ensure_phase17_r2_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
+
+    notes = (body.resolutionNotes or "").strip() or "Repaired and ready for housekeeping inspection"
+    resolver = (body.resolvedBy or "").strip() or ctx.full_name or ctx.email
+
     ticket = (
         await session.execute(
             text(
                 """
                 UPDATE ops.maintenance_tickets
-                SET status = 'Resolved', resolved_at = NOW()
+                SET status = 'Resolved',
+                    resolved_at = NOW(),
+                    resolved_by = :rby,
+                    resolution_notes = :rnotes,
+                    estimated_cost = COALESCE(:acost, estimated_cost)
                 WHERE organization_id = :org AND code = :code AND status <> 'Resolved'
-                RETURNING id, property_id, room_number, title, blocks_room
+                RETURNING id, property_id, room_number, title, blocks_room, status, assigned_to
                 """
             ),
-            {"org": ctx.organization_id, "code": code},
+            {"org": ctx.organization_id, "code": code, "rby": resolver, "rnotes": notes, "acost": body.actualCost},
         )
     ).mappings().first()
     if not ticket:
@@ -1698,13 +2057,31 @@ async def resolve_maintenance_ticket(
 
     # Release OOO block(s) linked to this ticket
     await session.execute(
-        text("UPDATE prop.room_blocks SET is_active = FALSE WHERE maintenance_ticket_id = :mt_id"),
-        {"mt_id": str(ticket["id"])},
+        text(
+            """
+            UPDATE prop.room_blocks
+            SET is_active = FALSE, released_at = NOW(), released_by = :uid,
+                released_by_email = :uemail, release_reason = :rreason, updated_at = NOW()
+            WHERE maintenance_ticket_id = :mt_id AND is_active = TRUE
+            """
+        ),
+        {"mt_id": str(ticket["id"]), "uid": ctx.user_id, "uemail": ctx.email, "rreason": f"Maintenance resolved ({code}): {notes[:200]}"},
     )
 
     # Restore room from Blocked/Maintenance -> Dirty (pending post-maintenance inspection)
-    await ensure_phase17_r2_schema(session)
-    rm_row = (
+    rm_prev = (
+        await session.execute(
+            text(
+                "SELECT id, room_type, occupancy, housekeeping, operational_status FROM prop.rooms "
+                "WHERE property_id = :pid AND room_number = :rn AND is_active = TRUE FOR UPDATE"
+            ),
+            {"pid": prop_id, "rn": rm_num},
+        )
+    ).mappings().first()
+    if rm_prev:
+        prev_op = derive_effective_operational_status(
+            rm_prev["occupancy"], rm_prev["housekeeping"], rm_prev["operational_status"]
+        )
         await session.execute(
             text(
                 """
@@ -1713,30 +2090,28 @@ async def resolve_maintenance_ticket(
                     operational_status = CASE WHEN operational_status IN ('Blocked', 'Out of Order', 'Maintenance') THEN 'Dirty' ELSE operational_status END,
                     housekeeping = 'Dirty',
                     occupant_or_note = 'Post-maintenance inspect'
-                WHERE property_id = :pid AND room_number = :rn
-                RETURNING id, room_type
+                WHERE id = :rid
                 """
             ),
-            {"pid": prop_id, "rn": rm_num},
+            {"rid": str(rm_prev["id"])},
         )
-    ).mappings().first()
-    if rm_row:
-        await record_room_status_change(
-            session,
-            organization_id=ctx.organization_id,
-            property_id=prop_id,
-            room_id=rm_row["id"],
-            room_number=rm_num,
-            actor_id=ctx.user_id,
-            actor_email=ctx.email,
-            actor_name=ctx.full_name,
-            actor_role=ctx.role,
-            previous_state="Blocked",
-            new_state="Dirty",
-            reason=f"Maintenance resolved ({code})",
-            source="maintenance",
-            ip_address=_client_ip(request),
-        )
+        if prev_op != "Dirty":
+            await record_room_status_change(
+                session,
+                organization_id=ctx.organization_id,
+                property_id=prop_id,
+                room_id=rm_prev["id"],
+                room_number=rm_num,
+                actor_id=ctx.user_id,
+                actor_email=ctx.email,
+                actor_name=ctx.full_name,
+                actor_role=ctx.role,
+                previous_state=prev_op,
+                new_state="Dirty",
+                reason=f"Maintenance resolved ({code}): {notes}",
+                source="maintenance",
+                ip_address=_client_ip(request),
+            )
     await cache_set_json(
         f"room_status:version:{prop_id}",
         {"ts": datetime.now(timezone.utc).isoformat(), "room": rm_num, "status": "Dirty"},
@@ -1764,11 +2139,25 @@ async def resolve_maintenance_ticket(
             "pid": prop_id,
             "hk_code": hk_code,
             "rn": rm_num,
-            "rt": rm_row["room_type"] if rm_row else "Room",
+            "rt": rm_prev["room_type"] if rm_prev else "Room",
             "sub": f"Resolved {code}: {ticket['title'][:80]}",
         },
     )
 
+    await _record_maintenance_event(
+        session,
+        organization_id=ctx.organization_id,
+        property_id=prop_id,
+        ticket_id=str(ticket["id"]),
+        ticket_code=code,
+        room_number=rm_num,
+        event_type="resolved",
+        ctx=ctx,
+        from_status="In Progress" if ticket["assigned_to"] else "Open",
+        to_status="Resolved",
+        assigned_to=ticket["assigned_to"],
+        notes=notes,
+    )
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
@@ -1778,13 +2167,217 @@ async def resolve_maintenance_ticket(
         property_id=prop_id,
         action="maintenance.resolved",
         entity_ref=code,
-        metadata={"room": rm_num, "autoHousekeepingTask": hk_code},
-        reason=body.resolutionNotes,
+        metadata={"room": rm_num, "autoHousekeepingTask": hk_code, "resolvedBy": resolver},
+        reason=notes,
         ip_address=_client_ip(request),
     )
     await session.commit()
     await cache_delete_prefix(f"rooms:{ctx.organization_id}")
-    return {"id": code, "status": "Resolved", "roomNumber": rm_num, "housekeepingTask": hk_code}
+    return {"id": code, "status": "Resolved", "roomNumber": rm_num, "housekeepingTask": hk_code, "resolutionNotes": notes}
+
+
+@app.post("/api/v1/maintenance/{code}/reopen")
+async def reopen_maintenance_ticket(
+    code: str,
+    body: ReopenMaintenanceRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Reopen a previously resolved maintenance fault if issue recurs."""
+    await ensure_phase19_r6_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prev = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, room_number, status, assigned_to
+                FROM ops.maintenance_tickets
+                WHERE organization_id = :org AND code = :code
+                FOR UPDATE
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not prev:
+        raise HTTPException(status_code=404, detail="Maintenance ticket not found")
+    if prev["status"] != "Resolved":
+        raise HTTPException(status_code=409, detail="Only Resolved tickets can be reopened")
+
+    new_asg = (body.assignedTo.strip() if body.assignedTo else None) or prev["assigned_to"]
+    new_st = "In Progress" if new_asg else "Open"
+    await session.execute(
+        text("UPDATE ops.maintenance_tickets SET status = :st, resolved_at = NULL, assigned_to = :asg WHERE id = :id"),
+        {"st": new_st, "asg": new_asg, "id": str(prev["id"])},
+    )
+    prop_id = str(prev["property_id"])
+    await _record_maintenance_event(
+        session,
+        organization_id=ctx.organization_id,
+        property_id=prop_id,
+        ticket_id=str(prev["id"]),
+        ticket_code=code,
+        room_number=prev["room_number"],
+        event_type="reopened",
+        ctx=ctx,
+        from_status="Resolved",
+        to_status=new_st,
+        assigned_to=new_asg,
+        notes=body.reason.strip(),
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="maintenance.reopened",
+        entity_ref=code,
+        metadata={"room": prev["room_number"], "assignedTo": new_asg},
+        reason=body.reason.strip(),
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {"id": code, "status": new_st, "assignedTo": new_asg}
+
+
+@app.get("/api/v1/maintenance/{code}/history")
+async def get_maintenance_ticket_history(
+    code: str,
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Return ticket details and chronological maintenance fault timeline."""
+    await ensure_phase19_r6_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    t = (
+        await session.execute(
+            text(
+                """
+                SELECT id, code, room_number, title, description, category, priority, status,
+                       blocks_room, ooo_start_date, ooo_end_date, reported_by,
+                       assigned_to, assigned_by, assigned_at, started_at,
+                       resolved_by, resolution_notes, estimated_cost, resolved_at, created_at
+                FROM ops.maintenance_tickets
+                WHERE organization_id = :org AND code = :code
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not t:
+        raise HTTPException(status_code=404, detail="Maintenance ticket not found")
+
+    events = (
+        await session.execute(
+            text(
+                """
+                SELECT id, event_type, actor_email, actor_name, actor_role,
+                       from_status, to_status, assigned_to, notes, created_at
+                FROM ops.maintenance_logs
+                WHERE organization_id = :org AND ticket_code = :code
+                ORDER BY created_at DESC
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().all()
+    return {
+        "ticket": _serialize_maintenance_ticket(dict(t)),
+        "events": [
+            {
+                "id": str(e["id"]),
+                "eventType": e["event_type"],
+                "actorEmail": e["actor_email"],
+                "actorName": e["actor_name"],
+                "actorRole": e["actor_role"],
+                "fromStatus": e["from_status"],
+                "toStatus": e["to_status"],
+                "assignedTo": e["assigned_to"],
+                "notes": e["notes"],
+                "createdAt": e["created_at"].isoformat() if e["created_at"] else None,
+            }
+            for e in events
+        ],
+    }
+
+
+@app.get("/api/v1/maintenance/rooms/{room_number}/history")
+async def get_room_maintenance_history(
+    room_number: str,
+    property_id: str | None = Query(default=None),
+    ctx: TenantContext = Depends(require_auth),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Return full chronological maintenance & repair log for a specific room, villa, or dormitory unit."""
+    await ensure_phase19_r6_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    prop_id = await _resolve_property_id(session, ctx, property_id)
+    rn = room_number.strip()
+
+    tickets = (
+        await session.execute(
+            text(
+                """
+                SELECT id, code, room_number, title, description, category, priority, status,
+                       blocks_room, ooo_start_date, ooo_end_date, reported_by,
+                       assigned_to, assigned_by, assigned_at, started_at,
+                       resolved_by, resolution_notes, estimated_cost, resolved_at, created_at
+                FROM ops.maintenance_tickets
+                WHERE organization_id = :org AND property_id = :pid AND LOWER(room_number) = LOWER(:rn)
+                ORDER BY created_at DESC
+                LIMIT 100
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "rn": rn},
+        )
+    ).mappings().all()
+
+    events = (
+        await session.execute(
+            text(
+                """
+                SELECT id, ticket_code, event_type, actor_email, actor_name, actor_role,
+                       from_status, to_status, assigned_to, notes, created_at
+                FROM ops.maintenance_logs
+                WHERE organization_id = :org AND property_id = :pid AND LOWER(room_number) = LOWER(:rn)
+                ORDER BY created_at DESC
+                LIMIT 150
+                """
+            ),
+            {"org": ctx.organization_id, "pid": prop_id, "rn": rn},
+        )
+    ).mappings().all()
+
+    serialized = [_serialize_maintenance_ticket(dict(t)) for t in tickets]
+    return {
+        "roomNumber": rn,
+        "summary": {
+            "totalFaults": len(serialized),
+            "openFaults": sum(1 for x in serialized if x["status"] != "Resolved"),
+            "resolvedFaults": sum(1 for x in serialized if x["status"] == "Resolved"),
+            "totalCost": round(sum(x["estimatedCost"] for x in serialized), 2),
+        },
+        "tickets": serialized,
+        "events": [
+            {
+                "id": str(e["id"]),
+                "ticketCode": e["ticket_code"],
+                "eventType": e["event_type"],
+                "actorEmail": e["actor_email"],
+                "actorName": e["actor_name"],
+                "actorRole": e["actor_role"],
+                "fromStatus": e["from_status"],
+                "toStatus": e["to_status"],
+                "assignedTo": e["assigned_to"],
+                "notes": e["notes"],
+                "createdAt": e["created_at"].isoformat() if e["created_at"] else None,
+            }
+            for e in events
+        ],
+    }
 
 
 # ---------------------------------------------------------------------------

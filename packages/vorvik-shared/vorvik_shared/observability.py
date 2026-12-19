@@ -11,6 +11,8 @@ from uuid import uuid4
 from fastapi import FastAPI, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 
+from vorvik_shared.audit import attach_universal_audit_middleware
+
 HTTP_REQUESTS_TOTAL = Counter(
     "vorvik_http_requests_total",
     "Total HTTP requests served by VORWIK microservices",
@@ -91,10 +93,11 @@ def _setup_otel_tracing(app: FastAPI, service_name: str) -> None:
 
 
 def setup_observability(app: FastAPI, service_name: str) -> None:
-    """Attach Prometheus /metrics, X-Correlation-ID structured JSON logs, and OpenTelemetry tracing."""
+    """Attach universal audit logging, Prometheus /metrics, X-Correlation-ID structured JSON logs, and OpenTelemetry tracing."""
     if getattr(app.state, "_vorvik_observability_ready", False):
         return
     app.state._vorvik_observability_ready = True
+    attach_universal_audit_middleware(app, service_name)
 
     @app.get("/metrics", include_in_schema=False)
     async def prometheus_metrics() -> Response:
