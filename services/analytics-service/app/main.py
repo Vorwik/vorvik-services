@@ -4,9 +4,13 @@ import asyncio
 import csv
 import io
 import logging
+import sys
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from sqlalchemy import text
@@ -62,6 +66,12 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="VORWIK Commercial Analytics & Accountant Exports Service", version="2.0.0", lifespan=lifespan)
 setup_observability(app, "analytics-service")
+
+import reporting_engine as _reporting_engine_mod  # noqa: E402
+import reporting_exports_schedules as _reporting_exports_mod  # noqa: E402
+
+app.include_router(_reporting_engine_mod.router)
+app.include_router(_reporting_exports_mod.router)
 
 async def _ensure_ota_commission_column(session: AsyncSession) -> None:
     try:

@@ -323,9 +323,16 @@ def build_xlsx_bytes(
                 c = ws.cell(row=hdr_row_idx, column=col_i)
                 c.fill = hdr_fill
                 c.font = hdr_font
+            ws.freeze_panes = f"A{hdr_row_idx + 1}"
 
         for r in sh.get("rows") or []:
             ws.append([_safe_excel_cell(v) for v in r])
+
+        last_data_row = ws.max_row
+        if headers and last_data_row >= hdr_row_idx:
+            from openpyxl.utils import get_column_letter
+
+            ws.auto_filter.ref = f"A{hdr_row_idx}:{get_column_letter(len(headers))}{last_data_row}"
 
         totals_row = sh.get("totalsRow")
         if totals_row:

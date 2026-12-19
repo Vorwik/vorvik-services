@@ -127,6 +127,8 @@
 
     { "source": "/api/v1/analytics/:path*", "destination": "/api/analytics.py" },
     { "source": "/api/v1/exports/:path*", "destination": "/api/analytics.py" },
+    { "source": "/api/v1/reports/:path*", "destination": "/api/analytics.py" },
+    { "source": "/api/v1/reports", "destination": "/api/analytics.py" },
 
     { "source": "/health", "destination": "/api/health.py" },
     { "source": "/", "destination": "/api/health.py" }
@@ -135,6 +137,10 @@
     {
       "path": "/api/v1/channels/sync-all",
       "schedule": "0 0 * * *"
+    },
+    {
+      "path": "/api/v1/reports/schedules/cron-run",
+      "schedule": "0 2 * * *"
     }
   ]
 }
