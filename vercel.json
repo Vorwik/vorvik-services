@@ -87,6 +87,8 @@
     { "source": "/api/v1/reputation/:path*", "destination": "/api/guest.py" },
     { "source": "/api/v1/reputation", "destination": "/api/guest.py" },
 
+    { "source": "/api/v1/billing/:path*", "destination": "/api/billing.py" },
+    { "source": "/api/v1/billing", "destination": "/api/billing.py" },
     { "source": "/api/v1/folios/:path*", "destination": "/api/billing.py" },
     { "source": "/api/v1/folios", "destination": "/api/billing.py" },
     { "source": "/api/v1/payments/:path*", "destination": "/api/billing.py" },

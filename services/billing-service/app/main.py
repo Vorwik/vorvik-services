@@ -30,6 +30,7 @@ from vorvik_shared.pdf import render_folio_invoice_pdf
 from vorvik_shared.phase3_schema import ensure_phase3_schema
 from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.phase24_b5_schema import ensure_phase24_b5_schema
+from vorvik_shared.phase30_billing_invoicing_schema import ensure_phase30_billing_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 from vorvik_shared.storage import download_bytes, generate_presigned_url, upload_bytes
 
@@ -107,6 +108,7 @@ async def init_billing_schema() -> None:
         ]:
             await session.execute(text(ddl))
         await ensure_phase3_schema(session)
+        await ensure_phase30_billing_schema(session)
         await session.commit()
 
 
@@ -264,6 +266,23 @@ _fin_proc_mod = importlib.util.module_from_spec(_fin_proc_spec)
 sys.modules["finance_cash_procurement_reports"] = _fin_proc_mod
 _fin_proc_spec.loader.exec_module(_fin_proc_mod)
 app.include_router(_fin_proc_mod.router)
+
+for _bil_mod_name in (
+    "billing_foundation",
+    "billing_taxes_discounts",
+    "billing_folios_bills_splits",
+    "billing_documents_refunds",
+    "billing_corporate_audit",
+):
+    _b_spec = importlib.util.spec_from_file_location(
+        _bil_mod_name, Path(__file__).resolve().parent / f"{_bil_mod_name}.py"
+    )
+    assert _b_spec is not None and _b_spec.loader is not None
+    _b_mod = importlib.util.module_from_spec(_b_spec)
+    sys.modules[_bil_mod_name] = _b_mod
+    _b_spec.loader.exec_module(_b_mod)
+    if hasattr(_b_mod, "router"):
+        app.include_router(_b_mod.router)
 
 _bil_schema_ready = False
 

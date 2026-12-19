@@ -2261,6 +2261,31 @@ async def record_desk_payment(
     )
     try:
         async with session.begin_nested():
+            fol = (
+                await session.execute(
+                    text(
+                        "SELECT id, currency, balance_amount FROM bil.folios "
+                        "WHERE organization_id = :org AND reservation_id = :code FOR UPDATE"
+                    ),
+                    {"org": ctx.organization_id, "code": code},
+                )
+            ).mappings().first()
+            if fol and Decimal(str(fol["balance_amount"] or 0)) > Decimal("0.00"):
+                rem_bal = Decimal(str(fol["balance_amount"]))
+                await session.execute(
+                    text(
+                        "INSERT INTO bil.payments (id, organization_id, folio_id, amount, currency, method, status, received_by) "
+                        "VALUES (:pid, :org, :fid, :amt, :cur, 'Cash', 'Captured', :by)"
+                    ),
+                    {"pid": str(uuid4()), "org": ctx.organization_id, "fid": str(fol["id"]), "amt": rem_bal, "cur": fol["currency"] or "USD", "by": ctx.email},
+                )
+                await session.execute(
+                    text(
+                        "INSERT INTO bil.folio_items (organization_id, folio_id, label, amount, currency, is_credit, window_no, category, charge_date, posted_by) "
+                        "VALUES (:org, :fid, 'Front Desk Payment Settlement', :amt, :cur, TRUE, 1, 'payment', CURRENT_DATE, :by)"
+                    ),
+                    {"org": ctx.organization_id, "fid": str(fol["id"]), "amt": -rem_bal, "cur": fol["currency"] or "USD", "by": ctx.email},
+                )
             await session.execute(
                 text(
                     "UPDATE bil.folios SET balance_amount = 0, status = 'Settled' "
@@ -4128,6 +4153,23 @@ async def run_night_audit(
         ).first()
         if fol:
             fid = str(fol[0])
+            already_posted = False
+            try:
+                async with session.begin_nested():
+                    dup_row = (
+                        await session.execute(
+                            text(
+                                "SELECT 1 FROM bil.folio_items WHERE organization_id = :org AND folio_id = :fid AND is_voided = FALSE "
+                                "AND source_ref IN (:sr1, :sr2) LIMIT 1"
+                            ),
+                            {"org": ctx.organization_id, "fid": fid, "sr1": f"room_stay:{stay['code']}", "sr2": f"night_audit_room:{stay['code']}:{bdate.isoformat()}"},
+                        )
+                    ).first()
+                    already_posted = dup_row is not None
+            except Exception:
+                already_posted = False
+            if already_posted:
+                continue
             await session.execute(
                 text(
                     """

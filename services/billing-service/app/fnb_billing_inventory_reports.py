@@ -260,6 +260,25 @@ async def _post_order_to_pms_folio(
 
     folio_id = str(folio["id"])
     folio_code = folio["code"]
+    src_ref = f"fnb_order:{ord_row['id']}"
+
+    # Idempotent check: never double-post the same F&B order to a guest folio
+    try:
+        async with session.begin_nested():
+            dup = (
+                await session.execute(
+                    text(
+                        "SELECT id FROM bil.folio_items WHERE organization_id = :org AND folio_id = :fid AND source_ref = :sr AND is_voided = FALSE LIMIT 1"
+                    ),
+                    {"org": org_id, "fid": folio_id, "sr": src_ref},
+                )
+            ).first()
+            if dup:
+                bal_cur = await _recompute_pms_folio(session, org_id, folio_id, folio["reservation_id"])
+                return folio_code, folio["reservation_id"], str(dup[0]), bal_cur
+    except Exception:
+        pass
+
     fi_id = str(uuid4())
     label = f"F&B {ord_row['order_number']} ({ord_row['table_label'] or 'Dining'})"[:250]
 
@@ -286,6 +305,16 @@ async def _post_order_to_pms_folio(
             "by": actor_email,
         },
     )
+    try:
+        async with session.begin_nested():
+            await session.execute(
+                text(
+                    "UPDATE bil.folio_items SET source_module = 'fnb', source_ref = :sr, service_date = :cd, business_date = :cd WHERE id = :id"
+                ),
+                {"sr": src_ref, "cd": date.today(), "id": fi_id},
+            )
+    except Exception:
+        pass
     new_bal = await _recompute_pms_folio(session, org_id, folio_id, folio["reservation_id"])
     await session.execute(
         text(
