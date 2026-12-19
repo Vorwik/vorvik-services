@@ -696,7 +696,7 @@ async def get_availability_quote(
 @app.get("/api/v1/tape-chart")
 async def get_tape_chart(
     start: date | None = Query(default=None),
-    days: int = Query(default=14, ge=7, le=31),
+    days: int = Query(default=14, ge=1, le=35),
     property_id: str | None = Query(default=None),
     ctx: TenantContext = Depends(require_auth),
     session: AsyncSession = Depends(get_db_session),

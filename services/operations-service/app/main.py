@@ -2257,6 +2257,7 @@ async def create_walk_in(
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase17_r2_schema(session)
+    await ensure_phase21_r3_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop_id = await _resolve_property_id(session, ctx)
     seq_val = (await session.execute(text("SELECT nextval('res.reservation_code_seq')"))).scalar()
@@ -2266,7 +2267,7 @@ async def create_walk_in(
         await session.execute(
             text(
                 """
-                SELECT id, room_number, room_type, housekeeping, occupancy, operational_status
+                SELECT id, room_number, room_type, room_type_id, base_rate_override, housekeeping, occupancy, operational_status
                 FROM prop.rooms
                 WHERE property_id = :pid AND (room_number = :rm OR room_key = :rm) AND is_active = TRUE
                 """
@@ -2281,9 +2282,94 @@ async def create_walk_in(
 
     room_num = rm["room_number"] if rm else body.room
     room_type = rm["room_type"] if rm else "Standard Room"
+    rt_id = str(rm["room_type_id"]) if rm and rm.get("room_type_id") else None
     ci = date.today()
     co = ci + timedelta(days=body.nights)
     await validate_unit_and_hierarchy_availability(session, prop_id, room_num, ci, co)
+
+    rt_row = (
+        await session.execute(
+            text(
+                """
+                SELECT id, name, base_rate
+                FROM prop.room_types
+                WHERE property_id = :pid AND (CAST(id AS text) = :rtid OR name = :rtname)
+                ORDER BY CASE WHEN CAST(id AS text) = :rtid THEN 0 ELSE 1 END
+                LIMIT 1
+                """
+            ),
+            {"pid": prop_id, "rtid": rt_id or "", "rtname": room_type},
+        )
+    ).mappings().first()
+    if not rt_id and rt_row:
+        rt_id = str(rt_row["id"])
+    raw_rate = (
+        rm.get("base_rate_override")
+        if rm and rm.get("base_rate_override") is not None
+        else (rt_row["base_rate"] if rt_row else 0)
+    )
+    nightly_rate = to_money(raw_rate)
+    policy = await load_property_stay_policy(session, ctx.organization_id, prop_id)
+    room_subtotal = to_money(nightly_rate * body.nights)
+    net_amt, tax_amt, gross_amt = compute_tax_breakdown(
+        room_subtotal, policy["taxRatePct"], policy["taxMode"]
+    )
+    currency = policy["currencyCode"] or "USD"
+    dates_short = f"{ci.strftime('%b %d')}–{co.strftime('%d')}" if ci.month == co.month else f"{ci.strftime('%b %d')}–{co.strftime('%b %d')}"
+    dates_full = f"{ci.strftime('%b %d')} – {co.strftime('%b %d, %Y')}"
+    nightly_brk = [
+        {"date": (ci + timedelta(days=i)).isoformat(), "rate": float(nightly_rate)}
+        for i in range(body.nights)
+    ]
+
+    res_id = str(uuid4())
+    await session.execute(
+        text(
+            """
+            INSERT INTO res.reservations (
+                id, organization_id, property_id, room_type_id, code, guest_name, guests_label,
+                email, phone, room_number, room_type, check_in_date, check_out_date,
+                dates_short, dates_full, nights, nightly_rate, subtotal_amount,
+                discount_amount, promo_code, service_charge_amount, tax_amount,
+                total_amount, paid_amount, currency, nightly_breakdown, special_requests,
+                channel, payment_status, booking_status, overview_status,
+                checked_in_at, actual_checkin_time
+            )
+            VALUES (
+                :id, :org, :prop, :rt_id, :code, :gn, '1 Adult',
+                :em, '', :rn, :rt, :ci, :co,
+                :ds, :df, :n, :nr, :sub,
+                0, NULL, 0, :tx,
+                :tot, 0, :cur, CAST(:brk AS jsonb), 'Walk-in check-in at front desk',
+                'Walk-In', 'Pending', 'Checked In', 'Checked In',
+                NOW(), :act_in
+            )
+            """
+        ),
+        {
+            "id": res_id,
+            "org": ctx.organization_id,
+            "prop": prop_id,
+            "rt_id": rt_id,
+            "code": code,
+            "gn": body.guestName.strip(),
+            "em": body.email.strip() or "walkin@guest.local",
+            "rn": room_num,
+            "rt": room_type,
+            "ci": ci,
+            "co": co,
+            "ds": dates_short,
+            "df": dates_full,
+            "n": body.nights,
+            "nr": nightly_rate,
+            "sub": net_amt,
+            "tx": tax_amt,
+            "tot": gross_amt,
+            "cur": currency[:3],
+            "brk": json.dumps(nightly_brk),
+            "act_in": local_hhmm_now(policy.get("timezone")),
+        },
+    )
 
     await session.execute(
         text(
@@ -2294,7 +2380,7 @@ async def create_walk_in(
             )
             VALUES (
                 :org, :prop, :code, :gn, :meta,
-                :room, :rt, 'Occupied', :eta, 0, 'in-house'
+                :room, :rt, 'Occupied', :eta, :bal, 'in-house'
             )
             """
         ),
@@ -2307,7 +2393,39 @@ async def create_walk_in(
             "room": room_num,
             "rt": room_type,
             "eta": co.strftime("%b %d"),
+            "bal": gross_amt,
         },
+    )
+    if float(gross_amt) > 0:
+        await post_stay_folio_adjustment(
+            session,
+            org_id=ctx.organization_id,
+            prop_id=prop_id,
+            reservation_code=code,
+            guest_name=body.guestName.strip(),
+            room_label=room_num,
+            stay_dates=dates_full,
+            currency=currency[:3],
+            label=f"Room Charge · {body.nights} Night{'s' if body.nights != 1 else ''} ({room_num})",
+            category="room",
+            gross_amount=gross_amt,
+            tax_amount=tax_amt,
+            posted_by=ctx.email,
+        )
+    await record_stay_event(
+        session,
+        org_id=ctx.organization_id,
+        prop_id=prop_id,
+        reservation_code=code,
+        event_type="checked_in",
+        room_number=room_num,
+        new_co_date=co,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_name=ctx.full_name,
+        actor_role=ctx.role,
+        notes=f"Walk-In Check-In · {body.nights} night(s) ({currency[:3]} {gross_amt})",
+        metadata={"channel": "Walk-In", "roomNumber": room_num, "nights": body.nights},
     )
     if rm:
         prev_op = derive_effective_operational_status(rm["occupancy"], rm["housekeeping"], rm["operational_status"])
