@@ -888,7 +888,8 @@ async def get_tape_chart(
                 SELECT code, guest_name, email, phone, room_number, room_type,
                        check_in_date, check_out_date, nights, nightly_rate, tax_amount,
                        paid_amount, total_amount, channel, payment_status, booking_status,
-                       special_requests, guest_id_type, guest_id_number
+                       special_requests, guest_id_type, guest_id_number,
+                       COALESCE(group_code, '') AS group_code
                 FROM res.reservations
                 WHERE organization_id = :org
                   AND property_id = :pid
@@ -970,6 +971,7 @@ async def get_tape_chart(
                 "bookingStatus": s["booking_status"],
                 "specialRequests": s["special_requests"] or "",
                 "hasGuestId": bool(s["guest_id_number"]),
+                "groupCode": s.get("group_code") or "",
             }
             for s in stay_rows
         ],
@@ -1013,7 +1015,8 @@ async def list_reservations(
                        COALESCE(guest_eta, '') AS guest_eta, COALESCE(vehicle_plate, '') AS vehicle_plate,
                        COALESCE(meal_plan_code, 'RO') AS meal_plan_code,
                        COALESCE(corporate_code, '') AS corporate_code,
-                       COALESCE(cancellation_reason, '') AS cancellation_reason
+                       COALESCE(cancellation_reason, '') AS cancellation_reason,
+                       COALESCE(group_code, '') AS group_code
                 FROM res.reservations
                 WHERE organization_id = :org_id AND property_id = :pid
                 ORDER BY created_at DESC
@@ -1057,6 +1060,7 @@ async def list_reservations(
             "mealPlanCode": r["meal_plan_code"] or "RO",
             "corporateCode": r["corporate_code"] or "",
             "cancellationReason": r["cancellation_reason"] or "",
+            "groupCode": r.get("group_code") or "",
         }
         for r in rows
     ]

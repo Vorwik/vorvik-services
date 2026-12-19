@@ -29,6 +29,7 @@ from vorvik_shared.observability import setup_observability
 from vorvik_shared.pdf import render_folio_invoice_pdf
 from vorvik_shared.phase3_schema import ensure_phase3_schema
 from vorvik_shared.phase7_schema import ensure_phase7_schema
+from vorvik_shared.phase24_b5_schema import ensure_phase24_b5_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 from vorvik_shared.storage import download_bytes, generate_presigned_url, upload_bytes
 
@@ -424,6 +425,7 @@ async def list_folios(
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
+    await ensure_phase24_b5_schema(session)
     prop = await _resolve_property(session, ctx, property_id)
     prop_id = str(prop["id"])
     curr = prop["currency_code"] or "USD"
@@ -433,7 +435,9 @@ async def list_folios(
             text(
                 """
                 SELECT id, code, reservation_id, guest_name, room_label, stay_dates,
-                       currency, total_amount, balance_amount, status
+                       currency, total_amount, balance_amount, status,
+                       COALESCE(group_code, '') AS group_code,
+                       COALESCE(is_master_folio, FALSE) AS is_master_folio
                 FROM bil.folios
                 WHERE organization_id = :org_id AND property_id = :pid
                 ORDER BY created_at DESC, code DESC
@@ -511,6 +515,8 @@ async def list_folios(
                 "window1Balance": float(to_money(max(Decimal("0.00"), w1_ch - w1_cr))),
                 "window2Total": float(to_money(w2_ch)),
                 "window2Balance": float(to_money(max(Decimal("0.00"), w2_ch - w2_cr))),
+                "groupCode": f.get("group_code") or "",
+                "isMasterFolio": bool(f.get("is_master_folio", False)),
                 "charges": charges_out,
             }
         )
