@@ -42,8 +42,17 @@ from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.phase12a_schema import ensure_phase12a_schema
 from vorvik_shared.phase16_r1_schema import ensure_phase16_r1_schema
 from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
+from vorvik_shared.phase21_r3_schema import ensure_phase21_r3_schema
 from vorvik_shared.pricing import PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
+from vorvik_shared.stay_folio_sync import (
+    compute_extension_financials,
+    compute_room_move_financials,
+    load_property_stay_policy,
+    post_stay_folio_adjustment,
+    record_stay_event,
+    to_money,
+)
 
 DEFAULT_ORG_ID = "11111111-1111-1111-1111-111111111111"
 ALDER_PROP_ID = "22222222-2222-2222-2222-222222222221"
@@ -459,11 +468,27 @@ class CreateReservationRequest(BaseModel):
 
 class ModifyNightsRequest(BaseModel):
     delta: int
+    rateMode: str = Field(default="original_rate", pattern="^(original_rate|current_rate|custom_rate)$")
+    customNightlyRate: float | None = Field(default=None, ge=0.0)
+    earlyDepartureFee: float = Field(default=0.0, ge=0.0)
+    reason: str = Field(default="", max_length=300)
+
+
+class ExtendStayRequest(BaseModel):
+    newCheckOutDate: date | None = None
+    deltaNights: int | None = None
+    rateMode: str = Field(default="original_rate", pattern="^(original_rate|current_rate|custom_rate)$")
+    customNightlyRate: float | None = Field(default=None, ge=0.0)
+    earlyDepartureFee: float = Field(default=0.0, ge=0.0)
+    reason: str = Field(default="", max_length=300)
 
 
 class MoveRoomRequest(BaseModel):
     newRoomNumber: str = Field(min_length=1, max_length=32)
     reason: str = Field(default="Guest request / room move", min_length=2, max_length=300)
+    rateStrategy: str = Field(default="keep_original", pattern="^(keep_original|use_target_rate|custom_rate)$")
+    customNightlyRate: float | None = Field(default=None, ge=0.0)
+    overrideDirtyRoom: bool = False
 
 
 class CancelReservationRequest(BaseModel):
@@ -1328,14 +1353,17 @@ async def move_reservation_room(
     ctx: TenantContext = Depends(require_permission("reservations:write")),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Atomic pre-arrival or mid-stay room move (protected by btree_gist + OOO check + auto-turnover)."""
+    """Atomic pre-arrival or mid-stay room move with rate upgrade/downgrade folio adjustment & readiness gate."""
     await ensure_phase16_r1_schema(session)
+    await ensure_phase21_r3_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     res = (
         await session.execute(
             text(
                 """
-                SELECT id, property_id, room_number, room_type, check_in_date, check_out_date, booking_status
+                SELECT id, property_id, guest_name, room_number, room_type, room_type_id,
+                       check_in_date, check_out_date, dates_full, nights, nightly_rate,
+                       tax_amount, total_amount, currency, booking_status
                 FROM res.reservations
                 WHERE organization_id = :org AND code = :code
                 FOR UPDATE
@@ -1346,7 +1374,7 @@ async def move_reservation_room(
     ).mappings().first()
     if not res:
         raise HTTPException(status_code=404, detail="Reservation not found")
-    if res["booking_status"] in ("Cancelled", "Checked Out"):
+    if res["booking_status"] in ("Cancelled", "Checked Out", "No-Show"):
         raise HTTPException(status_code=409, detail=f"Cannot move room for {res['booking_status']} reservation")
 
     prop_id = str(res["property_id"])
@@ -1356,10 +1384,12 @@ async def move_reservation_room(
         await session.execute(
             text(
                 """
-                SELECT room_number, room_type, room_type_id, occupancy, housekeeping
-                FROM prop.rooms
-                WHERE organization_id = :org AND property_id = :pid
-                  AND (room_number = :rn OR room_key = :rn) AND is_active = TRUE
+                SELECT r.room_number, r.room_type, r.room_type_id, r.occupancy, r.housekeeping,
+                       r.operational_status, r.base_rate_override, COALESCE(rt.base_rate, 0) AS type_base_rate
+                FROM prop.rooms r
+                LEFT JOIN prop.room_types rt ON rt.id = r.room_type_id
+                WHERE r.organization_id = :org AND r.property_id = :pid
+                  AND (r.room_number = :rn OR r.room_key = :rn) AND r.is_active = TRUE
                 """
             ),
             {"org": ctx.organization_id, "pid": prop_id, "rn": body.newRoomNumber.strip()},
@@ -1367,6 +1397,16 @@ async def move_reservation_room(
     ).mappings().first()
     if not target:
         raise HTTPException(status_code=404, detail=f"Target room '{body.newRoomNumber}' not found in property")
+    if target["room_number"] == old_room:
+        raise HTTPException(status_code=409, detail=f"Guest is already assigned to {old_room}")
+
+    if res["booking_status"] == "Checked In":
+        target_hk = target["housekeeping"] or "Available"
+        if target_hk not in ("Inspected", "Clean") and not body.overrideDirtyRoom:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Target room {target['room_number']} is '{target_hk}'. Housekeeping must inspect it first (or set overrideDirtyRoom).",
+            )
 
     await validate_unit_and_hierarchy_availability(
         session,
@@ -1376,12 +1416,35 @@ async def move_reservation_room(
         res["check_out_date"],
         exclude_reservation_id=str(res["id"]),
     )
+
+    policy = await load_property_stay_policy(session, ctx.organization_id, prop_id)
+    target_rate = (
+        Decimal(str(target["base_rate_override"]))
+        if target.get("base_rate_override") is not None
+        else Decimal(str(target.get("type_base_rate") or res["nightly_rate"] or 0))
+    )
+    move_fin = compute_room_move_financials(
+        old_nightly_rate=Decimal(str(res["nightly_rate"] or 0)),
+        target_room_rate=target_rate,
+        check_in_date=res["check_in_date"],
+        check_out_date=res["check_out_date"],
+        strategy=body.rateStrategy,
+        custom_nightly_rate=body.customNightlyRate,
+        tax_rate_pct=policy["taxRatePct"],
+        tax_mode=policy["taxMode"],
+    )
+
     try:
         await session.execute(
             text(
                 """
                 UPDATE res.reservations
-                SET room_number = :new_rm, room_type = :new_rt, room_type_id = :new_rt_id
+                SET room_number = :new_rm,
+                    room_type = :new_rt,
+                    room_type_id = :new_rt_id,
+                    nightly_rate = :nrate,
+                    tax_amount = GREATEST(0, COALESCE(tax_amount, 0) + :tdelta),
+                    room_move_count = COALESCE(room_move_count, 0) + 1
                 WHERE id = :id
                 """
             ),
@@ -1389,6 +1452,8 @@ async def move_reservation_room(
                 "new_rm": target["room_number"],
                 "new_rt": target["room_type"],
                 "new_rt_id": str(target["room_type_id"]) if target["room_type_id"] else None,
+                "nrate": to_money(move_fin["newNightlyRate"]),
+                "tdelta": to_money(move_fin["taxDelta"]),
                 "id": str(res["id"]),
             },
         )
@@ -1400,6 +1465,36 @@ async def move_reservation_room(
                 detail=f"Cannot move to {target['room_number']}: overlapping reservation exists",
             ) from exc
         raise
+
+    # Update folio room_label and post rate delta if upgrade/downgrade priced
+    await session.execute(
+        text(
+            "UPDATE bil.folios SET room_label = :rm WHERE organization_id = :org AND reservation_id = :code"
+        ),
+        {"rm": target["room_number"], "org": ctx.organization_id, "code": code},
+    )
+    folio_sync: dict | None = None
+    if move_fin["grossDelta"] != 0.0:
+        direction = "Upgrade" if move_fin["grossDelta"] > 0 else "Downgrade Credit"
+        lbl = (
+            f"Room {direction}: {old_room} → {target['room_number']} "
+            f"({move_fin['remainingNights']} rem. nt @ {policy['currencyCode']} {move_fin['newNightlyRate']:.2f})"
+        )
+        folio_sync = await post_stay_folio_adjustment(
+            session,
+            org_id=ctx.organization_id,
+            prop_id=prop_id,
+            reservation_code=code,
+            guest_name=res["guest_name"],
+            room_label=target["room_number"],
+            stay_dates=res["dates_full"] or "",
+            currency=res.get("currency") or policy["currencyCode"],
+            label=lbl,
+            category="room" if move_fin["grossDelta"] > 0 else "room_adjustment",
+            gross_amount=move_fin["grossDelta"],
+            tax_amount=move_fin["taxDelta"],
+            posted_by=ctx.email,
+        )
 
     # Sync Front Desk & Room statuses
     await session.execute(
@@ -1453,11 +1548,11 @@ async def move_reservation_room(
         await session.execute(
             text(
                 """
-                UPDATE prop.rooms SET occupancy = 'Occupied', operational_status = 'Occupied'
+                UPDATE prop.rooms SET occupancy = 'Occupied', operational_status = 'Occupied', occupant_or_note = :gn
                 WHERE property_id = :pid AND room_number = :new_rm
                 """
             ),
-            {"pid": prop_id, "new_rm": target["room_number"]},
+            {"gn": res["guest_name"], "pid": prop_id, "new_rm": target["room_number"]},
         )
         if old_rm_row:
             await record_room_status_change(
@@ -1526,6 +1621,22 @@ async def move_reservation_room(
             },
         )
 
+    await record_stay_event(
+        session,
+        org_id=ctx.organization_id,
+        prop_id=prop_id,
+        reservation_code=code,
+        event_type="room_moved",
+        room_number=target["room_number"],
+        previous_room=old_room,
+        rate_delta=move_fin["grossDelta"],
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_name=ctx.full_name,
+        actor_role=ctx.role,
+        notes=f"{body.reason} (strategy: {move_fin['strategy']})",
+        metadata=move_fin,
+    )
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
@@ -1535,7 +1646,12 @@ async def move_reservation_room(
         property_id=prop_id,
         action="reservation.room_moved",
         entity_ref=code,
-        metadata={"oldRoom": old_room, "newRoom": target["room_number"]},
+        metadata={
+            "oldRoom": old_room,
+            "newRoom": target["room_number"],
+            "rateStrategy": move_fin["strategy"],
+            "grossDelta": move_fin["grossDelta"],
+        },
         reason=body.reason,
         ip_address=_client_ip(request),
     )
@@ -1545,22 +1661,35 @@ async def move_reservation_room(
         "oldRoom": old_room,
         "newRoom": target["room_number"],
         "newRoomType": target["room_type"],
+        **move_fin,
+        "balance": folio_sync["balance"] if folio_sync else None,
     }
 
 
-@app.patch("/api/v1/reservations/{code}/nights")
-async def update_reservation_nights(
+async def _apply_stay_extension_change(
+    *,
+    session: AsyncSession,
+    ctx: TenantContext,
+    request: Request,
     code: str,
-    body: ModifyNightsRequest,
-    ctx: TenantContext = Depends(require_permission("reservations:write")),
-    session: AsyncSession = Depends(get_db_session),
-):
+    new_co_date: date | None,
+    delta_nights: int | None,
+    rate_mode: str,
+    custom_nightly_rate: float | None,
+    early_departure_fee: float,
+    reason: str,
+) -> dict:
+    await ensure_phase16_r1_schema(session)
+    await ensure_phase21_r3_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     row = (
         await session.execute(
             text(
                 """
-                SELECT id, check_in_date, nights, property_id, room_number FROM res.reservations
+                SELECT id, guest_name, check_in_date, check_out_date, nights, property_id,
+                       room_number, room_type, room_type_id, nightly_rate, tax_amount,
+                       total_amount, currency, channel, booking_status
+                FROM res.reservations
                 WHERE organization_id = :org_id AND code = :code
                 FOR UPDATE
                 """
@@ -1570,32 +1699,96 @@ async def update_reservation_nights(
     ).mappings().first()
     if not row:
         raise HTTPException(status_code=404, detail="Reservation not found")
+    if row["booking_status"] in ("Cancelled", "Checked Out", "No-Show"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot modify dates for a '{row['booking_status']}' reservation.",
+        )
 
-    new_nights = max(1, row["nights"] + body.delta)
-    new_co = row["check_in_date"] + timedelta(days=new_nights)
+    ci: date = row["check_in_date"]
+    old_co: date = row["check_out_date"]
+    old_nights = int(row["nights"] or (old_co - ci).days or 1)
 
-    await ensure_phase16_r1_schema(session)
+    if new_co_date is not None:
+        new_co = new_co_date
+        new_nights = (new_co - ci).days
+    elif delta_nights is not None:
+        new_nights = max(1, old_nights + delta_nights)
+        new_co = ci + timedelta(days=new_nights)
+    else:
+        raise HTTPException(status_code=422, detail="Provide newCheckOutDate or deltaNights.")
+
+    if new_nights < 1 or new_co <= ci:
+        raise HTTPException(status_code=422, detail="Check-out date must be at least 1 night after check-in date.")
+    if new_co == old_co:
+        return {
+            "id": code,
+            "nights": old_nights,
+            "checkOutDate": old_co.isoformat(),
+            "deltaNights": 0,
+            "netTotalDelta": 0.0,
+        }
+
+    prop_id = str(row["property_id"])
     await validate_unit_and_hierarchy_availability(
         session,
-        str(row["property_id"]),
+        prop_id,
         row["room_number"],
-        row["check_in_date"],
+        ci,
         new_co,
         exclude_reservation_id=str(row["id"]),
     )
 
-    dates_short = f"{row['check_in_date'].strftime('%b %d')} – {new_co.strftime('%d')}"
-    dates_full = f"{row['check_in_date'].strftime('%b %d')} – {new_co.strftime('%b %d')}"
+    policy = await load_property_stay_policy(session, ctx.organization_id, prop_id)
+    effective_rate = Decimal(str(row["nightly_rate"] or 0))
+    if rate_mode == "custom_rate" and custom_nightly_rate is not None:
+        effective_rate = to_money(custom_nightly_rate)
+    elif rate_mode == "current_rate":
+        rt_row = (
+            await session.execute(
+                text(
+                    "SELECT COALESCE(r.base_rate_override, rt.base_rate, :fallback) AS live_rate "
+                    "FROM prop.rooms r LEFT JOIN prop.room_types rt ON rt.id = r.room_type_id "
+                    "WHERE r.property_id = :pid AND r.room_number = :rm LIMIT 1"
+                ),
+                {"pid": prop_id, "rm": row["room_number"], "fallback": effective_rate},
+            )
+        ).mappings().first()
+        if rt_row and rt_row["live_rate"] is not None:
+            effective_rate = to_money(rt_row["live_rate"])
+
+    fin = compute_extension_financials(
+        old_nights=old_nights,
+        new_nights=new_nights,
+        effective_rate=effective_rate,
+        early_departure_fee=early_departure_fee if new_nights < old_nights else 0.0,
+        tax_rate_pct=policy["taxRatePct"],
+        tax_mode=policy["taxMode"],
+    )
+
+    dates_short = f"{ci.strftime('%b %d')} – {new_co.strftime('%d')}"
+    dates_full = f"{ci.strftime('%b %d')} – {new_co.strftime('%b %d')}"
     try:
         await session.execute(
             text(
                 """
                 UPDATE res.reservations
-                SET nights = :n, check_out_date = :co, dates_short = :ds, dates_full = :df
+                SET nights = :n,
+                    check_out_date = :co,
+                    dates_short = :ds,
+                    dates_full = :df,
+                    tax_amount = GREATEST(0, COALESCE(tax_amount, 0) + :tax_delta)
                 WHERE id = :id
                 """
             ),
-            {"n": new_nights, "co": new_co, "ds": dates_short, "df": dates_full, "id": str(row["id"])},
+            {
+                "n": new_nights,
+                "co": new_co,
+                "ds": dates_short,
+                "df": dates_full,
+                "tax_delta": to_money(fin["roomTaxDelta"] + fin["earlyDepartureTax"]),
+                "id": str(row["id"]),
+            },
         )
     except (IntegrityError, DBAPIError) as exc:
         await session.rollback()
@@ -1605,6 +1798,108 @@ async def update_reservation_nights(
                 detail="Cannot extend stay: room is booked for overlapping dates",
             ) from exc
         raise
+
+    # Post folio charge/credit line + recalculate folio & front desk balance
+    channel_lbl = row.get("channel") or "Direct"
+    await session.execute(
+        text(
+            """
+            UPDATE ops.front_desk_items
+            SET meta = :meta, eta_or_time = :eta
+            WHERE organization_id = :org AND code = :code
+            """
+        ),
+        {
+            "meta": f"{channel_lbl} · {new_nights} Night{'s' if new_nights != 1 else ''}",
+            "eta": new_co.strftime("%b %d") if row["booking_status"] == "Checked In" else ci.strftime("%b %d"),
+            "org": ctx.organization_id,
+            "code": code,
+        },
+    )
+    await session.execute(
+        text(
+            "UPDATE bil.folios SET stay_dates = :sd WHERE organization_id = :org AND reservation_id = :code"
+        ),
+        {"sd": dates_full, "org": ctx.organization_id, "code": code},
+    )
+
+    folio_res = None
+    if fin["roomGrossDelta"] != 0.0:
+        sign_lbl = f"+{fin['deltaNights']}" if fin["deltaNights"] > 0 else f"{fin['deltaNights']}"
+        adj_title = (
+            f"Stay Extension ({sign_lbl} Night{'s' if abs(fin['deltaNights']) != 1 else ''} → {new_co.isoformat()})"
+            if fin["deltaNights"] > 0
+            else f"Early Departure Room Credit ({sign_lbl} Night{'s' if abs(fin['deltaNights']) != 1 else ''} → {new_co.isoformat()})"
+        )
+        folio_res = await post_stay_folio_adjustment(
+            session,
+            org_id=ctx.organization_id,
+            prop_id=prop_id,
+            reservation_code=code,
+            guest_name=row["guest_name"],
+            room_label=row["room_number"],
+            stay_dates=dates_full,
+            currency=row.get("currency") or policy["currencyCode"],
+            label=adj_title,
+            category="room" if fin["deltaNights"] > 0 else "room_adjustment",
+            gross_amount=fin["roomGrossDelta"],
+            tax_amount=fin["roomTaxDelta"],
+            posted_by=ctx.email,
+        )
+    if fin["earlyDepartureGross"] > 0.0:
+        folio_res = await post_stay_folio_adjustment(
+            session,
+            org_id=ctx.organization_id,
+            prop_id=prop_id,
+            reservation_code=code,
+            guest_name=row["guest_name"],
+            room_label=row["room_number"],
+            stay_dates=dates_full,
+            currency=row.get("currency") or policy["currencyCode"],
+            label=f"Early Departure Fee ({old_co.isoformat()} → {new_co.isoformat()})",
+            category="fee",
+            gross_amount=fin["earlyDepartureGross"],
+            tax_amount=fin["earlyDepartureTax"],
+            posted_by=ctx.email,
+        )
+
+    evt_type = "stay_extended" if fin["deltaNights"] > 0 else "stay_shortened"
+    await record_stay_event(
+        session,
+        org_id=ctx.organization_id,
+        prop_id=prop_id,
+        reservation_code=code,
+        event_type=evt_type,
+        room_number=row["room_number"],
+        previous_co_date=old_co,
+        new_co_date=new_co,
+        fee_amount=fin["earlyDepartureGross"],
+        rate_delta=fin["roomGrossDelta"],
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_name=ctx.full_name,
+        actor_role=ctx.role,
+        notes=reason or f"{old_nights} → {new_nights} nights ({rate_mode})",
+        metadata=fin,
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action=f"reservation.{evt_type}",
+        entity_ref=code,
+        reason=reason,
+        metadata={
+            "oldCheckOut": old_co.isoformat(),
+            "newCheckOut": new_co.isoformat(),
+            "deltaNights": fin["deltaNights"],
+            "netTotalDelta": fin["netTotalDelta"],
+        },
+        ip_address=_client_ip(request),
+    )
     await write_outbox_event(
         session,
         organization_id=ctx.organization_id,
@@ -1612,11 +1907,66 @@ async def update_reservation_nights(
         aggregate_type="reservation",
         aggregate_id=UUID(str(row["id"])),
         event_type="reservation.modified",
-        payload={"code": code, "nights": new_nights},
+        payload={"code": code, "nights": new_nights, "checkOutDate": new_co.isoformat()},
     )
     await session.commit()
     trigger_outbox_relay()
-    return {"id": code, "nights": new_nights, "checkOutDate": new_co.isoformat()}
+    return {
+        "id": code,
+        "nights": new_nights,
+        "previousCheckOutDate": old_co.isoformat(),
+        "checkOutDate": new_co.isoformat(),
+        "datesShort": dates_short,
+        "datesFull": dates_full,
+        **fin,
+        "totalAmount": folio_res["total"] if folio_res else float(row.get("total_amount") or 0),
+        "balance": folio_res["balance"] if folio_res else None,
+    }
+
+
+@app.patch("/api/v1/reservations/{code}/nights")
+async def update_reservation_nights(
+    code: str,
+    body: ModifyNightsRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("reservations:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    return await _apply_stay_extension_change(
+        session=session,
+        ctx=ctx,
+        request=request,
+        code=code,
+        new_co_date=None,
+        delta_nights=body.delta,
+        rate_mode=body.rateMode,
+        custom_nightly_rate=body.customNightlyRate,
+        early_departure_fee=body.earlyDepartureFee,
+        reason=body.reason,
+    )
+
+
+@app.post("/api/v1/reservations/{code}/extend-stay")
+async def extend_or_shorten_stay(
+    code: str,
+    body: ExtendStayRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("reservations:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Enterprise Stay Extension / Early Departure with rate mode & automatic folio charge/credit sync."""
+    return await _apply_stay_extension_change(
+        session=session,
+        ctx=ctx,
+        request=request,
+        code=code,
+        new_co_date=body.newCheckOutDate,
+        delta_nights=body.deltaNights,
+        rate_mode=body.rateMode,
+        custom_nightly_rate=body.customNightlyRate,
+        early_departure_fee=body.earlyDepartureFee,
+        reason=body.reason,
+    )
 
 
 @app.post("/api/v1/reservations/{code}/cancel")

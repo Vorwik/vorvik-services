@@ -231,7 +231,7 @@ class StatefulR7Session(r4_mod.StatefulR4Session):
                 for ev in st.lost_found_events
                 if ev["organization_id"] == p["org"] and ev["item_id"] == p["iid"]
             ]
-            rows.sort(key=lambda x: x["created_at"], reverse=True)
+            rows.sort(key=lambda x: (x["created_at"], st.lost_found_events.index(x)), reverse=True)
             return _FakeR7Result(rows)
 
         # UPDATE lost_and_found (notify, claim, dispose, patch)

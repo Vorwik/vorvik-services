@@ -33,6 +33,7 @@ from vorvik_shared.observability import setup_observability
 from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.phase12a_schema import ensure_phase12a_schema
 from vorvik_shared.phase16_r1_schema import ensure_phase16_r1_schema
+from vorvik_shared.phase21_r3_schema import ensure_phase21_r3_schema
 from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
 from vorvik_shared.pricing import PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
@@ -435,6 +436,11 @@ class UpdateSettingsRequest(BaseModel):
     googleReviewUrl: str | None = Field(default=None, max_length=500)
     mapUrl: str | None = Field(default=None, max_length=500)
     returningPromoCode: str | None = Field(default=None, max_length=40)
+    earlyCheckinFeeType: str | None = Field(default=None, pattern="^(percent_nightly|flat|none)$")
+    earlyCheckinFeeValue: Decimal | None = Field(default=None, ge=Decimal("0"))
+    lateCheckoutFeeType: str | None = Field(default=None, pattern="^(percent_nightly|flat|none)$")
+    lateCheckoutFeeValue: Decimal | None = Field(default=None, ge=Decimal("0"))
+    lateCheckoutCutoffTime: str | None = Field(default=None, max_length=10)
 
 
 class RoomTypeCreateRequest(BaseModel):
@@ -572,6 +578,7 @@ async def list_properties(
         return cached
 
     await set_tenant_rls_context(session, ctx.organization_id)
+    await ensure_phase21_r3_schema(session)
     rows = (
         await session.execute(
             text(
@@ -584,7 +591,12 @@ async def list_properties(
                        COALESCE(owner_phone, '') AS owner_phone,
                        COALESCE(google_review_url, '') AS google_review_url,
                        COALESCE(map_url, '') AS map_url,
-                       COALESCE(returning_promo_code, '') AS returning_promo_code
+                       COALESCE(returning_promo_code, '') AS returning_promo_code,
+                       COALESCE(early_checkin_fee_type, 'percent_nightly') AS early_checkin_fee_type,
+                       COALESCE(early_checkin_fee_value, 50.00) AS early_checkin_fee_value,
+                       COALESCE(late_checkout_fee_type, 'percent_nightly') AS late_checkout_fee_type,
+                       COALESCE(late_checkout_fee_value, 50.00) AS late_checkout_fee_value,
+                       COALESCE(late_checkout_cutoff_time, '14:00') AS late_checkout_cutoff_time
                 FROM prop.properties
                 WHERE organization_id = :org_id
                 ORDER BY created_at ASC, rooms_count DESC
@@ -628,6 +640,11 @@ async def list_properties(
             "googleReviewUrl": r["google_review_url"] or "",
             "mapUrl": r["map_url"] or "",
             "returningPromoCode": r["returning_promo_code"] or "",
+            "earlyCheckinFeeType": r["early_checkin_fee_type"] or "percent_nightly",
+            "earlyCheckinFeeValue": float(r["early_checkin_fee_value"] if r["early_checkin_fee_value"] is not None else 50.0),
+            "lateCheckoutFeeType": r["late_checkout_fee_type"] or "percent_nightly",
+            "lateCheckoutFeeValue": float(r["late_checkout_fee_value"] if r["late_checkout_fee_value"] is not None else 50.0),
+            "lateCheckoutCutoffTime": r["late_checkout_cutoff_time"] or "14:00",
         }
         for r in rows
         if has_wildcard or str(r["id"]) in allowed
@@ -735,6 +752,7 @@ async def update_property_settings(
     session: AsyncSession = Depends(get_db_session),
 ):
     await set_tenant_rls_context(session, ctx.organization_id)
+    await ensure_phase21_r3_schema(session)
     curr_code = (body.currencyCode or body.currency.split(" ")[0] or "USD").upper()[:8]
     tax_mode = (body.taxMode or "exclusive").lower()
     if tax_mode not in ("exclusive", "inclusive"):
@@ -774,7 +792,12 @@ async def update_property_settings(
                     owner_phone = COALESCE(:owner_phone, owner_phone),
                     google_review_url = COALESCE(:review_url, google_review_url),
                     map_url = COALESCE(:map_url, map_url),
-                    returning_promo_code = COALESCE(:ret_promo, returning_promo_code)
+                    returning_promo_code = COALESCE(:ret_promo, returning_promo_code),
+                    early_checkin_fee_type = COALESCE(:eci_type, early_checkin_fee_type),
+                    early_checkin_fee_value = COALESCE(:eci_val, early_checkin_fee_value),
+                    late_checkout_fee_type = COALESCE(:lco_type, late_checkout_fee_type),
+                    late_checkout_fee_value = COALESCE(:lco_val, late_checkout_fee_value),
+                    late_checkout_cutoff_time = COALESCE(:lco_cut, late_checkout_cutoff_time)
                 WHERE organization_id = :org_id AND (slug = :slug OR CAST(id AS text) = :slug)
                 RETURNING id, slug
                 """
@@ -805,6 +828,11 @@ async def update_property_settings(
                 "review_url": body.googleReviewUrl.strip() if body.googleReviewUrl is not None else None,
                 "map_url": body.mapUrl.strip() if body.mapUrl is not None else None,
                 "ret_promo": body.returningPromoCode.strip().upper() if body.returningPromoCode is not None else None,
+                "eci_type": body.earlyCheckinFeeType,
+                "eci_val": body.earlyCheckinFeeValue,
+                "lco_type": body.lateCheckoutFeeType,
+                "lco_val": body.lateCheckoutFeeValue,
+                "lco_cut": body.lateCheckoutCutoffTime.strip() if body.lateCheckoutCutoffTime is not None else None,
                 "org_id": ctx.organization_id,
                 "slug": slug,
             },

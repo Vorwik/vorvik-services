@@ -41,7 +41,18 @@ from vorvik_shared.phase16_r1_schema import ensure_phase16_r1_schema
 from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
 from vorvik_shared.phase18_r4_schema import ensure_phase18_r4_schema
 from vorvik_shared.phase19_r6_schema import ensure_phase19_r6_schema
+from vorvik_shared.phase21_r3_schema import ensure_phase21_r3_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
+from vorvik_shared.stay_folio_sync import (
+    compute_early_checkin_quote,
+    compute_late_checkout_quote,
+    compute_tax_breakdown,
+    load_property_stay_policy,
+    local_hhmm_now,
+    post_stay_folio_adjustment,
+    record_stay_event,
+    record_stay_payment_atomic,
+)
 
 logger = logging.getLogger("vorvik.operations")
 
@@ -270,14 +281,34 @@ class CheckInRequest(BaseModel):
     guestIdNumber: str = ""
     guestNationality: str = ""
     guestAddress: str = ""
+    roomNumber: str = ""
     overrideDirtyRoom: bool = False
     overrideDnr: bool = False
     overrideReason: str = ""
+    earlyCheckinAction: str = Field(default="none", pattern="^(none|charge|waive)$")
+    earlyCheckinAmount: float | None = Field(default=None, ge=0.0)
+    earlyCheckinTime: str = Field(default="", max_length=10)
+    earlyCheckinReason: str = Field(default="", max_length=300)
 
 
 class CheckOutRequest(BaseModel):
     allowUnsettled: bool = False
     reason: str = ""
+    lateCheckoutAction: str = Field(default="none", pattern="^(none|charge|waive)$")
+    lateCheckoutAmount: float | None = Field(default=None, ge=0.0)
+    lateCheckoutTime: str = Field(default="", max_length=10)
+    lateCheckoutReason: str = Field(default="", max_length=300)
+    collectPaymentAmount: float = Field(default=0.0, ge=0.0)
+    paymentMethod: str = Field(default="Card", max_length=32)
+    paymentReference: str = Field(default="", max_length=80)
+
+
+class StayTimeRequest(BaseModel):
+    requestType: str = Field(pattern="^(early_checkin|late_checkout)$")
+    requestedTime: str = Field(min_length=4, max_length=10)
+    feeAction: str = Field(default="none", pattern="^(none|charge|waive)$")
+    feeAmount: float | None = Field(default=None, ge=0.0)
+    reason: str = Field(default="", max_length=300)
 
 
 class AssignRoomRequest(BaseModel):
@@ -358,6 +389,7 @@ async def list_front_desk(
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase7_schema(session)
+    await ensure_phase21_r3_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     prop_id = await _resolve_property_id(session, ctx, property_id)
     rows = (
@@ -371,7 +403,18 @@ async def list_front_desk(
                        ) AS live_readiness,
                        r.occupancy AS room_occupancy,
                        f.eta_or_time, f.balance, f.queue,
+                       COALESCE(f.early_checkin_approved, FALSE) AS early_checkin_approved,
+                       COALESCE(f.early_checkin_time, '') AS early_checkin_time,
+                       COALESCE(f.early_checkin_fee, 0) AS early_checkin_fee,
+                       COALESCE(f.late_checkout_approved, FALSE) AS late_checkout_approved,
+                       COALESCE(f.late_checkout_time, '') AS late_checkout_time,
+                       COALESCE(f.late_checkout_fee, 0) AS late_checkout_fee,
                        res.email, res.phone, res.check_in_date, res.check_out_date,
+                       COALESCE(res.nights, 1) AS nights,
+                       COALESCE(res.nightly_rate, 0) AS nightly_rate,
+                       COALESCE(res.total_amount, 0) AS total_amount,
+                       COALESCE(res.paid_amount, 0) AS paid_amount,
+                       COALESCE(res.room_move_count, 0) AS room_move_count,
                        res.guest_id_type, res.guest_id_number, res.guest_nationality, res.guest_address,
                        res.checkin_token, COALESCE(res.pre_checkin_completed, FALSE) AS pre_checkin_completed,
                        COALESCE(res.guest_eta, '') AS guest_eta, COALESCE(res.vehicle_plate, '') AS vehicle_plate,
@@ -403,6 +446,17 @@ async def list_front_desk(
             "etaOrTime": r["eta_or_time"],
             "balance": float(r["balance"]),
             "queue": r["queue"],
+            "nights": int(r["nights"] or 1),
+            "nightlyRate": float(r["nightly_rate"] or 0),
+            "totalAmount": float(r["total_amount"] or 0),
+            "paidAmount": float(r["paid_amount"] or 0),
+            "roomMoveCount": int(r["room_move_count"] or 0),
+            "earlyCheckinApproved": bool(r["early_checkin_approved"]),
+            "earlyCheckinTime": r["early_checkin_time"] or "",
+            "earlyCheckinFee": float(r["early_checkin_fee"] or 0),
+            "lateCheckoutApproved": bool(r["late_checkout_approved"]),
+            "lateCheckoutTime": r["late_checkout_time"] or "",
+            "lateCheckoutFee": float(r["late_checkout_fee"] or 0),
             "email": r["email"] or "",
             "phone": r["phone"] or "",
             "checkInDate": r["check_in_date"].isoformat() if r["check_in_date"] else None,
@@ -423,6 +477,407 @@ async def list_front_desk(
     ]
 
 
+@app.get("/api/v1/front-desk/{code}/stay-summary")
+async def get_stay_lifecycle_summary(
+    code: str,
+    ctx: TenantContext = Depends(require_permission("operations:front_desk")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Return full Mews/OPERA-grade stay folio, Early C/I & Late C/O fee quotes, policy, and stay event log."""
+    await ensure_phase21_r3_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+
+    res = (
+        await session.execute(
+            text(
+                """
+                SELECT r.code, r.property_id, r.guest_name, r.email, r.phone,
+                       r.room_number, r.room_type, r.check_in_date, r.check_out_date,
+                       r.dates_full, r.nights, r.nightly_rate, r.tax_amount,
+                       r.total_amount, r.paid_amount, r.currency, r.booking_status,
+                       r.payment_status,
+                       COALESCE(r.early_checkin_approved, FALSE) AS early_checkin_approved,
+                       COALESCE(r.early_checkin_time, '') AS early_checkin_time,
+                       COALESCE(r.early_checkin_fee, 0) AS early_checkin_fee,
+                       COALESCE(r.late_checkout_approved, FALSE) AS late_checkout_approved,
+                       COALESCE(r.late_checkout_time, '') AS late_checkout_time,
+                       COALESCE(r.late_checkout_fee, 0) AS late_checkout_fee,
+                       COALESCE(r.room_move_count, 0) AS room_move_count
+                FROM res.reservations r
+                WHERE r.organization_id = :org AND r.code = :code
+                LIMIT 1
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+
+    fd = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, guest_name, room, room_type, readiness, balance, queue,
+                       COALESCE(early_checkin_approved, FALSE) AS early_checkin_approved,
+                       COALESCE(early_checkin_time, '') AS early_checkin_time,
+                       COALESCE(early_checkin_fee, 0) AS early_checkin_fee,
+                       COALESCE(late_checkout_approved, FALSE) AS late_checkout_approved,
+                       COALESCE(late_checkout_time, '') AS late_checkout_time,
+                       COALESCE(late_checkout_fee, 0) AS late_checkout_fee
+                FROM ops.front_desk_items
+                WHERE organization_id = :org AND code = :code
+                LIMIT 1
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+
+    if not res and not fd:
+        raise HTTPException(status_code=404, detail="Stay not found")
+
+    prop_id = str((res["property_id"] if res else fd["property_id"]))
+    policy = await load_property_stay_policy(session, ctx.organization_id, prop_id)
+    now_hhmm = local_hhmm_now(policy["timezone"])
+    nightly_rate = float(res["nightly_rate"] or 0) if res else 0.0
+
+    early_quote = compute_early_checkin_quote(
+        standard_checkin_time=policy["checkInTime"],
+        fee_type=policy["earlyCheckinFeeType"],
+        fee_value=policy["earlyCheckinFeeValue"],
+        nightly_rate=nightly_rate,
+        check_in_date=res["check_in_date"] if res else date.today(),
+        arrival_hhmm=(fd["early_checkin_time"] if fd else "") or now_hhmm,
+        tax_rate_pct=policy["taxRatePct"],
+        tax_mode=policy["taxMode"],
+    )
+    late_req_time = (
+        (res["late_checkout_time"] if res else "")
+        or (fd["late_checkout_time"] if fd else "")
+        or now_hhmm
+    )
+    late_quote = compute_late_checkout_quote(
+        standard_checkout_time=policy["checkOutTime"],
+        cutoff_time=policy["lateCheckoutCutoffTime"],
+        fee_type=policy["lateCheckoutFeeType"],
+        fee_value=policy["lateCheckoutFeeValue"],
+        nightly_rate=nightly_rate,
+        check_out_date=res["check_out_date"] if res else date.today(),
+        departure_hhmm=late_req_time,
+        tax_rate_pct=policy["taxRatePct"],
+        tax_mode=policy["taxMode"],
+    )
+
+    folio = (
+        await session.execute(
+            text(
+                """
+                SELECT id, code, currency, total_amount, balance_amount, status
+                FROM bil.folios
+                WHERE organization_id = :org AND reservation_id = :code
+                LIMIT 1
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+
+    folio_items = []
+    if folio:
+        fi_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT id, label, category, amount, currency, is_credit, window_no,
+                           COALESCE(is_voided, FALSE) AS is_voided, charge_date, posted_by
+                    FROM bil.folio_items
+                    WHERE organization_id = :org AND folio_id = :fid
+                    ORDER BY created_at ASC
+                    """
+                ),
+                {"org": ctx.organization_id, "fid": str(folio["id"])},
+            )
+        ).mappings().all()
+        folio_items = [
+            {
+                "id": str(i["id"]),
+                "label": i["label"],
+                "category": i.get("category") or "charge",
+                "amount": float(i["amount"] or 0),
+                "currency": i["currency"],
+                "isCredit": bool(i["is_credit"]),
+                "windowNo": int(i.get("window_no") or 1),
+                "isVoided": bool(i.get("is_voided")),
+                "chargeDate": i["charge_date"].isoformat() if i.get("charge_date") else None,
+                "postedBy": i.get("posted_by") or "",
+            }
+            for i in fi_rows
+        ]
+
+    ev_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, event_type, room_number, previous_room, previous_co_date, new_co_date,
+                       fee_amount, rate_delta, actor_name, actor_email, actor_role, notes, created_at
+                FROM ops.stay_events
+                WHERE organization_id = :org AND reservation_code = :code
+                ORDER BY created_at DESC
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().all()
+
+    return {
+        "code": code,
+        "guestName": (res["guest_name"] if res else fd["guest_name"]),
+        "roomNumber": (res["room_number"] if res else fd["room"]) or "",
+        "roomType": (res["room_type"] if res else fd["room_type"]),
+        "checkInDate": res["check_in_date"].isoformat() if res and res["check_in_date"] else None,
+        "checkOutDate": res["check_out_date"].isoformat() if res and res["check_out_date"] else None,
+        "nights": int(res["nights"] or 1) if res else 1,
+        "nightlyRate": nightly_rate,
+        "bookingStatus": res["booking_status"] if res else (fd["queue"] if fd else "Confirmed"),
+        "earlyCheckinApproved": bool((res or fd)["early_checkin_approved"]),
+        "earlyCheckinTime": (res or fd)["early_checkin_time"] or "",
+        "earlyCheckinFee": float((res or fd)["early_checkin_fee"] or 0),
+        "lateCheckoutApproved": bool((res or fd)["late_checkout_approved"]),
+        "lateCheckoutTime": (res or fd)["late_checkout_time"] or "",
+        "lateCheckoutFee": float((res or fd)["late_checkout_fee"] or 0),
+        "roomMoveCount": int(res["room_move_count"] or 0) if res else 0,
+        "policy": policy,
+        "earlyCheckinQuote": early_quote,
+        "lateCheckoutQuote": late_quote,
+        "folio": {
+            "code": folio["code"] if folio else None,
+            "status": folio["status"] if folio else "Open",
+            "total": float(folio["total_amount"]) if folio else (float(res["total_amount"] or 0) if res else float(fd["balance"] or 0)),
+            "paid": float(res["paid_amount"] or 0) if res else 0.0,
+            "balance": float(folio["balance_amount"]) if folio else float((fd["balance"] if fd else res["total_amount"]) or 0),
+            "items": folio_items,
+        },
+        "events": [
+            {
+                "id": str(ev["id"]),
+                "eventType": ev["event_type"],
+                "roomNumber": ev["room_number"],
+                "previousRoom": ev["previous_room"],
+                "previousCheckOut": ev["previous_co_date"].isoformat() if ev.get("previous_co_date") else None,
+                "newCheckOut": ev["new_co_date"].isoformat() if ev.get("new_co_date") else None,
+                "feeAmount": float(ev["fee_amount"] or 0),
+                "rateDelta": float(ev["rate_delta"] or 0),
+                "actorName": ev["actor_name"] or ev["actor_email"],
+                "actorRole": ev["actor_role"],
+                "notes": ev["notes"],
+                "createdAt": ev["created_at"].isoformat() if ev.get("created_at") else None,
+            }
+            for ev in ev_rows
+        ],
+    }
+
+
+@app.post("/api/v1/front-desk/{code}/time-request")
+async def configure_early_late_request(
+    code: str,
+    body: StayTimeRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("operations:front_desk")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Pre-approve or post Early Check-In / Late Check-Out time & fee, prioritizing Housekeeping when needed."""
+    await ensure_phase21_r3_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+
+    fd = (
+        await session.execute(
+            text(
+                """
+                SELECT f.id, f.property_id, f.guest_name, f.room, f.balance,
+                       COALESCE(f.early_checkin_fee, 0) AS prev_eci_fee,
+                       COALESCE(f.late_checkout_fee, 0) AS prev_lco_fee,
+                       res.dates_full, res.currency, res.nightly_rate,
+                       res.check_in_date, res.check_out_date
+                FROM ops.front_desk_items f
+                LEFT JOIN res.reservations res
+                  ON res.organization_id = f.organization_id AND res.code = f.code
+                WHERE f.organization_id = :org AND f.code = :code
+                FOR UPDATE OF f
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not fd:
+        raise HTTPException(status_code=404, detail="Stay not found")
+
+    prop_id = str(fd["property_id"])
+    policy = await load_property_stay_policy(session, ctx.organization_id, prop_id)
+    nightly_rate = float(fd.get("nightly_rate") or 0)
+    req_time = body.requestedTime.strip()[:10]
+    fee_posted = 0.0
+    folio_res = None
+
+    if body.feeAction == "charge":
+        if body.feeAmount is not None:
+            _, tax_amt, gross_amt = compute_tax_breakdown(
+                Decimal(str(body.feeAmount)), policy["taxRatePct"], policy["taxMode"]
+            )
+        elif body.requestType == "early_checkin":
+            q = compute_early_checkin_quote(
+                standard_checkin_time=policy["checkInTime"],
+                fee_type=policy["earlyCheckinFeeType"],
+                fee_value=policy["earlyCheckinFeeValue"],
+                nightly_rate=nightly_rate,
+                check_in_date=fd.get("check_in_date"),
+                arrival_hhmm=req_time,
+                tax_rate_pct=policy["taxRatePct"],
+                tax_mode=policy["taxMode"],
+            )
+            gross_amt = Decimal(str(q["suggestedGrossAmount"]))
+            tax_amt = Decimal(str(q["suggestedTaxAmount"]))
+        else:
+            q = compute_late_checkout_quote(
+                standard_checkout_time=policy["checkOutTime"],
+                cutoff_time=policy["lateCheckoutCutoffTime"],
+                fee_type=policy["lateCheckoutFeeType"],
+                fee_value=policy["lateCheckoutFeeValue"],
+                nightly_rate=nightly_rate,
+                check_out_date=fd.get("check_out_date"),
+                departure_hhmm=req_time,
+                tax_rate_pct=policy["taxRatePct"],
+                tax_mode=policy["taxMode"],
+            )
+            gross_amt = Decimal(str(q["suggestedGrossAmount"]))
+            tax_amt = Decimal(str(q["suggestedTaxAmount"]))
+
+        fee_posted = float(gross_amt)
+        if fee_posted > 0:
+            label = (
+                f"Early Check-In Fee ({req_time})"
+                if body.requestType == "early_checkin"
+                else f"Late Check-Out Fee ({req_time})"
+            )
+            folio_res = await post_stay_folio_adjustment(
+                session,
+                org_id=ctx.organization_id,
+                prop_id=prop_id,
+                reservation_code=code,
+                guest_name=fd["guest_name"],
+                room_label=fd["room"] or "TBD",
+                stay_dates=fd.get("dates_full") or "",
+                currency=fd.get("currency") or policy["currencyCode"],
+                label=label,
+                category="fee",
+                gross_amount=fee_posted,
+                tax_amount=tax_amt,
+                posted_by=ctx.email,
+            )
+
+    if body.requestType == "early_checkin":
+        new_fee_val = fee_posted if fee_posted > 0 else float(fd["prev_eci_fee"] or 0)
+        await session.execute(
+            text(
+                """
+                UPDATE ops.front_desk_items
+                SET early_checkin_approved = TRUE, early_checkin_time = :tm,
+                    early_checkin_fee = :fee, eta_or_time = :eta
+                WHERE id = :id
+                """
+            ),
+            {"tm": req_time, "fee": new_fee_val, "eta": f"Early {req_time}", "id": str(fd["id"])},
+        )
+        await session.execute(
+            text(
+                """
+                UPDATE res.reservations
+                SET early_checkin_approved = TRUE, early_checkin_time = :tm, early_checkin_fee = :fee
+                WHERE organization_id = :org AND code = :code
+                """
+            ),
+            {"tm": req_time, "fee": new_fee_val, "org": ctx.organization_id, "code": code},
+        )
+        if fd["room"]:
+            await session.execute(
+                text(
+                    """
+                    UPDATE ops.housekeeping_tasks
+                    SET priority = 'Urgent',
+                        subtitle = :sub
+                    WHERE organization_id = :org AND property_id = :pid AND room = :rm AND status <> 'Inspected'
+                    """
+                ),
+                {
+                    "sub": f"Rush Turn — Early Check-In approved at {req_time} ({code})",
+                    "org": ctx.organization_id,
+                    "pid": prop_id,
+                    "rm": fd["room"],
+                },
+            )
+        evt = "early_checkin_fee_posted" if fee_posted > 0 else "early_checkin_approved"
+    else:
+        new_fee_val = fee_posted if fee_posted > 0 else float(fd["prev_lco_fee"] or 0)
+        await session.execute(
+            text(
+                """
+                UPDATE ops.front_desk_items
+                SET late_checkout_approved = TRUE, late_checkout_time = :tm,
+                    late_checkout_fee = :fee, eta_or_time = :eta
+                WHERE id = :id
+                """
+            ),
+            {"tm": req_time, "fee": new_fee_val, "eta": f"Late {req_time}", "id": str(fd["id"])},
+        )
+        await session.execute(
+            text(
+                """
+                UPDATE res.reservations
+                SET late_checkout_approved = TRUE, late_checkout_time = :tm, late_checkout_fee = :fee
+                WHERE organization_id = :org AND code = :code
+                """
+            ),
+            {"tm": req_time, "fee": new_fee_val, "org": ctx.organization_id, "code": code},
+        )
+        evt = "late_checkout_fee_posted" if fee_posted > 0 else "late_checkout_approved"
+
+    note = f"{req_time} · Fee action: {body.feeAction}" + (f" · {body.reason.strip()}" if body.reason.strip() else "")
+    await record_stay_event(
+        session,
+        org_id=ctx.organization_id,
+        prop_id=prop_id,
+        reservation_code=code,
+        event_type=evt,
+        room_number=fd["room"] or "",
+        fee_amount=fee_posted,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_name=ctx.full_name,
+        actor_role=ctx.role,
+        notes=note,
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action=f"frontdesk.{evt}",
+        entity_ref=code,
+        reason=body.reason.strip(),
+        metadata={"requestedTime": req_time, "feeAction": body.feeAction, "feeAmount": fee_posted},
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {
+        "id": code,
+        "requestType": body.requestType,
+        "requestedTime": req_time,
+        "feeAction": body.feeAction,
+        "feePosted": fee_posted,
+        "balance": folio_res["balance"] if folio_res else float(fd["balance"] or 0),
+    }
+
+
 @app.post("/api/v1/front-desk/{code}/check-in")
 async def check_in(
     code: str,
@@ -431,19 +886,22 @@ async def check_in(
     ctx: TenantContext = Depends(require_permission("operations:front_desk")),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Commercial Check-In: enforces Dirty-Room Gate, Blocked/Maintenance Gate, DNR Check, and Legal ID/Passport capture."""
+    """Commercial Check-In: supports inline room assignment, Dirty/OOO/DNR gates, Early Check-In Fee & Legal ID capture."""
     await ensure_phase17_r2_schema(session)
+    await ensure_phase21_r3_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     row = (
         await session.execute(
             text(
                 """
-                SELECT f.id, f.property_id, f.guest_name, f.room, f.readiness,
+                SELECT f.id, f.property_id, f.guest_name, f.room, f.room_type, f.readiness,
+                       f.balance, COALESCE(f.early_checkin_fee, 0) AS prev_eci_fee,
                        r.id AS room_uuid, r.housekeeping AS live_hk, r.occupancy AS live_occ,
                        r.operational_status AS live_op_status, r.category AS room_category,
                        h.room_number AS parent_hall_number, h.occupancy AS parent_hall_occ,
                        h.operational_status AS parent_hall_op_status,
-                       res.email AS res_email
+                       res.id AS res_id, res.email AS res_email, res.dates_full, res.currency,
+                       res.check_in_date, res.check_out_date, COALESCE(res.nightly_rate, 0) AS nightly_rate
                 FROM ops.front_desk_items f
                 LEFT JOIN prop.rooms r
                   ON r.property_id = f.property_id AND r.room_number = f.room AND r.is_active = TRUE
@@ -461,30 +919,83 @@ async def check_in(
     if not row:
         raise HTTPException(status_code=404, detail="Arrival not found")
 
-    if not row["room"]:
+    target_room = body.roomNumber.strip() or (row["room"] or "")
+    if not target_room:
         raise HTTPException(status_code=409, detail="Assign a physical room before check-in")
 
-    if row["live_occ"] in RESTRICTING_OPERATIONAL_STATUSES or row["live_op_status"] in RESTRICTING_OPERATIONAL_STATUSES:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Unit {row['room']} is {row['live_op_status'] or row['live_occ']}. Move guest to an available unit first.",
+    # If user picked or changed room inline during Check-In, resolve & validate it atomically
+    room_uuid = row["room_uuid"]
+    live_hk = row["live_hk"]
+    live_occ = row["live_occ"]
+    live_op_status = row["live_op_status"]
+    room_cat = row["room_category"]
+    parent_hall_num = row["parent_hall_number"]
+    parent_hall_occ = row["parent_hall_occ"]
+    parent_hall_op = row["parent_hall_op_status"]
+    if target_room != (row["room"] or ""):
+        rm_new = (
+            await session.execute(
+                text(
+                    """
+                    SELECT r.id, r.room_number, r.room_type, r.housekeeping, r.occupancy, r.operational_status,
+                           r.category, h.room_number AS hall_num, h.occupancy AS hall_occ, h.operational_status AS hall_op
+                    FROM prop.rooms r
+                    LEFT JOIN prop.rooms h ON h.id = r.parent_unit_id AND h.is_active = TRUE
+                    WHERE r.property_id = :pid AND (r.room_number = :rn OR r.room_key = :rn) AND r.is_active = TRUE
+                    """
+                ),
+                {"pid": str(row["property_id"]), "rn": target_room},
+            )
+        ).mappings().first()
+        if not rm_new:
+            raise HTTPException(status_code=404, detail=f"Unit '{target_room}' not found in property")
+        target_room = rm_new["room_number"]
+        await validate_unit_and_hierarchy_availability(
+            session,
+            str(row["property_id"]),
+            target_room,
+            row["check_in_date"] or date.today(),
+            row["check_out_date"] or (date.today() + timedelta(days=1)),
+            exclude_reservation_id=str(row["res_id"]) if row["res_id"] else None,
+        )
+        room_uuid = rm_new["id"]
+        live_hk = rm_new["housekeeping"]
+        live_occ = rm_new["occupancy"]
+        live_op_status = rm_new["operational_status"]
+        room_cat = rm_new["category"]
+        parent_hall_num = rm_new["hall_num"]
+        parent_hall_occ = rm_new["hall_occ"]
+        parent_hall_op = rm_new["hall_op"]
+        await session.execute(
+            text("UPDATE res.reservations SET room_number = :rm, room_type = :rt WHERE organization_id = :org AND code = :code"),
+            {"rm": target_room, "rt": rm_new["room_type"], "org": ctx.organization_id, "code": code},
+        )
+        await session.execute(
+            text("UPDATE ops.front_desk_items SET room = :rm, room_type = :rt WHERE id = :id"),
+            {"rm": target_room, "rt": rm_new["room_type"], "id": str(row["id"])},
         )
 
-    if row["room_category"] == "dormitory_bed" and (
-        row["parent_hall_occ"] in RESTRICTING_OPERATIONAL_STATUSES
-        or row["parent_hall_op_status"] in RESTRICTING_OPERATIONAL_STATUSES
+    if live_occ in RESTRICTING_OPERATIONAL_STATUSES or live_op_status in RESTRICTING_OPERATIONAL_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Unit {target_room} is {live_op_status or live_occ}. Move guest to an available unit first.",
+        )
+
+    if room_cat == "dormitory_bed" and (
+        parent_hall_occ in RESTRICTING_OPERATIONAL_STATUSES
+        or parent_hall_op in RESTRICTING_OPERATIONAL_STATUSES
     ):
         raise HTTPException(
             status_code=409,
-            detail=f"Cannot check into bed {row['room']}: parent hall {row['parent_hall_number']} is {row['parent_hall_op_status'] or row['parent_hall_occ']}.",
+            detail=f"Cannot check into bed {target_room}: parent hall {parent_hall_num} is {parent_hall_op or parent_hall_occ}.",
         )
 
-    effective_hk = row["live_hk"] or row["readiness"]
+    effective_hk = live_hk or row["readiness"]
     if effective_hk not in ("Inspected", "Clean"):
         if not body.overrideDirtyRoom:
             raise HTTPException(
                 status_code=409,
-                detail=f"Dirty-Room Gate: {row['room']} is currently '{effective_hk}'. Housekeeping must inspect it first (or Manager override required).",
+                detail=f"Dirty-Room Gate: {target_room} is currently '{effective_hk}'. Housekeeping must inspect it first (or Manager override required).",
             )
         if not ctx.has_permission("frontdesk:override_dirty"):
             raise HTTPException(
@@ -505,7 +1016,7 @@ async def check_in(
             property_id=str(row["property_id"]),
             action="frontdesk.dirty_checkin_override",
             entity_ref=code,
-            metadata={"room": row["room"], "roomState": effective_hk},
+            metadata={"room": target_room, "roomState": effective_hk},
             reason=body.overrideReason.strip(),
             ip_address=_client_ip(request),
         )
@@ -602,8 +1113,8 @@ async def check_in(
         )
 
     # 4. Sync physical Room occupancy & record status audit
-    if row["room_uuid"]:
-        prev_op = derive_effective_operational_status(row["live_occ"], row["live_hk"], row["live_op_status"])
+    if room_uuid:
+        prev_op = derive_effective_operational_status(live_occ, live_hk, live_op_status)
         await session.execute(
             text(
                 """
@@ -612,15 +1123,15 @@ async def check_in(
                 WHERE id = :rid
                 """
             ),
-            {"gn": row["guest_name"], "rid": str(row["room_uuid"])},
+            {"gn": row["guest_name"], "rid": str(room_uuid)},
         )
         if prev_op != "Occupied":
             await record_room_status_change(
                 session,
                 organization_id=ctx.organization_id,
                 property_id=row["property_id"],
-                room_id=row["room_uuid"],
-                room_number=row["room"],
+                room_id=room_uuid,
+                room_number=target_room,
                 actor_id=ctx.user_id,
                 actor_email=ctx.email,
                 actor_name=ctx.full_name,
@@ -632,16 +1143,105 @@ async def check_in(
                 ip_address=_client_ip(request),
             )
 
+    # 5. Optional Early Check-In fee posting or waiver
+    early_fee_posted = 0.0
+    updated_balance = float(row["balance"] or 0)
+    prop_id_str = str(row["property_id"])
+    if body.earlyCheckinAction in ("charge", "waive"):
+        policy = await load_property_stay_policy(session, ctx.organization_id, prop_id_str)
+        eci_time = body.earlyCheckinTime.strip() or local_hhmm_now(policy["timezone"])
+        if body.earlyCheckinAction == "charge" and float(row["prev_eci_fee"] or 0) == 0.0:
+            if body.earlyCheckinAmount is not None:
+                _, e_tax, e_gross = compute_tax_breakdown(
+                    Decimal(str(body.earlyCheckinAmount)), policy["taxRatePct"], policy["taxMode"]
+                )
+            else:
+                q = compute_early_checkin_quote(
+                    standard_checkin_time=policy["checkInTime"],
+                    fee_type=policy["earlyCheckinFeeType"],
+                    fee_value=policy["earlyCheckinFeeValue"],
+                    nightly_rate=float(row.get("nightly_rate") or 0),
+                    check_in_date=row.get("check_in_date"),
+                    arrival_hhmm=eci_time,
+                    tax_rate_pct=policy["taxRatePct"],
+                    tax_mode=policy["taxMode"],
+                )
+                e_gross = Decimal(str(q["suggestedGrossAmount"]))
+                e_tax = Decimal(str(q["suggestedTaxAmount"]))
+            early_fee_posted = float(e_gross)
+            if early_fee_posted > 0:
+                f_res = await post_stay_folio_adjustment(
+                    session,
+                    org_id=ctx.organization_id,
+                    prop_id=prop_id_str,
+                    reservation_code=code,
+                    guest_name=row["guest_name"],
+                    room_label=target_room,
+                    stay_dates=row.get("dates_full") or "",
+                    currency=row.get("currency") or policy["currencyCode"],
+                    label=f"Early Check-In Charge ({eci_time})",
+                    category="fee",
+                    gross_amount=early_fee_posted,
+                    tax_amount=e_tax,
+                    posted_by=ctx.email,
+                )
+                updated_balance = f_res["balance"]
+        await session.execute(
+            text(
+                "UPDATE ops.front_desk_items SET early_checkin_approved = TRUE, early_checkin_time = :tm, "
+                "early_checkin_fee = GREATEST(early_checkin_fee, :fee) WHERE id = :id"
+            ),
+            {"tm": eci_time, "fee": early_fee_posted, "id": str(row["id"])},
+        )
+        await session.execute(
+            text(
+                "UPDATE res.reservations SET early_checkin_approved = TRUE, early_checkin_time = :tm, "
+                "early_checkin_fee = GREATEST(early_checkin_fee, :fee) WHERE organization_id = :org AND code = :code"
+            ),
+            {"tm": eci_time, "fee": early_fee_posted, "org": ctx.organization_id, "code": code},
+        )
+        await record_stay_event(
+            session,
+            org_id=ctx.organization_id,
+            prop_id=prop_id_str,
+            reservation_code=code,
+            event_type="early_checkin_fee_posted" if early_fee_posted > 0 else "early_checkin_approved",
+            room_number=target_room,
+            fee_amount=early_fee_posted,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_name=ctx.full_name,
+            actor_role=ctx.role,
+            notes=body.earlyCheckinReason.strip() or f"Early arrival at {eci_time} ({body.earlyCheckinAction})",
+        )
+
+    await record_stay_event(
+        session,
+        org_id=ctx.organization_id,
+        prop_id=prop_id_str,
+        reservation_code=code,
+        event_type="checked_in",
+        room_number=target_room,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_name=ctx.full_name,
+        actor_role=ctx.role,
+        notes=f"Checked into {target_room}" + (f" (ID verified: {body.guestIdType})" if body.guestIdNumber.strip() else ""),
+    )
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
         actor_id=ctx.user_id,
         actor_email=ctx.email,
         actor_role=ctx.role,
-        property_id=str(row["property_id"]),
+        property_id=prop_id_str,
         action="guest.checked_in",
         entity_ref=code,
-        metadata={"room": row["room"], "idCaptured": bool(body.guestIdNumber.strip())},
+        metadata={
+            "room": target_room,
+            "idCaptured": bool(body.guestIdNumber.strip()),
+            "earlyCheckinFee": early_fee_posted,
+        },
         ip_address=_client_ip(request),
     )
     await write_outbox_event(
@@ -651,12 +1251,12 @@ async def check_in(
         aggregate_type="front_desk",
         aggregate_id=UUID(str(row["id"])),
         event_type="guest.checked_in",
-        payload={"code": code, "room": row["room"]},
+        payload={"code": code, "room": target_room},
     )
     await session.commit()
     await cache_set_json(
         f"room_status:version:{row['property_id']}",
-        {"ts": datetime.now(timezone.utc).isoformat(), "room": row["room"], "status": "Occupied"},
+        {"ts": datetime.now(timezone.utc).isoformat(), "room": target_room, "status": "Occupied"},
         ttl_seconds=3600,
     )
     await cache_delete_prefix(f"rooms:{ctx.organization_id}")
@@ -664,8 +1264,10 @@ async def check_in(
         "id": code,
         "queue": "in-house",
         "readiness": "Occupied",
-        "room": row["room"],
+        "room": target_room,
         "idCaptured": bool(body.guestIdNumber.strip()),
+        "earlyCheckinFee": early_fee_posted,
+        "balance": updated_balance,
     }
 
 
@@ -677,16 +1279,25 @@ async def check_out(
     ctx: TenantContext = Depends(require_permission("operations:front_desk")),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Commercial Checkout: checks folio balance, triggers Occupied -> Dirty, and auto-creates High-Priority Housekeeping Turnover."""
+    """Commercial Checkout: optional Late Check-Out charge, instant settlement payment, folio balance gate, Occupied -> Dirty & Auto-HK Turnover."""
     await ensure_phase17_r2_schema(session)
+    await ensure_phase21_r3_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     row = (
         await session.execute(
             text(
                 """
-                SELECT id, property_id, guest_name, room, room_type, balance FROM ops.front_desk_items
-                WHERE organization_id = :org AND code = :code
-                FOR UPDATE
+                SELECT f.id, f.property_id, f.guest_name, f.room, f.room_type, f.balance,
+                       COALESCE(f.late_checkout_fee, 0) AS prev_lco_fee,
+                       res.dates_full, res.currency, res.check_out_date,
+                       COALESCE(res.nightly_rate, 0) AS nightly_rate,
+                       COALESCE(res.total_amount, 0) AS res_total,
+                       COALESCE(res.paid_amount, 0) AS res_paid
+                FROM ops.front_desk_items f
+                LEFT JOIN res.reservations res
+                  ON res.organization_id = f.organization_id AND res.code = f.code
+                WHERE f.organization_id = :org AND f.code = :code
+                FOR UPDATE OF f
                 """
             ),
             {"org": ctx.organization_id, "code": code},
@@ -695,10 +1306,118 @@ async def check_out(
     if not row:
         raise HTTPException(status_code=404, detail="Stay not found")
 
-    if float(row["balance"] or 0) > 0 and not body.allowUnsettled:
+    prop_id_str = str(row["property_id"])
+    policy = await load_property_stay_policy(session, ctx.organization_id, prop_id_str)
+    current_balance = float(row["balance"] or 0)
+    final_total = float(row.get("res_total") or current_balance or 0)
+    paid_total = float(row.get("res_paid") or 0)
+    late_fee_posted = 0.0
+
+    # 1. Optional Late Check-Out fee posting or waiver (skips duplicate if already pre-charged)
+    if body.lateCheckoutAction in ("charge", "waive"):
+        lco_time = body.lateCheckoutTime.strip() or local_hhmm_now(policy["timezone"])
+        if body.lateCheckoutAction == "charge" and float(row["prev_lco_fee"] or 0) == 0.0:
+            if body.lateCheckoutAmount is not None:
+                _, l_tax, l_gross = compute_tax_breakdown(
+                    Decimal(str(body.lateCheckoutAmount)), policy["taxRatePct"], policy["taxMode"]
+                )
+            else:
+                q = compute_late_checkout_quote(
+                    standard_checkout_time=policy["checkOutTime"],
+                    cutoff_time=policy["lateCheckoutCutoffTime"],
+                    fee_type=policy["lateCheckoutFeeType"],
+                    fee_value=policy["lateCheckoutFeeValue"],
+                    nightly_rate=float(row.get("nightly_rate") or 0),
+                    check_out_date=row.get("check_out_date"),
+                    departure_hhmm=lco_time,
+                    tax_rate_pct=policy["taxRatePct"],
+                    tax_mode=policy["taxMode"],
+                )
+                l_gross = Decimal(str(q["suggestedGrossAmount"]))
+                l_tax = Decimal(str(q["suggestedTaxAmount"]))
+            late_fee_posted = float(l_gross)
+            if late_fee_posted > 0:
+                f_res = await post_stay_folio_adjustment(
+                    session,
+                    org_id=ctx.organization_id,
+                    prop_id=prop_id_str,
+                    reservation_code=code,
+                    guest_name=row["guest_name"],
+                    room_label=row["room"] or "TBD",
+                    stay_dates=row.get("dates_full") or "",
+                    currency=row.get("currency") or policy["currencyCode"],
+                    label=f"Late Check-Out Charge ({lco_time})",
+                    category="fee",
+                    gross_amount=late_fee_posted,
+                    tax_amount=l_tax,
+                    posted_by=ctx.email,
+                )
+                current_balance = f_res["balance"]
+                final_total = f_res["total"]
+                paid_total = f_res["paid"]
+        await session.execute(
+            text(
+                "UPDATE res.reservations SET late_checkout_approved = TRUE, late_checkout_time = :tm, "
+                "late_checkout_fee = GREATEST(late_checkout_fee, :fee) WHERE organization_id = :org AND code = :code"
+            ),
+            {"tm": lco_time, "fee": late_fee_posted, "org": ctx.organization_id, "code": code},
+        )
+        await record_stay_event(
+            session,
+            org_id=ctx.organization_id,
+            prop_id=prop_id_str,
+            reservation_code=code,
+            event_type="late_checkout_fee_posted" if late_fee_posted > 0 else "late_checkout_approved",
+            room_number=row["room"] or "",
+            fee_amount=late_fee_posted,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_name=ctx.full_name,
+            actor_role=ctx.role,
+            notes=body.lateCheckoutReason.strip() or f"Departure at {lco_time} ({body.lateCheckoutAction})",
+        )
+
+    # 2. Optional Atomic Settlement Payment at Check-Out
+    collected_payment = 0.0
+    if float(body.collectPaymentAmount or 0) > 0:
+        pay_res = await record_stay_payment_atomic(
+            session,
+            org_id=ctx.organization_id,
+            prop_id=prop_id_str,
+            reservation_code=code,
+            guest_name=row["guest_name"],
+            room_label=row["room"] or "TBD",
+            stay_dates=row.get("dates_full") or "",
+            currency=row.get("currency") or policy["currencyCode"],
+            amount=body.collectPaymentAmount,
+            method=body.paymentMethod.strip() or "Card",
+            reference_no=body.paymentReference.strip(),
+            received_by=ctx.email,
+        )
+        collected_payment = pay_res["appliedAmount"]
+        current_balance = pay_res.get("balance", max(0.0, round(current_balance - collected_payment, 2)))
+        final_total = pay_res.get("total", final_total)
+        paid_total = pay_res.get("paid", paid_total + collected_payment)
+        await record_stay_event(
+            session,
+            org_id=ctx.organization_id,
+            prop_id=prop_id_str,
+            reservation_code=code,
+            event_type="payment_collected",
+            room_number=row["room"] or "",
+            fee_amount=collected_payment,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_name=ctx.full_name,
+            actor_role=ctx.role,
+            notes=f"{body.paymentMethod} {policy['currencyCode']} {collected_payment:.2f}",
+        )
+
+    # 3. Balance Settlement Gate
+    if current_balance > 0.01 and not body.allowUnsettled:
         raise HTTPException(
             status_code=409,
-            detail=f"Folio has unpaid balance ({float(row['balance']):.2f}). Settle payment first or authorize City Ledger checkout.",
+            detail=f"Folio has unpaid balance ({current_balance:.2f}). Settle payment first or authorize City Ledger checkout.",
         )
 
     await session.execute(text("DELETE FROM ops.front_desk_items WHERE id = :id"), {"id": str(row["id"])})
@@ -784,6 +1503,24 @@ async def check_out(
             },
         )
 
+    await record_stay_event(
+        session,
+        org_id=ctx.organization_id,
+        prop_id=str(row["property_id"]),
+        reservation_code=code,
+        event_type="checked_out",
+        room_number=row["room"] or "",
+        fee_amount=late_fee_posted,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_name=ctx.full_name,
+        actor_role=ctx.role,
+        notes=(
+            f"Checked out ({'City Ledger' if body.allowUnsettled else 'Settled'})"
+            + (f" · Late C/O fee {late_fee_posted:.2f}" if late_fee_posted > 0 else "")
+            + (f" · Paid {collected_payment:.2f} via {body.paymentMethod}" if collected_payment > 0 else "")
+        ),
+    )
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
@@ -793,7 +1530,14 @@ async def check_out(
         property_id=str(row["property_id"]),
         action="guest.checked_out",
         entity_ref=code,
-        metadata={"room": row["room"], "autoHousekeepingTask": hk_task_code, "unsettledOverride": body.allowUnsettled},
+        metadata={
+            "room": row["room"],
+            "autoHousekeepingTask": hk_task_code,
+            "unsettledOverride": body.allowUnsettled,
+            "lateCheckoutFee": late_fee_posted,
+            "collectedPayment": collected_payment,
+            "remainingBalance": current_balance,
+        },
         reason=body.reason,
         ip_address=_client_ip(request),
     )
@@ -814,7 +1558,16 @@ async def check_out(
             ttl_seconds=3600,
         )
     await cache_delete_prefix(f"rooms:{ctx.organization_id}")
-    return {"id": code, "status": "checked_out", "housekeepingTask": hk_task_code}
+    return {
+        "id": code,
+        "status": "checked_out",
+        "housekeepingTask": hk_task_code,
+        "lateCheckoutFee": late_fee_posted,
+        "collectedPayment": collected_payment,
+        "finalTotal": final_total,
+        "paidAmount": paid_total,
+        "remainingBalance": current_balance,
+    }
 
 
 @app.post("/api/v1/front-desk/{code}/assign-room")
