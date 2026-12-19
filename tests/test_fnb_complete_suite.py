@@ -968,7 +968,10 @@ def test_fnb_acceptance_scenarios_1_through_13(monkeypatch):
     monkeypatch.setenv("VORWIK_ALLOW_INSECURE_DEFAULTS", "1")
     monkeypatch.setenv("VORWIK_REDIS_DISABLED", "1")
     if "fpdf" not in sys.modules:
-        monkeypatch.setitem(sys.modules, "fpdf", SimpleNamespace(FPDF=object))
+        try:
+            import fpdf  # noqa: F401
+        except ImportError:
+            monkeypatch.setitem(sys.modules, "fpdf", SimpleNamespace(FPDF=object))
 
     bil_mod = r3_mod._load_service("vorvik_bil_fnb_qa", "services/billing-service/app/main.py")
     fnb_f = sys.modules["fnb_foundation"]

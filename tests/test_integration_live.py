@@ -41,12 +41,20 @@ def _login(email: str, password: str | None = None) -> tuple[str, httpx.Response
 
 @pytest.fixture(scope="module")
 def manager_headers() -> dict[str, str]:
+    if not os.getenv("VORWIK_DEMO_PASSWORD"):
+        pytest.skip(
+            "Live integration prerequisites unavailable: start the Docker Compose stack (docker compose up -d) and set VORWIK_DEMO_PASSWORD"
+        )
     token, _ = _login("elena.r@alderhouse.ch")
     return {"Authorization": f"Bearer {token}"}
 
 
 @pytest.fixture(scope="module")
 def receptionist_headers() -> dict[str, str]:
+    if not os.getenv("VORWIK_DEMO_PASSWORD"):
+        pytest.skip(
+            "Live integration prerequisites unavailable: start the Docker Compose stack (docker compose up -d) and set VORWIK_DEMO_PASSWORD"
+        )
     token, _ = _login("sofia.l@alderhouse.ch")
     return {"Authorization": f"Bearer {token}"}
 

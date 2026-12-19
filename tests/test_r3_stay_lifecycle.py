@@ -802,6 +802,11 @@ class StatefulR3Session(r6_mod.StatefulR6Session):
 
 def _install_prom_stub(monkeypatch):
     if "prometheus_client" not in sys.modules:
+        try:
+            import prometheus_client  # noqa: F401
+        except ImportError:
+            pass
+    if "prometheus_client" not in sys.modules:
         stub = SimpleNamespace(
             Counter=lambda *a, **kw: SimpleNamespace(
                 labels=lambda *la, **lkw: SimpleNamespace(inc=lambda *x: None)

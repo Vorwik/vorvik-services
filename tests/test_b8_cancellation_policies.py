@@ -221,7 +221,11 @@ def test_b8_end_to_end_cancellation_policy_workflow(monkeypatch):
     _install_prom_stub(monkeypatch)
     monkeypatch.setenv("VORWIK_ALLOW_INSECURE_DEFAULTS", "1")
     monkeypatch.setenv("VORWIK_REDIS_DISABLED", "1")
-    sys.modules.setdefault("fpdf", SimpleNamespace(FPDF=object))
+    if "fpdf" not in sys.modules:
+        try:
+            import fpdf  # noqa: F401
+        except ImportError:
+            monkeypatch.setitem(sys.modules, "fpdf", SimpleNamespace(FPDF=object))
 
     prop_mod = r3_mod._load_service("vorvik_prop_b8_qa", "services/property-service/app/main.py")
     res_mod = r3_mod._load_service("vorvik_res_b8_qa", "services/reservation-service/app/main.py")

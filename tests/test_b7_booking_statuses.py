@@ -262,7 +262,11 @@ def test_b7_full_booking_status_workflow_e2e(monkeypatch):
     monkeypatch.setenv("VORWIK_REDIS_DISABLED", "1")
 
     from types import SimpleNamespace
-    sys.modules.setdefault("fpdf", SimpleNamespace(FPDF=object))
+    if "fpdf" not in sys.modules:
+        try:
+            import fpdf  # noqa: F401
+        except ImportError:
+            monkeypatch.setitem(sys.modules, "fpdf", SimpleNamespace(FPDF=object))
 
     res_mod = r3_mod._load_service("vorvik_res_b7_qa", "services/reservation-service/app/main.py")
     ops_mod = r3_mod._load_service("vorvik_ops_b7_qa", "services/operations-service/app/main.py")
