@@ -175,7 +175,7 @@ class StatefulB1Session(StatefulR3Session):
                 for r in st.reservations
                 if r["organization_id"] == p["org"]
                 and r["property_id"] == p["pid"]
-                and r["booking_status"] != "Cancelled"
+                and r["booking_status"] not in ("Cancelled", "No-Show")
                 and r["check_in_date"] < ed
                 and r["check_out_date"] > sd
             ]

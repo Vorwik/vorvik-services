@@ -26,6 +26,7 @@ from vorvik_shared.cache import cache_delete_prefix, cache_get_json, cache_set_j
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
 from vorvik_shared.domain import validate_reservation_transition, write_outbox_event
 from vorvik_shared.dormitory_locks import (
+    RESTRICTING_OPERATIONAL_STATUSES,
     derive_effective_operational_status,
     expand_unavailable_dormitory_units,
     record_room_status_change,
@@ -452,6 +453,16 @@ def _validate_stay_restrictions(
     return None
 
 
+def _require_audit_reason(raw: str | None, action_label: str) -> str:
+    cleaned = (raw or "").strip()
+    if len(cleaned) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"A valid reason (minimum 2 characters) is required to {action_label}.",
+        )
+    return cleaned[:500]
+
+
 class CreateReservationRequest(BaseModel):
     guestName: str = Field(min_length=2, max_length=160)
     email: str = "guest@example.com"
@@ -468,7 +479,25 @@ class CreateReservationRequest(BaseModel):
     mealPlanCode: str | None = None
     corporateCode: str | None = None
     specialRequests: str = ""
+    reason: str = Field(default="", max_length=500)
     propertyId: str | None = None
+
+
+class UpdateReservationRequest(BaseModel):
+    reason: str = Field(min_length=2, max_length=500)
+    guestName: str | None = Field(default=None, min_length=2, max_length=160)
+    email: str | None = Field(default=None, max_length=255)
+    phone: str | None = Field(default=None, max_length=64)
+    guestsLabel: str | None = Field(default=None, max_length=64)
+    channel: str | None = Field(default=None, max_length=32)
+    roomNumber: str | None = Field(default=None, min_length=1, max_length=32)
+    checkInDate: date | None = None
+    checkOutDate: date | None = None
+    specialRequests: str | None = Field(default=None, max_length=500)
+    mealPlanCode: str | None = Field(default=None, max_length=16)
+    rateStrategy: str = Field(default="keep_original", pattern="^(keep_original|use_target_rate|custom_rate)$")
+    customNightlyRate: float | None = Field(default=None, ge=0.0)
+    overrideDirtyRoom: bool = False
 
 
 class ModifyNightsRequest(BaseModel):
@@ -490,7 +519,9 @@ class ExtendStayRequest(BaseModel):
 
 class MoveRoomRequest(BaseModel):
     newRoomNumber: str = Field(min_length=1, max_length=32)
-    reason: str = Field(default="Guest request / room move", min_length=2, max_length=300)
+    newCheckInDate: date | None = None
+    newCheckOutDate: date | None = None
+    reason: str = Field(default="Guest request / room move", max_length=300)
     rateStrategy: str = Field(default="keep_original", pattern="^(keep_original|use_target_rate|custom_rate)$")
     customNightlyRate: float | None = Field(default=None, ge=0.0)
     overrideDirtyRoom: bool = False
@@ -498,6 +529,11 @@ class MoveRoomRequest(BaseModel):
 
 class CancelReservationRequest(BaseModel):
     reason: str = Field(min_length=2, max_length=500)
+
+
+class NoShowReservationRequest(BaseModel):
+    reason: str = Field(min_length=2, max_length=500)
+    noShowFee: float = Field(default=0.0, ge=0.0)
 
 
 @app.get("/health")
@@ -740,7 +776,7 @@ async def get_tape_chart(
                 FROM res.reservations
                 WHERE organization_id = :org
                   AND property_id = :pid
-                  AND booking_status <> 'Cancelled'
+                  AND booking_status NOT IN ('Cancelled', 'No-Show')
                   AND stay_range && daterange(:sd, :ed, '[)')
                 ORDER BY check_in_date ASC
                 """
@@ -860,7 +896,8 @@ async def list_reservations(
                        checkin_token, COALESCE(pre_checkin_completed, FALSE) AS pre_checkin_completed,
                        COALESCE(guest_eta, '') AS guest_eta, COALESCE(vehicle_plate, '') AS vehicle_plate,
                        COALESCE(meal_plan_code, 'RO') AS meal_plan_code,
-                       COALESCE(corporate_code, '') AS corporate_code
+                       COALESCE(corporate_code, '') AS corporate_code,
+                       COALESCE(cancellation_reason, '') AS cancellation_reason
                 FROM res.reservations
                 WHERE organization_id = :org_id AND property_id = :pid
                 ORDER BY created_at DESC
@@ -903,6 +940,7 @@ async def list_reservations(
             "vehiclePlate": r["vehicle_plate"] or "",
             "mealPlanCode": r["meal_plan_code"] or "RO",
             "corporateCode": r["corporate_code"] or "",
+            "cancellationReason": r["cancellation_reason"] or "",
         }
         for r in rows
     ]
@@ -919,6 +957,7 @@ async def create_reservation(
     await set_tenant_rls_context(session, ctx.organization_id)
     await ensure_phase12a_schema(session)
     await ensure_phase16_r1_schema(session)
+    await ensure_phase21_r3_schema(session)
     prop = await _resolve_property(session, ctx, body.propertyId)
     prop_id = str(prop["id"])
 
@@ -1275,6 +1314,7 @@ async def create_reservation(
     except Exception:
         pass
 
+    creation_reason = (body.reason or "").strip() or f"{body.channel} booking created"
     response_payload = {
         "id": code,
         "guestName": body.guestName.strip(),
@@ -1298,6 +1338,7 @@ async def create_reservation(
         "paymentStatus": "Pending",
         "bookingStatus": "Confirmed",
         "overviewStatus": "Confirmed",
+        "reason": creation_reason,
         "dnrWarning": dnr_warning,
     }
 
@@ -1313,6 +1354,21 @@ async def create_reservation(
             {"org": ctx.organization_id, "ikey": idempotency_key, "body": json.dumps(response_payload)},
         )
 
+    await record_stay_event(
+        session,
+        org_id=ctx.organization_id,
+        prop_id=prop_id,
+        reservation_code=code,
+        event_type="created",
+        room_number=resolved_room_num,
+        new_co_date=check_out,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_name=ctx.full_name,
+        actor_role=ctx.role,
+        notes=creation_reason,
+        metadata={"channel": body.channel, "dates": dates_full, "total": float(quote.total_amount)},
+    )
     await record_audit_log(
         session,
         organization_id=ctx.organization_id,
@@ -1322,6 +1378,7 @@ async def create_reservation(
         property_id=prop_id,
         action="reservation.created",
         entity_ref=code,
+        reason=creation_reason,
         metadata={"room": resolved_room_num, "dates": dates_full, "total": float(quote.total_amount)},
         ip_address=_client_ip(request),
     )
@@ -1350,6 +1407,124 @@ async def create_reservation(
     return response_payload
 
 
+async def _sync_checked_in_room_move_housekeeping(
+    *,
+    session: AsyncSession,
+    ctx: TenantContext,
+    request: Request,
+    prop_id: str,
+    code: str,
+    guest_name: str,
+    old_room: str,
+    old_room_type: str,
+    new_room: str,
+) -> None:
+    """Release old room as Dirty (+ urgent turnover HK task) and mark new room Occupied."""
+    await ensure_phase17_r2_schema(session)
+    old_rm_row = (
+        await session.execute(
+            text(
+                "SELECT id, occupancy, housekeeping, operational_status FROM prop.rooms "
+                "WHERE property_id = :pid AND room_number = :old_rm AND is_active = TRUE"
+            ),
+            {"pid": prop_id, "old_rm": old_room},
+        )
+    ).mappings().first()
+    new_rm_row = (
+        await session.execute(
+            text(
+                "SELECT id, occupancy, housekeeping, operational_status FROM prop.rooms "
+                "WHERE property_id = :pid AND room_number = :new_rm AND is_active = TRUE"
+            ),
+            {"pid": prop_id, "new_rm": new_room},
+        )
+    ).mappings().first()
+    await session.execute(
+        text(
+            """
+            UPDATE prop.rooms SET occupancy = 'Available', housekeeping = 'Dirty', operational_status = 'Dirty', occupant_or_note = ''
+            WHERE property_id = :pid AND room_number = :old_rm
+            """
+        ),
+        {"pid": prop_id, "old_rm": old_room},
+    )
+    await session.execute(
+        text(
+            """
+            UPDATE prop.rooms SET occupancy = 'Occupied', operational_status = 'Occupied', occupant_or_note = :gn
+            WHERE property_id = :pid AND room_number = :new_rm
+            """
+        ),
+        {"gn": guest_name, "pid": prop_id, "new_rm": new_room},
+    )
+    if old_rm_row:
+        await record_room_status_change(
+            session,
+            organization_id=ctx.organization_id,
+            property_id=prop_id,
+            room_id=old_rm_row["id"],
+            room_number=old_room,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_name=ctx.full_name,
+            actor_role=ctx.role,
+            previous_state=derive_effective_operational_status(
+                old_rm_row["occupancy"], old_rm_row["housekeeping"], old_rm_row["operational_status"]
+            ),
+            new_state="Dirty",
+            reason=f"Room move out ({code} -> {new_room})",
+            source="reservation",
+            ip_address=_client_ip(request),
+        )
+    if new_rm_row:
+        await record_room_status_change(
+            session,
+            organization_id=ctx.organization_id,
+            property_id=prop_id,
+            room_id=new_rm_row["id"],
+            room_number=new_room,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_name=ctx.full_name,
+            actor_role=ctx.role,
+            previous_state=derive_effective_operational_status(
+                new_rm_row["occupancy"], new_rm_row["housekeeping"], new_rm_row["operational_status"]
+            ),
+            new_state="Occupied",
+            reason=f"Room move in ({code})",
+            source="reservation",
+            ip_address=_client_ip(request),
+        )
+    await cache_set_json(
+        f"room_status:version:{prop_id}",
+        {"ts": datetime.now(timezone.utc).isoformat(), "room": new_room, "status": "Occupied"},
+        ttl_seconds=3600,
+    )
+    hk_seq = (await session.execute(text("SELECT nextval('ops.housekeeping_code_seq')"))).scalar()
+    await session.execute(
+        text(
+            """
+            INSERT INTO ops.housekeeping_tasks (
+                organization_id, property_id, code, room, room_type,
+                task_type, subtitle, priority, assigned_staff, status, category
+            )
+            VALUES (
+                :org, :pid, :hk_code, :old_rm, :old_rt,
+                'Room Move Turnover', :sub, 'High', NULL, 'Dirty', 'cleaning'
+            )
+            """
+        ),
+        {
+            "org": ctx.organization_id,
+            "pid": prop_id,
+            "hk_code": f"HK-{hk_seq}",
+            "old_rm": old_room,
+            "old_rt": old_room_type,
+            "sub": f"Guest moved from {old_room} to {new_room} ({code})",
+        },
+    )
+
+
 @app.post("/api/v1/reservations/{code}/move-room")
 async def move_reservation_room(
     code: str,
@@ -1358,7 +1533,8 @@ async def move_reservation_room(
     ctx: TenantContext = Depends(require_permission("reservations:write")),
     session: AsyncSession = Depends(get_db_session),
 ):
-    """Atomic pre-arrival or mid-stay room move with rate upgrade/downgrade folio adjustment & readiness gate."""
+    """Atomic pre-arrival or mid-stay room/date move with rate adjustment, HK sync & mandatory audit reason."""
+    clean_reason = _require_audit_reason(body.reason, "move a reservation")
     await ensure_phase16_r1_schema(session)
     await ensure_phase21_r3_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
@@ -1367,8 +1543,8 @@ async def move_reservation_room(
             text(
                 """
                 SELECT id, property_id, guest_name, room_number, room_type, room_type_id,
-                       check_in_date, check_out_date, dates_full, nights, nightly_rate,
-                       tax_amount, total_amount, currency, booking_status
+                       check_in_date, check_out_date, dates_short, dates_full, nights, nightly_rate,
+                       tax_amount, total_amount, currency, channel, booking_status
                 FROM res.reservations
                 WHERE organization_id = :org AND code = :code
                 FOR UPDATE
@@ -1384,6 +1560,24 @@ async def move_reservation_room(
 
     prop_id = str(res["property_id"])
     old_room = res["room_number"]
+    old_ci: date = res["check_in_date"]
+    old_co: date = res["check_out_date"]
+    new_ci = body.newCheckInDate or old_ci
+    if body.newCheckOutDate:
+        new_co = body.newCheckOutDate
+    elif body.newCheckInDate and body.newCheckInDate != old_ci:
+        new_co = body.newCheckInDate + timedelta(days=int(res["nights"] or 1))
+    else:
+        new_co = old_co
+
+    if new_co <= new_ci:
+        raise HTTPException(status_code=422, detail="newCheckOutDate must be strictly after newCheckInDate")
+    dates_changed = (new_ci != old_ci) or (new_co != old_co)
+    if res["booking_status"] == "Checked In" and new_ci != old_ci:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot shift check-in date for a Checked In stay; extend check-out date or move rooms instead.",
+        )
 
     target = (
         await session.execute(
@@ -1402,10 +1596,18 @@ async def move_reservation_room(
     ).mappings().first()
     if not target:
         raise HTTPException(status_code=404, detail=f"Target room '{body.newRoomNumber}' not found in property")
-    if target["room_number"] == old_room:
-        raise HTTPException(status_code=409, detail=f"Guest is already assigned to {old_room}")
 
-    if res["booking_status"] == "Checked In":
+    room_changed = target["room_number"] != old_room
+    if not room_changed and not dates_changed:
+        raise HTTPException(status_code=409, detail=f"Guest is already assigned to {old_room} for those dates")
+
+    op_status = derive_effective_operational_status(
+        target.get("occupancy"), target.get("housekeeping"), target.get("operational_status")
+    )
+    if op_status in RESTRICTING_OPERATIONAL_STATUSES:
+        raise HTTPException(status_code=409, detail=f"Target room {target['room_number']} is {op_status} and blocked")
+
+    if room_changed and res["booking_status"] == "Checked In":
         target_hk = target["housekeeping"] or "Available"
         if target_hk not in ("Inspected", "Clean") and not body.overrideDirtyRoom:
             raise HTTPException(
@@ -1417,8 +1619,8 @@ async def move_reservation_room(
         session,
         prop_id,
         target["room_number"],
-        res["check_in_date"],
-        res["check_out_date"],
+        new_ci,
+        new_co,
         exclude_reservation_id=str(res["id"]),
     )
 
@@ -1428,16 +1630,45 @@ async def move_reservation_room(
         if target.get("base_rate_override") is not None
         else Decimal(str(target.get("type_base_rate") or res["nightly_rate"] or 0))
     )
-    move_fin = compute_room_move_financials(
-        old_nightly_rate=Decimal(str(res["nightly_rate"] or 0)),
-        target_room_rate=target_rate,
-        check_in_date=res["check_in_date"],
-        check_out_date=res["check_out_date"],
-        strategy=body.rateStrategy,
-        custom_nightly_rate=body.customNightlyRate,
-        tax_rate_pct=policy["taxRatePct"],
-        tax_mode=policy["taxMode"],
-    )
+    old_rate = to_money(res["nightly_rate"] or 0)
+    old_nights = int(res["nights"] or max(1, (old_co - old_ci).days))
+    new_nights = (new_co - new_ci).days
+
+    if not dates_changed:
+        move_fin = compute_room_move_financials(
+            old_nightly_rate=old_rate,
+            target_room_rate=target_rate,
+            check_in_date=new_ci,
+            check_out_date=new_co,
+            strategy=body.rateStrategy,
+            custom_nightly_rate=body.customNightlyRate,
+            tax_rate_pct=policy["taxRatePct"],
+            tax_mode=policy["taxMode"],
+        )
+    else:
+        chosen_rate = old_rate
+        if body.rateStrategy == "use_target_rate":
+            chosen_rate = to_money(target_rate)
+        elif body.rateStrategy == "custom_rate" and body.customNightlyRate is not None:
+            chosen_rate = to_money(body.customNightlyRate)
+        _, old_tax, old_gross = compute_tax_breakdown(
+            to_money(old_rate * old_nights), policy["taxRatePct"], policy["taxMode"]
+        )
+        _, new_tax, new_gross = compute_tax_breakdown(
+            to_money(chosen_rate * new_nights), policy["taxRatePct"], policy["taxMode"]
+        )
+        move_fin = {
+            "strategy": body.rateStrategy,
+            "oldNightlyRate": float(old_rate),
+            "newNightlyRate": float(chosen_rate),
+            "remainingNights": new_nights,
+            "netDelta": float(to_money(chosen_rate * new_nights - old_rate * old_nights)),
+            "taxDelta": float(to_money(new_tax - old_tax)),
+            "grossDelta": float(to_money(new_gross - old_gross)),
+        }
+
+    new_ds = f"{new_ci.strftime('%b %d')}–{new_co.strftime('%d')}" if new_ci.month == new_co.month else f"{new_ci.strftime('%b %d')}–{new_co.strftime('%b %d')}"
+    new_df = f"{new_ci.strftime('%b %d')} – {new_co.strftime('%b %d, %Y')}"
 
     try:
         await session.execute(
@@ -1447,6 +1678,11 @@ async def move_reservation_room(
                 SET room_number = :new_rm,
                     room_type = :new_rt,
                     room_type_id = :new_rt_id,
+                    check_in_date = :nci,
+                    check_out_date = :nco,
+                    nights = :stay_nights,
+                    dates_short = :ds,
+                    dates_full = :df,
                     nightly_rate = :nrate,
                     tax_amount = GREATEST(0, COALESCE(tax_amount, 0) + :tdelta),
                     room_move_count = COALESCE(room_move_count, 0) + 1
@@ -1457,6 +1693,11 @@ async def move_reservation_room(
                 "new_rm": target["room_number"],
                 "new_rt": target["room_type"],
                 "new_rt_id": str(target["room_type_id"]) if target["room_type_id"] else None,
+                "nci": new_ci,
+                "nco": new_co,
+                "stay_nights": new_nights,
+                "ds": new_ds,
+                "df": new_df,
                 "nrate": to_money(move_fin["newNightlyRate"]),
                 "tdelta": to_money(move_fin["taxDelta"]),
                 "id": str(res["id"]),
@@ -1471,19 +1712,18 @@ async def move_reservation_room(
             ) from exc
         raise
 
-    # Update folio room_label and post rate delta if upgrade/downgrade priced
+    channel_lbl = res.get("channel") or "Direct"
     await session.execute(
         text(
-            "UPDATE bil.folios SET room_label = :rm WHERE organization_id = :org AND reservation_id = :code"
+            "UPDATE bil.folios SET room_label = :rm, stay_dates = :sd WHERE organization_id = :org AND reservation_id = :code"
         ),
-        {"rm": target["room_number"], "org": ctx.organization_id, "code": code},
+        {"rm": target["room_number"], "sd": new_df, "org": ctx.organization_id, "code": code},
     )
     folio_sync: dict | None = None
     if move_fin["grossDelta"] != 0.0:
-        direction = "Upgrade" if move_fin["grossDelta"] > 0 else "Downgrade Credit"
+        direction = "Upgrade / Extension" if move_fin["grossDelta"] > 0 else "Adjustment Credit"
         lbl = (
-            f"Room {direction}: {old_room} → {target['room_number']} "
-            f"({move_fin['remainingNights']} rem. nt @ {policy['currencyCode']} {move_fin['newNightlyRate']:.2f})"
+            f"Move {direction}: {old_room} → {target['room_number']} ({new_ci.isoformat()} → {new_co.isoformat()})"
         )
         folio_sync = await post_stay_folio_adjustment(
             session,
@@ -1492,7 +1732,7 @@ async def move_reservation_room(
             reservation_code=code,
             guest_name=res["guest_name"],
             room_label=target["room_number"],
-            stay_dates=res["dates_full"] or "",
+            stay_dates=new_df,
             currency=res.get("currency") or policy["currencyCode"],
             label=lbl,
             category="room" if move_fin["grossDelta"] > 0 else "room_adjustment",
@@ -1501,12 +1741,13 @@ async def move_reservation_room(
             posted_by=ctx.email,
         )
 
-    # Sync Front Desk & Room statuses
     await session.execute(
         text(
             """
             UPDATE ops.front_desk_items
             SET room = :new_rm, room_type = :new_rt,
+                meta = :meta,
+                eta_or_time = :eta,
                 readiness = CASE WHEN queue = 'in-house' THEN 'Occupied' ELSE :hk END
             WHERE organization_id = :org AND code = :code
             """
@@ -1514,116 +1755,25 @@ async def move_reservation_room(
         {
             "new_rm": target["room_number"],
             "new_rt": target["room_type"],
+            "meta": f"{channel_lbl} · {new_nights} Night{'s' if new_nights != 1 else ''}",
+            "eta": new_co.strftime("%b %d") if res["booking_status"] == "Checked In" else new_ci.strftime("%b %d"),
             "hk": target["housekeeping"],
             "org": ctx.organization_id,
             "code": code,
         },
     )
 
-    if res["booking_status"] == "Checked In":
-        # Old room becomes Dirty + Available and gets an auto Housekeeping task; new room becomes Occupied
-        await ensure_phase17_r2_schema(session)
-        old_rm_row = (
-            await session.execute(
-                text(
-                    "SELECT id, occupancy, housekeeping, operational_status FROM prop.rooms "
-                    "WHERE property_id = :pid AND room_number = :old_rm AND is_active = TRUE"
-                ),
-                {"pid": prop_id, "old_rm": old_room},
-            )
-        ).mappings().first()
-        new_rm_row = (
-            await session.execute(
-                text(
-                    "SELECT id, occupancy, housekeeping, operational_status FROM prop.rooms "
-                    "WHERE property_id = :pid AND room_number = :new_rm AND is_active = TRUE"
-                ),
-                {"pid": prop_id, "new_rm": target["room_number"]},
-            )
-        ).mappings().first()
-        await session.execute(
-            text(
-                """
-                UPDATE prop.rooms SET occupancy = 'Available', housekeeping = 'Dirty', operational_status = 'Dirty', occupant_or_note = ''
-                WHERE property_id = :pid AND room_number = :old_rm
-                """
-            ),
-            {"pid": prop_id, "old_rm": old_room},
-        )
-        await session.execute(
-            text(
-                """
-                UPDATE prop.rooms SET occupancy = 'Occupied', operational_status = 'Occupied', occupant_or_note = :gn
-                WHERE property_id = :pid AND room_number = :new_rm
-                """
-            ),
-            {"gn": res["guest_name"], "pid": prop_id, "new_rm": target["room_number"]},
-        )
-        if old_rm_row:
-            await record_room_status_change(
-                session,
-                organization_id=ctx.organization_id,
-                property_id=prop_id,
-                room_id=old_rm_row["id"],
-                room_number=old_room,
-                actor_id=ctx.user_id,
-                actor_email=ctx.email,
-                actor_name=ctx.full_name,
-                actor_role=ctx.role,
-                previous_state=derive_effective_operational_status(
-                    old_rm_row["occupancy"], old_rm_row["housekeeping"], old_rm_row["operational_status"]
-                ),
-                new_state="Dirty",
-                reason=f"Room move out ({code} -> {target['room_number']})",
-                source="reservation",
-                ip_address=_client_ip(request),
-            )
-        if new_rm_row:
-            await record_room_status_change(
-                session,
-                organization_id=ctx.organization_id,
-                property_id=prop_id,
-                room_id=new_rm_row["id"],
-                room_number=target["room_number"],
-                actor_id=ctx.user_id,
-                actor_email=ctx.email,
-                actor_name=ctx.full_name,
-                actor_role=ctx.role,
-                previous_state=derive_effective_operational_status(
-                    new_rm_row["occupancy"], new_rm_row["housekeeping"], new_rm_row["operational_status"]
-                ),
-                new_state="Occupied",
-                reason=f"Room move in ({code})",
-                source="reservation",
-                ip_address=_client_ip(request),
-            )
-        await cache_set_json(
-            f"room_status:version:{prop_id}",
-            {"ts": datetime.now(timezone.utc).isoformat(), "room": target["room_number"], "status": "Occupied"},
-            ttl_seconds=3600,
-        )
-        hk_seq = (await session.execute(text("SELECT nextval('ops.housekeeping_code_seq')"))).scalar()
-        await session.execute(
-            text(
-                """
-                INSERT INTO ops.housekeeping_tasks (
-                    organization_id, property_id, code, room, room_type,
-                    task_type, subtitle, priority, assigned_staff, status, category
-                )
-                VALUES (
-                    :org, :pid, :hk_code, :old_rm, :old_rt,
-                    'Room Move Turnover', :sub, 'High', NULL, 'Dirty', 'cleaning'
-                )
-                """
-            ),
-            {
-                "org": ctx.organization_id,
-                "pid": prop_id,
-                "hk_code": f"HK-{hk_seq}",
-                "old_rm": old_room,
-                "old_rt": res["room_type"],
-                "sub": f"Guest moved from {old_room} to {target['room_number']} ({code})",
-            },
+    if room_changed and res["booking_status"] == "Checked In":
+        await _sync_checked_in_room_move_housekeeping(
+            session=session,
+            ctx=ctx,
+            request=request,
+            prop_id=prop_id,
+            code=code,
+            guest_name=res["guest_name"],
+            old_room=old_room,
+            old_room_type=res["room_type"],
+            new_room=target["room_number"],
         )
 
     await record_stay_event(
@@ -1634,13 +1784,15 @@ async def move_reservation_room(
         event_type="room_moved",
         room_number=target["room_number"],
         previous_room=old_room,
+        previous_co_date=old_co,
+        new_co_date=new_co,
         rate_delta=move_fin["grossDelta"],
         actor_id=ctx.user_id,
         actor_email=ctx.email,
         actor_name=ctx.full_name,
         actor_role=ctx.role,
-        notes=f"{body.reason} (strategy: {move_fin['strategy']})",
-        metadata=move_fin,
+        notes=f"{clean_reason} (strategy: {move_fin['strategy']})",
+        metadata={**move_fin, "oldCheckIn": old_ci.isoformat(), "newCheckIn": new_ci.isoformat()},
     )
     await record_audit_log(
         session,
@@ -1654,10 +1806,13 @@ async def move_reservation_room(
         metadata={
             "oldRoom": old_room,
             "newRoom": target["room_number"],
+            "oldCheckIn": old_ci.isoformat(),
+            "newCheckIn": new_ci.isoformat(),
+            "newCheckOut": new_co.isoformat(),
             "rateStrategy": move_fin["strategy"],
             "grossDelta": move_fin["grossDelta"],
         },
-        reason=body.reason,
+        reason=clean_reason,
         ip_address=_client_ip(request),
     )
     await session.commit()
@@ -1666,8 +1821,319 @@ async def move_reservation_room(
         "oldRoom": old_room,
         "newRoom": target["room_number"],
         "newRoomType": target["room_type"],
+        "checkInDate": new_ci.isoformat(),
+        "checkOutDate": new_co.isoformat(),
+        "nights": new_nights,
         **move_fin,
         "balance": folio_sync["balance"] if folio_sync else None,
+    }
+
+
+@app.patch("/api/v1/reservations/{code}")
+async def update_reservation(
+    code: str,
+    body: UpdateReservationRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("reservations:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Edit booking guest details, channel, dates, room or special requests — always with a mandatory audit reason."""
+    clean_reason = _require_audit_reason(body.reason, "edit a reservation")
+    await ensure_phase16_r1_schema(session)
+    await ensure_phase21_r3_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+
+    res = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, guest_name, guests_label, email, phone,
+                       room_number, room_type, room_type_id, check_in_date, check_out_date,
+                       dates_short, dates_full, nights, nightly_rate, tax_amount,
+                       total_amount, currency, special_requests, channel,
+                       COALESCE(meal_plan_code, 'RO') AS meal_plan_code, booking_status
+                FROM res.reservations
+                WHERE organization_id = :org AND code = :code
+                FOR UPDATE
+                """
+            ),
+            {"org": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not res:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+    if res["booking_status"] in ("Cancelled", "Checked Out", "No-Show"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot edit reservation in '{res['booking_status']}' status",
+        )
+
+    prop_id = str(res["property_id"])
+    old_ci: date = res["check_in_date"]
+    old_co: date = res["check_out_date"]
+    new_ci = body.checkInDate or old_ci
+    new_co = body.checkOutDate or old_co
+    if new_co <= new_ci:
+        raise HTTPException(status_code=422, detail="checkOutDate must be strictly after checkInDate")
+    if res["booking_status"] == "Checked In" and new_ci != old_ci:
+        raise HTTPException(status_code=409, detail="Cannot edit check-in date after check-in")
+
+    old_room = res["room_number"]
+    req_room = body.roomNumber.strip() if body.roomNumber else old_room
+    room_changed = req_room != old_room
+    dates_changed = (new_ci != old_ci) or (new_co != old_co)
+
+    resolved_room = old_room
+    resolved_rt = res["room_type"]
+    resolved_rt_id = str(res["room_type_id"]) if res.get("room_type_id") else None
+    resolved_hk = "Clean"
+    target_rate = to_money(res["nightly_rate"] or 0)
+
+    if room_changed or dates_changed:
+        target = (
+            await session.execute(
+                text(
+                    """
+                    SELECT r.room_number, r.room_type, r.room_type_id, r.occupancy, r.housekeeping,
+                           r.operational_status, r.base_rate_override, COALESCE(rt.base_rate, 0) AS type_base_rate
+                    FROM prop.rooms r
+                    LEFT JOIN prop.room_types rt ON rt.id = r.room_type_id
+                    WHERE r.organization_id = :org AND r.property_id = :pid
+                      AND (r.room_number = :rn OR r.room_key = :rn) AND r.is_active = TRUE
+                    """
+                ),
+                {"org": ctx.organization_id, "pid": prop_id, "rn": req_room},
+            )
+        ).mappings().first()
+        if not target:
+            raise HTTPException(status_code=404, detail=f"Target room '{req_room}' not found in property")
+        resolved_room = target["room_number"]
+        resolved_rt = target["room_type"]
+        resolved_rt_id = str(target["room_type_id"]) if target.get("room_type_id") else None
+        resolved_hk = target.get("housekeeping") or "Clean"
+        room_changed = resolved_room != old_room
+
+        op_status = derive_effective_operational_status(
+            target.get("occupancy"), target.get("housekeeping"), target.get("operational_status")
+        )
+        if op_status in RESTRICTING_OPERATIONAL_STATUSES:
+            raise HTTPException(status_code=409, detail=f"Unit {resolved_room} is {op_status} and unavailable")
+        if room_changed and res["booking_status"] == "Checked In":
+            if resolved_hk not in ("Inspected", "Clean") and not body.overrideDirtyRoom:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Target room {resolved_room} is '{resolved_hk}'. Inspect it first or set overrideDirtyRoom.",
+                )
+        await validate_unit_and_hierarchy_availability(
+            session, prop_id, resolved_room, new_ci, new_co, exclude_reservation_id=str(res["id"])
+        )
+        target_rate = (
+            Decimal(str(target["base_rate_override"]))
+            if target.get("base_rate_override") is not None
+            else Decimal(str(target.get("type_base_rate") or res["nightly_rate"] or 0))
+        )
+
+    new_guest = body.guestName.strip() if body.guestName is not None else res["guest_name"]
+    new_email = body.email.strip() if body.email is not None else res["email"]
+    new_phone = body.phone.strip() if body.phone is not None else res["phone"]
+    new_guests_lbl = body.guestsLabel.strip() if body.guestsLabel is not None else res["guests_label"]
+    new_channel = body.channel.strip() if body.channel is not None else res["channel"]
+    new_special = body.specialRequests.strip() if body.specialRequests is not None else (res["special_requests"] or "")
+    new_meal = body.mealPlanCode.strip() if body.mealPlanCode is not None else res["meal_plan_code"]
+
+    old_nights = int(res["nights"] or max(1, (old_co - old_ci).days))
+    new_nights = (new_co - new_ci).days
+    old_rate = to_money(res["nightly_rate"] or 0)
+    new_rate = old_rate
+    if body.rateStrategy == "use_target_rate":
+        new_rate = to_money(target_rate)
+    elif body.rateStrategy == "custom_rate" and body.customNightlyRate is not None:
+        new_rate = to_money(body.customNightlyRate)
+
+    policy = await load_property_stay_policy(session, ctx.organization_id, prop_id)
+    _, old_tax, old_gross = compute_tax_breakdown(to_money(old_rate * old_nights), policy["taxRatePct"], policy["taxMode"])
+    _, new_tax, new_gross = compute_tax_breakdown(to_money(new_rate * new_nights), policy["taxRatePct"], policy["taxMode"])
+    tax_delta = to_money(new_tax - old_tax)
+    gross_delta = float(to_money(new_gross - old_gross))
+
+    new_ds = f"{new_ci.strftime('%b %d')}–{new_co.strftime('%d')}" if new_ci.month == new_co.month else f"{new_ci.strftime('%b %d')}–{new_co.strftime('%b %d')}"
+    new_df = f"{new_ci.strftime('%b %d')} – {new_co.strftime('%b %d, %Y')}"
+
+    try:
+        await session.execute(
+            text(
+                """
+                UPDATE res.reservations
+                SET guest_name = :gn,
+                    guests_label = :gl,
+                    email = :em,
+                    phone = :ph,
+                    channel = :ch,
+                    special_requests = :req,
+                    meal_plan_code = :mp,
+                    room_number = :rm,
+                    room_type = :rt,
+                    room_type_id = :rtid,
+                    check_in_date = :ci,
+                    check_out_date = :co,
+                    dates_short = :ds,
+                    dates_full = :df,
+                    nights = :n,
+                    nightly_rate = :nrate,
+                    tax_amount = GREATEST(0, COALESCE(tax_amount, 0) + :tdelta)
+                WHERE id = :id
+                """
+            ),
+            {
+                "gn": new_guest,
+                "gl": new_guests_lbl,
+                "em": new_email,
+                "ph": new_phone,
+                "ch": new_channel,
+                "req": new_special,
+                "mp": new_meal,
+                "rm": resolved_room,
+                "rt": resolved_rt,
+                "rtid": resolved_rt_id,
+                "ci": new_ci,
+                "co": new_co,
+                "ds": new_ds,
+                "df": new_df,
+                "n": new_nights,
+                "nrate": new_rate,
+                "tdelta": tax_delta,
+                "id": str(res["id"]),
+            },
+        )
+    except (IntegrityError, DBAPIError) as exc:
+        await session.rollback()
+        if _is_res_conflict_db_error(exc):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot update dates/room: {resolved_room} overlaps another active booking",
+            ) from exc
+        raise
+
+    await session.execute(
+        text(
+            """
+            UPDATE bil.folios
+            SET guest_name = :gn, room_label = :rm, stay_dates = :sd
+            WHERE organization_id = :org AND reservation_id = :code
+            """
+        ),
+        {"gn": new_guest, "rm": resolved_room, "sd": new_df, "org": ctx.organization_id, "code": code},
+    )
+    folio_sync: dict | None = None
+    if gross_delta != 0.0:
+        folio_sync = await post_stay_folio_adjustment(
+            session,
+            org_id=ctx.organization_id,
+            prop_id=prop_id,
+            reservation_code=code,
+            guest_name=new_guest,
+            room_label=resolved_room,
+            stay_dates=new_df,
+            currency=res.get("currency") or policy["currencyCode"],
+            label=f"Booking Modification ({new_ci.isoformat()} → {new_co.isoformat()}, {resolved_room})",
+            category="room" if gross_delta > 0 else "room_adjustment",
+            gross_amount=gross_delta,
+            tax_amount=tax_delta,
+            posted_by=ctx.email,
+        )
+
+    await session.execute(
+        text(
+            """
+            UPDATE ops.front_desk_items
+            SET guest_name = :gn,
+                room = :rm,
+                room_type = :rt,
+                meta = :meta,
+                eta_or_time = :eta
+            WHERE organization_id = :org AND code = :code
+            """
+        ),
+        {
+            "gn": new_guest,
+            "rm": resolved_room,
+            "rt": resolved_rt,
+            "meta": f"{new_channel} · {new_nights} Night{'s' if new_nights != 1 else ''}",
+            "eta": new_co.strftime("%b %d") if res["booking_status"] == "Checked In" else new_ci.strftime("%b %d"),
+            "org": ctx.organization_id,
+            "code": code,
+        },
+    )
+
+    if room_changed and res["booking_status"] == "Checked In":
+        await _sync_checked_in_room_move_housekeeping(
+            session=session,
+            ctx=ctx,
+            request=request,
+            prop_id=prop_id,
+            code=code,
+            guest_name=new_guest,
+            old_room=old_room,
+            old_room_type=res["room_type"],
+            new_room=resolved_room,
+        )
+
+    changed_meta = {
+        "guestName": new_guest,
+        "channel": new_channel,
+        "roomNumber": resolved_room,
+        "checkInDate": new_ci.isoformat(),
+        "checkOutDate": new_co.isoformat(),
+        "nights": new_nights,
+        "grossDelta": gross_delta,
+    }
+    await record_stay_event(
+        session,
+        org_id=ctx.organization_id,
+        prop_id=prop_id,
+        reservation_code=code,
+        event_type="edited",
+        room_number=resolved_room,
+        previous_room=old_room if room_changed else "",
+        previous_co_date=old_co,
+        new_co_date=new_co,
+        rate_delta=gross_delta,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_name=ctx.full_name,
+        actor_role=ctx.role,
+        notes=clean_reason,
+        metadata=changed_meta,
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="reservation.updated",
+        entity_ref=code,
+        reason=clean_reason,
+        metadata=changed_meta,
+        ip_address=_client_ip(request),
+    )
+    await session.commit()
+    return {
+        "id": code,
+        "guestName": new_guest,
+        "email": new_email,
+        "phone": new_phone,
+        "channel": new_channel,
+        "roomNumber": resolved_room,
+        "roomType": resolved_rt,
+        "checkInDate": new_ci.isoformat(),
+        "checkOutDate": new_co.isoformat(),
+        "nights": new_nights,
+        "nightlyRate": float(new_rate),
+        "grossDelta": gross_delta,
+        "balance": folio_sync["balance"] if folio_sync else None,
+        "reason": clean_reason,
     }
 
 
@@ -1982,12 +2448,15 @@ async def cancel_reservation(
     ctx: TenantContext = Depends(require_permission("reservations:write")),
     session: AsyncSession = Depends(get_db_session),
 ):
+    clean_reason = _require_audit_reason(body.reason, "cancel a reservation")
+    await ensure_phase21_r3_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
     row = (
         await session.execute(
             text(
                 """
-                SELECT id, booking_status, property_id FROM res.reservations
+                SELECT id, booking_status, property_id, room_number, cancellation_reason
+                FROM res.reservations
                 WHERE organization_id = :org_id AND code = :code
                 FOR UPDATE
                 """
@@ -1999,7 +2468,7 @@ async def cancel_reservation(
         raise HTTPException(status_code=404, detail="Reservation not found")
 
     if row["booking_status"] == "Cancelled":
-        return {"id": code, "bookingStatus": "Cancelled", "idempotent": True}
+        return {"id": code, "bookingStatus": "Cancelled", "cancellationReason": row.get("cancellation_reason") or "", "idempotent": True}
 
     try:
         validate_reservation_transition(row["booking_status"], "Cancelled")
@@ -2010,15 +2479,28 @@ async def cancel_reservation(
         text(
             """
             UPDATE res.reservations
-            SET booking_status = 'Cancelled', cancellation_reason = :reason
+            SET booking_status = 'Cancelled', overview_status = 'Cancelled', cancellation_reason = :reason
             WHERE id = :id
             """
         ),
-        {"reason": body.reason, "id": str(row["id"])},
+        {"reason": clean_reason, "id": str(row["id"])},
     )
     await session.execute(
         text("DELETE FROM ops.front_desk_items WHERE organization_id = :org AND code = :code"),
         {"org": ctx.organization_id, "code": code},
+    )
+    await record_stay_event(
+        session,
+        org_id=ctx.organization_id,
+        prop_id=str(row["property_id"]),
+        reservation_code=code,
+        event_type="cancelled",
+        room_number=row.get("room_number") or "",
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_name=ctx.full_name,
+        actor_role=ctx.role,
+        notes=clean_reason,
     )
     await record_audit_log(
         session,
@@ -2029,7 +2511,7 @@ async def cancel_reservation(
         property_id=str(row["property_id"]),
         action="reservation.cancelled",
         entity_ref=code,
-        reason=body.reason,
+        reason=clean_reason,
         ip_address=_client_ip(request),
     )
     await write_outbox_event(
@@ -2039,11 +2521,145 @@ async def cancel_reservation(
         aggregate_type="reservation",
         aggregate_id=UUID(str(row["id"])),
         event_type="reservation.cancelled",
-        payload={"code": code, "reason": body.reason},
+        payload={"code": code, "reason": clean_reason},
     )
     await session.commit()
     trigger_outbox_relay()
-    return {"id": code, "bookingStatus": "Cancelled"}
+    return {"id": code, "bookingStatus": "Cancelled", "cancellationReason": clean_reason}
+
+
+@app.post("/api/v1/reservations/{code}/no-show")
+async def mark_reservation_no_show(
+    code: str,
+    body: NoShowReservationRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("reservations:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Mark a Confirmed reservation as No-Show with mandatory reason & optional No-Show folio fee."""
+    clean_reason = _require_audit_reason(body.reason, "mark a reservation as No-Show")
+    await ensure_phase21_r3_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, guest_name, room_number, dates_full, currency,
+                       booking_status, cancellation_reason
+                FROM res.reservations
+                WHERE organization_id = :org_id AND code = :code
+                FOR UPDATE
+                """
+            ),
+            {"org_id": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+
+    if row["booking_status"] == "No-Show":
+        return {
+            "id": code,
+            "bookingStatus": "No-Show",
+            "cancellationReason": row.get("cancellation_reason") or "",
+            "noShowFeePosted": 0.0,
+            "idempotent": True,
+        }
+
+    try:
+        validate_reservation_transition(row["booking_status"], "No-Show")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    prop_id = str(row["property_id"])
+    await session.execute(
+        text(
+            """
+            UPDATE res.reservations
+            SET booking_status = 'No-Show',
+                overview_status = 'No-Show',
+                cancellation_reason = :reason
+            WHERE id = :id
+            """
+        ),
+        {"reason": clean_reason, "id": str(row["id"])},
+    )
+    await session.execute(
+        text("DELETE FROM ops.front_desk_items WHERE organization_id = :org AND code = :code"),
+        {"org": ctx.organization_id, "code": code},
+    )
+
+    fee_posted = 0.0
+    folio_sync: dict | None = None
+    if body.noShowFee > 0:
+        policy = await load_property_stay_policy(session, ctx.organization_id, prop_id)
+        _, fee_tax, fee_gross = compute_tax_breakdown(
+            to_money(body.noShowFee), policy["taxRatePct"], policy["taxMode"]
+        )
+        fee_posted = float(fee_gross)
+        if fee_posted > 0:
+            folio_sync = await post_stay_folio_adjustment(
+                session,
+                org_id=ctx.organization_id,
+                prop_id=prop_id,
+                reservation_code=code,
+                guest_name=row["guest_name"],
+                room_label=row.get("room_number") or "TBD",
+                stay_dates=row.get("dates_full") or "",
+                currency=row.get("currency") or policy["currencyCode"],
+                label=f"No-Show Penalty ({clean_reason[:60]})",
+                category="fee",
+                gross_amount=fee_posted,
+                tax_amount=fee_tax,
+                posted_by=ctx.email,
+            )
+
+    await record_stay_event(
+        session,
+        org_id=ctx.organization_id,
+        prop_id=prop_id,
+        reservation_code=code,
+        event_type="no_show",
+        room_number=row.get("room_number") or "",
+        fee_amount=fee_posted,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_name=ctx.full_name,
+        actor_role=ctx.role,
+        notes=clean_reason,
+        metadata={"noShowFeePosted": fee_posted},
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=prop_id,
+        action="reservation.no_show",
+        entity_ref=code,
+        reason=clean_reason,
+        metadata={"roomNumber": row.get("room_number") or "", "noShowFeePosted": fee_posted},
+        ip_address=_client_ip(request),
+    )
+    await write_outbox_event(
+        session,
+        organization_id=ctx.organization_id,
+        property_id=row["property_id"],
+        aggregate_type="reservation",
+        aggregate_id=UUID(str(row["id"])),
+        event_type="reservation.no_show",
+        payload={"code": code, "reason": clean_reason, "noShowFeePosted": fee_posted},
+    )
+    await session.commit()
+    trigger_outbox_relay()
+    return {
+        "id": code,
+        "bookingStatus": "No-Show",
+        "cancellationReason": clean_reason,
+        "noShowFeePosted": fee_posted,
+        "balance": folio_sync["balance"] if folio_sync else None,
+    }
 
 
 # ---------------------------------------------------------------------------
