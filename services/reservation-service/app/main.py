@@ -24,7 +24,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vorvik_shared.audit import record_audit_log
 from vorvik_shared.cache import cache_delete_prefix, cache_get_json, cache_set_json, check_rate_limit
 from vorvik_shared.database import AsyncSessionLocal, get_db_session, set_tenant_rls_context
-from vorvik_shared.domain import validate_reservation_transition, write_outbox_event
+from vorvik_shared.domain import (
+    ALLOWED_RESERVATION_TRANSITIONS,
+    BOOKING_STATUS_SPEC,
+    normalize_booking_status,
+    validate_reservation_transition,
+    write_outbox_event,
+)
 from vorvik_shared.dormitory_locks import (
     RESTRICTING_OPERATIONAL_STATUSES,
     derive_effective_operational_status,
@@ -46,6 +52,7 @@ from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
 from vorvik_shared.phase21_r3_schema import ensure_phase21_r3_schema
 from vorvik_shared.phase22_r3_qr_schema import ensure_phase22_r3_qr_schema
 from vorvik_shared.phase23_b4_schema import ensure_phase23_b4_schema
+from vorvik_shared.phase26_b7_schema import ensure_phase26_b7_schema
 from vorvik_shared.pricing import PackageRule, PromoRule, RatePlanRule, calculate_stay_quote
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 from vorvik_shared.stay_folio_sync import (
@@ -538,8 +545,16 @@ class CreateReservationRequest(BaseModel):
     packageCode: str | None = None
     corporateCode: str | None = None
     specialRequests: str = ""
+    bookingStatus: str = Field(default="Confirmed", max_length=32)
+    awaitingPaymentHours: int | None = Field(default=None, ge=1, le=720)
     reason: str = Field(default="", max_length=500)
     propertyId: str | None = None
+
+
+class TransitionBookingStatusRequest(BaseModel):
+    targetStatus: str = Field(min_length=3, max_length=32)
+    reason: str = Field(default="", max_length=500)
+    noShowFee: float = Field(default=0.0, ge=0.0)
 
 
 class UpdateReservationRequest(BaseModel):
@@ -1079,6 +1094,21 @@ async def create_reservation(
     await ensure_phase16_r1_schema(session)
     await ensure_phase21_r3_schema(session)
     await ensure_phase23_b4_schema(session)
+    await ensure_phase26_b7_schema(session)
+    try:
+        initial_status = normalize_booking_status(body.bookingStatus)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if initial_status not in ("Pending", "Awaiting payment", "Confirmed"):
+        raise HTTPException(
+            status_code=422,
+            detail="New reservations may only start as 'Pending', 'Awaiting payment', or 'Confirmed'.",
+        )
+    payment_deadline = (
+        datetime.now(timezone.utc) + timedelta(hours=body.awaitingPaymentHours)
+        if (initial_status == "Awaiting payment" and body.awaitingPaymentHours)
+        else None
+    )
     prop = await _resolve_property(session, ctx, body.propertyId)
     prop_id = str(prop["id"])
 
@@ -1243,7 +1273,7 @@ async def create_reservation(
                     total_amount, paid_amount, currency, nightly_breakdown, special_requests,
                     channel, payment_status, booking_status, overview_status,
                     meal_plan_code, package_code, package_amount, occupancy_surcharge_amount,
-                    corporate_account_id, corporate_code
+                    corporate_account_id, corporate_code, awaiting_payment_deadline, status_updated_by
                 )
                 VALUES (
                     :id, :org, :prop, :rt_id, :code, :gn, :gl,
@@ -1252,9 +1282,9 @@ async def create_reservation(
                     :ds, :df, :n, :nr, :sub,
                     :disc, :promo, :svc, :tx,
                     :tot, 0, :cur, CAST(:brk AS jsonb), :req,
-                    :ch, 'Pending', 'Confirmed', 'Confirmed',
+                    :ch, 'Pending', :bst, :ovst,
                     :mp, :pkg_c, :pkg_a, :occ_a,
-                    :ca_id, :cc
+                    :ca_id, :cc, :ap_dl, :upd_by
                 )
                 """
             ),
@@ -1288,12 +1318,16 @@ async def create_reservation(
                 "brk": breakdown_json,
                 "req": body.specialRequests.strip(),
                 "ch": body.channel,
+                "bst": initial_status,
+                "ovst": initial_status,
                 "mp": p12a_ctx["mealPlanCode"],
                 "pkg_c": p12a_ctx["packageCode"],
                 "pkg_a": quote.package_total,
                 "occ_a": quote.occupancy_surcharge_total,
                 "ca_id": p12a_ctx["corporateAccountId"],
                 "cc": p12a_ctx["corporateCode"],
+                "ap_dl": payment_deadline,
+                "upd_by": ctx.email,
             },
         )
     except (IntegrityError, DBAPIError) as exc:
@@ -1487,8 +1521,9 @@ async def create_reservation(
         "paidAmount": 0.0,
         "channel": body.channel,
         "paymentStatus": "Pending",
-        "bookingStatus": "Confirmed",
-        "overviewStatus": "Confirmed",
+        "bookingStatus": initial_status,
+        "overviewStatus": initial_status,
+        "awaitingPaymentDeadline": payment_deadline.isoformat() if payment_deadline else None,
         "reason": creation_reason,
         "dnrWarning": dnr_warning,
     }
@@ -2677,6 +2712,200 @@ async def cancel_reservation(
     await session.commit()
     trigger_outbox_relay()
     return {"id": code, "bookingStatus": "Cancelled", "cancellationReason": clean_reason}
+
+
+@app.get("/api/v1/reservations/statuses/meta")
+async def get_booking_status_meta(
+    ctx: TenantContext = Depends(require_auth),
+):
+    """Return all 7 canonical B7 booking statuses, UI color tokens, and allowed lifecycle transitions."""
+    return {
+        "statuses": BOOKING_STATUS_SPEC,
+        "transitions": {k: sorted(v) for k, v in ALLOWED_RESERVATION_TRANSITIONS.items()},
+    }
+
+
+@app.post("/api/v1/reservations/{code}/status")
+async def transition_booking_status(
+    code: str,
+    body: TransitionBookingStatusRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("reservations:write")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Unified B7 Reservation State Machine transition across all 7 statuses with inventory/room sync & audit."""
+    await ensure_phase21_r3_schema(session)
+    await ensure_phase26_b7_schema(session)
+    await set_tenant_rls_context(session, ctx.organization_id)
+    try:
+        target_status = normalize_booking_status(body.targetStatus)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT id, property_id, room_number, room_type, guest_name, dates_full, currency,
+                       check_in_date, check_out_date, booking_status, cancellation_reason
+                FROM res.reservations
+                WHERE organization_id = :org_id AND code = :code
+                FOR UPDATE
+                """
+            ),
+            {"org_id": ctx.organization_id, "code": code.strip()},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+
+    prev_status = row["booking_status"] or "Confirmed"
+    if prev_status == target_status:
+        return {
+            "id": code,
+            "previousStatus": prev_status,
+            "bookingStatus": target_status,
+            "reason": body.reason.strip(),
+            "idempotent": True,
+        }
+
+    try:
+        validate_reservation_transition(prev_status, target_status)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    reason_required = (
+        target_status in ("Cancelled", "No-Show")
+        or (prev_status in ("Cancelled", "Checked Out", "No-Show"))
+        or (prev_status == "Confirmed" and target_status in ("Pending", "Awaiting payment"))
+        or (prev_status == "Checked In" and target_status == "Confirmed")
+    )
+    clean_reason = (body.reason or "").strip()
+    if reason_required:
+        clean_reason = _require_audit_reason(body.reason, f"transition status to '{target_status}'")
+
+    # Check room availability if reinstating fromCancelled/No-Show/Checked-Out back into active pipeline
+    if prev_status in ("Cancelled", "Checked Out", "No-Show") and row.get("room_number") and row.get("check_in_date") and row.get("check_out_date"):
+        await ensure_phase16_r1_schema(session)
+        await validate_unit_and_hierarchy_availability(
+            session,
+            str(row["property_id"]),
+            row["room_number"],
+            row["check_in_date"],
+            row["check_out_date"],
+            exclude_reservation_id=str(row["id"]),
+        )
+
+    await session.execute(
+        text(
+            """
+            UPDATE res.reservations
+            SET booking_status = :tgt,
+                overview_status = :ov,
+                cancellation_reason = CASE WHEN :rs <> '' THEN :rs ELSE cancellation_reason END,
+                status_updated_at = NOW(),
+                status_updated_by = :by
+            WHERE id = :id AND organization_id = :org
+            """
+        ),
+        {
+            "tgt": target_status,
+            "ov": "In-House" if target_status == "Checked In" else target_status,
+            "rs": clean_reason,
+            "by": ctx.email,
+            "id": str(row["id"]),
+            "org": ctx.organization_id,
+        },
+    )
+
+    # Sync ops.front_desk_items & prop.rooms cleanly
+    if target_status in ("Cancelled", "No-Show"):
+        await session.execute(
+            text("DELETE FROM ops.front_desk_items WHERE organization_id = :org AND code = :code"),
+            {"org": ctx.organization_id, "code": code},
+        )
+    elif target_status == "Checked In":
+        await session.execute(
+            text("UPDATE ops.front_desk_items SET queue = 'in_house' WHERE organization_id = :org AND code = :code"),
+            {"org": ctx.organization_id, "code": code},
+        )
+        if row.get("room_number"):
+            await session.execute(
+                text(
+                    "UPDATE prop.rooms SET occupancy = 'Occupied', operational_status = 'Occupied' "
+                    "WHERE organization_id = :org AND property_id = :pid AND room_number = :rm"
+                ),
+                {"org": ctx.organization_id, "pid": str(row["property_id"]), "rm": row["room_number"]},
+            )
+    elif target_status == "Checked Out":
+        await session.execute(
+            text("UPDATE ops.front_desk_items SET queue = 'departed' WHERE organization_id = :org AND code = :code"),
+            {"org": ctx.organization_id, "code": code},
+        )
+        if row.get("room_number"):
+            await session.execute(
+                text(
+                    "UPDATE prop.rooms SET occupancy = 'Available', housekeeping = 'Dirty', operational_status = 'Dirty' "
+                    "WHERE organization_id = :org AND property_id = :pid AND room_number = :rm"
+                ),
+                {"org": ctx.organization_id, "pid": str(row["property_id"]), "rm": row["room_number"]},
+            )
+    elif prev_status == "Checked In" and target_status == "Confirmed" and row.get("room_number"):
+        await session.execute(
+            text("UPDATE ops.front_desk_items SET queue = 'arrivals' WHERE organization_id = :org AND code = :code"),
+            {"org": ctx.organization_id, "code": code},
+        )
+        await session.execute(
+            text(
+                "UPDATE prop.rooms SET occupancy = 'Reserved' "
+                "WHERE organization_id = :org AND property_id = :pid AND room_number = :rm AND occupancy = 'Occupied'"
+            ),
+            {"org": ctx.organization_id, "pid": str(row["property_id"]), "rm": row["room_number"]},
+        )
+
+    await record_stay_event(
+        session,
+        org_id=ctx.organization_id,
+        prop_id=str(row["property_id"]),
+        reservation_code=code,
+        event_type=f"status_{target_status.lower().replace(' ', '_').replace('-', '_')}",
+        room_number=row.get("room_number") or "",
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_name=ctx.full_name,
+        actor_role=ctx.role,
+        notes=clean_reason or f"{prev_status} -> {target_status}",
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(row["property_id"]),
+        action="reservation.status_changed",
+        entity_ref=code,
+        reason=clean_reason or f"{prev_status} -> {target_status}",
+        ip_address=_client_ip(request),
+        metadata={"previousStatus": prev_status, "newStatus": target_status},
+    )
+    await write_outbox_event(
+        session,
+        organization_id=ctx.organization_id,
+        property_id=row["property_id"],
+        aggregate_type="reservation",
+        aggregate_id=UUID(str(row["id"])),
+        event_type="reservation.status_changed",
+        payload={"code": code, "previousStatus": prev_status, "newStatus": target_status, "reason": clean_reason},
+    )
+    await session.commit()
+    trigger_outbox_relay()
+    return {
+        "id": code,
+        "previousStatus": prev_status,
+        "bookingStatus": target_status,
+        "reason": clean_reason,
+    }
 
 
 @app.post("/api/v1/reservations/{code}/no-show")

@@ -287,6 +287,7 @@ class CheckInRequest(BaseModel):
     roomNumber: str = ""
     overrideDirtyRoom: bool = False
     overrideDnr: bool = False
+    overrideUnconfirmed: bool = False
     overrideReason: str = ""
     earlyCheckinAction: str = Field(default="none", pattern="^(none|charge|waive)$")
     earlyCheckinAmount: float | None = Field(default=None, ge=0.0)
@@ -421,6 +422,7 @@ async def list_front_desk(
                        COALESCE(f.late_checkout_time, '') AS late_checkout_time,
                        COALESCE(f.late_checkout_fee, 0) AS late_checkout_fee,
                        res.email, res.phone, res.check_in_date, res.check_out_date,
+                       COALESCE(res.booking_status, '') AS res_booking_status,
                        COALESCE(res.nights, 1) AS nights,
                        COALESCE(res.nightly_rate, 0) AS nightly_rate,
                        COALESCE(res.total_amount, 0) AS total_amount,
@@ -461,6 +463,7 @@ async def list_front_desk(
             "etaOrTime": r["eta_or_time"],
             "balance": float(r["balance"]),
             "queue": r["queue"],
+            "bookingStatus": r.get("res_booking_status") or ("Checked In" if r["queue"] == "in_house" else "Confirmed"),
             "nights": int(r["nights"] or 1),
             "nightlyRate": float(r["nightly_rate"] or 0),
             "totalAmount": float(r["total_amount"] or 0),
@@ -1399,6 +1402,7 @@ async def check_in(
                        h.room_number AS parent_hall_number, h.occupancy AS parent_hall_occ,
                        h.operational_status AS parent_hall_op_status,
                        res.id AS res_id, res.email AS res_email, res.dates_full, res.currency,
+                       COALESCE(res.booking_status, 'Confirmed') AS res_booking_status,
                        res.check_in_date, res.check_out_date, COALESCE(res.nightly_rate, 0) AS nightly_rate
                 FROM ops.front_desk_items f
                 LEFT JOIN prop.rooms r
@@ -1558,6 +1562,30 @@ async def check_in(
                 reason=body.overrideReason.strip() or "Manager override",
                 ip_address=_client_ip(request),
             )
+
+    # B7 Gate: Pending / Awaiting payment arrivals cannot check in without payment/confirmation or Manager override
+    res_bstat = row.get("res_booking_status") or "Confirmed"
+    if res_bstat in ("Pending", "Awaiting payment"):
+        if not body.overrideUnconfirmed:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Reservation {code} is currently '{res_bstat}'. Confirm booking / record payment first or supply Manager override.",
+            )
+        if not ctx.has_permission("frontdesk:override_dirty"):
+            raise HTTPException(status_code=403, detail="Only Management can override unconfirmed / awaiting payment check-in")
+        await record_audit_log(
+            session,
+            organization_id=ctx.organization_id,
+            actor_id=ctx.user_id,
+            actor_email=ctx.email,
+            actor_role=ctx.role,
+            property_id=str(row["property_id"]),
+            action="frontdesk.unconfirmed_checkin_override",
+            entity_ref=code,
+            metadata={"previousStatus": res_bstat},
+            reason=body.overrideReason.strip() or "Manager override",
+            ip_address=_client_ip(request),
+        )
 
     # 1. Update Front Desk Queue
     await session.execute(

@@ -195,7 +195,7 @@ async def analytics_summary(
                 SELECT
                     COUNT(*) FILTER (WHERE check_in_date = :bd AND booking_status NOT IN ('Cancelled', 'No-Show')) AS arrivals_today,
                     COUNT(*) FILTER (WHERE check_out_date = :bd AND booking_status IN ('Checked In', 'Checked Out')) AS departures_today,
-                    COUNT(*) FILTER (WHERE booking_status = 'Confirmed' AND check_in_date <= :bd) AS pending_checkins,
+                    COUNT(*) FILTER (WHERE booking_status IN ('Confirmed', 'Pending', 'Awaiting payment') AND check_in_date <= :bd) AS pending_checkins,
                     COUNT(*) FILTER (WHERE booking_status = 'Checked In') AS in_house_count,
                     COALESCE(SUM(nightly_rate) FILTER (WHERE booking_status = 'Checked In'), 0) AS in_house_daily_rev
                 FROM res.reservations

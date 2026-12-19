@@ -876,6 +876,27 @@ async def record_payment(
     )
 
     totals = await _recalculate_folio_totals(session, ctx.organization_id, str(folio["id"]), folio["reservation_id"])
+    auto_confirmed = False
+    if paid_amt > Decimal("0.00") and folio.get("reservation_id"):
+        promoted = (
+            await session.execute(
+                text(
+                    """
+                    UPDATE res.reservations
+                    SET booking_status = 'Confirmed',
+                        overview_status = 'Confirmed',
+                        status_updated_at = NOW(),
+                        status_updated_by = :by
+                    WHERE organization_id = :org AND code = :rcode
+                      AND booking_status IN ('Awaiting payment', 'Pending')
+                    RETURNING code
+                    """
+                ),
+                {"by": ctx.email, "org": ctx.organization_id, "rcode": folio["reservation_id"]},
+            )
+        ).first()
+        auto_confirmed = promoted is not None
+
     resp = {
         "paymentId": pay_id,
         "folioId": code,
@@ -883,6 +904,7 @@ async def record_payment(
         "method": body.method,
         "referenceNo": body.referenceNo.strip(),
         "windowNo": body.windowNo,
+        "autoConfirmedReservation": auto_confirmed,
         **totals,
     }
 
