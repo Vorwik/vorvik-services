@@ -407,7 +407,32 @@ for _tbl in _RLS_TABLES:
     )
 
 
+async def _is_phase30_ready(session: AsyncSession) -> bool:
+    return bool(
+        (
+            await session.execute(
+                text(
+                    """
+                    SELECT (
+                        to_regclass('bil.bills') IS NOT NULL
+                        AND to_regclass('bil.tax_components') IS NOT NULL
+                        AND to_regclass('bil.payment_allocations') IS NOT NULL
+                        AND to_regclass('bil.fiscal_documents') IS NOT NULL
+                        AND to_regclass('bil.night_audit_logs') IS NOT NULL
+                    )
+                    """
+                )
+            )
+        ).scalar()
+    )
+
+
 async def ensure_phase30_billing_schema(session: AsyncSession) -> None:
     """Idempotently create or upgrade all Phase 30 Billing & Invoicing tables and indexes."""
+    if await _is_phase30_ready(session):
+        return
+    await session.execute(text("SELECT pg_advisory_xact_lock(303001)"))
+    if await _is_phase30_ready(session):
+        return
     for ddl in PHASE30_BILLING_DDL:
         await session.execute(text(ddl))

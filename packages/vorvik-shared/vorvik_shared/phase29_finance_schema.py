@@ -371,24 +371,32 @@ def _finance_rls_statements() -> list[str]:
 ALL_PHASE29_FINANCE_DDL: tuple[str, ...] = PHASE29_FINANCE_DDL + tuple(_finance_rls_statements())
 
 
-async def ensure_phase29_finance_schema(session: AsyncSession) -> None:
-    """Idempotently ensure Phase 29 Finance & Accounts schema exists."""
-    ready = (
-        await session.execute(
-            text(
-                """
-                SELECT (
-                    to_regclass('bil.expense_categories') IS NOT NULL
-                    AND to_regclass('bil.expense_budgets') IS NOT NULL
-                    AND to_regclass('bil.cash_movements') IS NOT NULL
-                    AND to_regclass('fnb.goods_received_notes') IS NOT NULL
-                    AND to_regclass('bil.finance_export_jobs') IS NOT NULL
+async def _is_phase29_ready(session: AsyncSession) -> bool:
+    return bool(
+        (
+            await session.execute(
+                text(
+                    """
+                    SELECT (
+                        to_regclass('bil.expense_categories') IS NOT NULL
+                        AND to_regclass('bil.expense_budgets') IS NOT NULL
+                        AND to_regclass('bil.cash_movements') IS NOT NULL
+                        AND to_regclass('fnb.goods_received_notes') IS NOT NULL
+                        AND to_regclass('bil.finance_export_jobs') IS NOT NULL
+                    )
+                    """
                 )
-                """
             )
-        )
-    ).scalar()
-    if ready:
+        ).scalar()
+    )
+
+
+async def ensure_phase29_finance_schema(session: AsyncSession) -> None:
+    """Idempotently ensure Phase 29 Finance & Accounts schema exists with fast-path & lock safety."""
+    if await _is_phase29_ready(session):
+        return
+    await session.execute(text("SELECT pg_advisory_xact_lock(292901)"))
+    if await _is_phase29_ready(session):
         return
     for ddl in ALL_PHASE29_FINANCE_DDL:
         await session.execute(text(ddl))

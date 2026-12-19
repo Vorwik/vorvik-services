@@ -645,24 +645,36 @@ def _rls_statements() -> list[str]:
 ALL_PHASE28_FNB_DDL: tuple[str, ...] = PHASE28_FNB_DDL + tuple(_rls_statements())
 
 
-async def ensure_phase28_fnb_schema(session: AsyncSession) -> None:
-    """Idempotently ensure complete F&B schema & tables exist with fast-path check."""
-    ready = (
-        await session.execute(
-            text(
-                """
-                SELECT (
-                    to_regclass('fnb.outlets') IS NOT NULL
-                    AND to_regclass('fnb.preparation_tickets') IS NOT NULL
-                    AND to_regclass('fnb.realtime_events') IS NOT NULL
-                    AND to_regclass('fnb.cashier_shifts') IS NOT NULL
-                    AND to_regclass('fnb.stock_deduction_ledger') IS NOT NULL
+async def _is_phase28_ready(session: AsyncSession) -> bool:
+    return bool(
+        (
+            await session.execute(
+                text(
+                    """
+                    SELECT (
+                        to_regclass('fnb.outlets') IS NOT NULL
+                        AND to_regclass('fnb.preparation_tickets') IS NOT NULL
+                        AND to_regclass('fnb.realtime_events') IS NOT NULL
+                        AND to_regclass('fnb.cashier_shifts') IS NOT NULL
+                        AND to_regclass('fnb.stock_deduction_ledger') IS NOT NULL
+                    )
+                    """
                 )
-                """
             )
-        )
-    ).scalar()
-    if ready:
+        ).scalar()
+    )
+
+
+async def ensure_phase28_fnb_schema(session: AsyncSession) -> None:
+    """Idempotently ensure complete F&B schema & tables exist with fast-path & lock safety."""
+    if await _is_phase28_ready(session):
+        return
+    # fnb.recipes and fnb.stock_movements reference kit.inventory_items(id)
+    from vorvik_shared.phase10_schema import ensure_phase10_schema
+
+    await ensure_phase10_schema(session)
+    await session.execute(text("SELECT pg_advisory_xact_lock(282801)"))
+    if await _is_phase28_ready(session):
         return
     for ddl in ALL_PHASE28_FNB_DDL:
         await session.execute(text(ddl))

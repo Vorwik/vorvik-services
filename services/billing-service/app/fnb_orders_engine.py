@@ -517,7 +517,7 @@ async def _prepare_validated_lines_and_tickets(
         if line.modifierIds:
             mod_rows = (
                 await session.execute(
-                    text("SELECT * FROM fnb.modifiers WHERE id = ANY(:mids) AND organization_id = :org AND is_active = TRUE"),
+                    text("SELECT * FROM fnb.modifiers WHERE id = ANY(CAST(:mids AS uuid[])) AND organization_id = :org AND is_active = TRUE"),
                     {"mids": line.modifierIds, "org": org_id},
                 )
             ).mappings().all()
@@ -741,7 +741,7 @@ async def _create_fnb_order_core(
             await session.execute(
                 text(
                     """
-                    SELECT r.code, r.room_number, r.guest_name, r.guest_id, f.code AS folio_code
+                    SELECT r.code, r.room_number, r.guest_name, NULL::uuid AS guest_id, f.code AS folio_code
                     FROM res.reservations r
                     LEFT JOIN bil.folios f ON f.organization_id = r.organization_id AND f.reservation_id = r.code
                     WHERE r.organization_id = :org AND r.property_id = :pid
@@ -1585,7 +1585,7 @@ async def list_in_house_rooms_for_room_service(
         await session.execute(
             text(
                 """
-                SELECT r.code AS reservation_code, r.room_number, r.guest_name, r.guest_id,
+                SELECT r.code AS reservation_code, r.room_number, r.guest_name, NULL::uuid AS guest_id,
                        r.check_in_date, r.check_out_date,
                        COALESCE(f.code, '') AS folio_code, COALESCE(f.balance_amount, 0) AS folio_balance
                 FROM res.reservations r
@@ -1666,7 +1666,7 @@ async def list_preparation_tickets(
     if t_ids:
         ti_rows = (
             await session.execute(
-                text("SELECT * FROM fnb.preparation_ticket_items WHERE ticket_id = ANY(:tids) ORDER BY id ASC"),
+                text("SELECT * FROM fnb.preparation_ticket_items WHERE ticket_id = ANY(CAST(:tids AS uuid[])) ORDER BY id ASC"),
                 {"tids": t_ids},
             )
         ).mappings().all()

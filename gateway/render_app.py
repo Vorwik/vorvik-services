@@ -22,10 +22,12 @@ from types import ModuleType
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
+from starlette.middleware import Middleware
 
 from vorvik_shared.database import AsyncSessionLocal
 from vorvik_shared.events import build_event_envelope
 from vorvik_shared.observability import setup_observability
+from vorvik_shared.vercel_adapter import _CorsSafeInner500Middleware
 
 logger = logging.getLogger("vorvik.render_gateway")
 
@@ -316,6 +318,10 @@ for _mod in _SERVICE_MODULES:
             for _sub in getattr(_route.original_router, "routes", ())
         ):
             app.router.routes.append(_route)
+
+
+app.user_middleware.append(Middleware(_CorsSafeInner500Middleware))
+app.middleware_stack = None
 
 
 @app.get("/health")

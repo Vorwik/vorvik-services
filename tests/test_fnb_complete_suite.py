@@ -636,7 +636,7 @@ class _FakeFnbSession(b4_mod.StatefulB4Session):
                     }
                 )
             return _FakeR3Result(rows)
-        if "FROM fnb.preparation_ticket_items WHERE ticket_id = ANY(:tids)" in sql:
+        if "FROM fnb.preparation_ticket_items WHERE ticket_id = ANY(" in sql:
             tids = set(p.get("tids") or [])
             rows = [ti for ti in fnb["ticket_items"] if ti["ticket_id"] in tids]
             return _FakeR3Result(rows)
@@ -780,7 +780,7 @@ class _FakeFnbSession(b4_mod.StatefulB4Session):
             rows = []
             for r in st.reservations:
                 if str(r["organization_id"]) == str(p["org"]) and r["booking_status"] == "Checked In":
-                    if (not p["rc"] or r["code"] == p["rc"]) and (not p["rn"] or r["room_number"] == p["rn"]):
+                    if (not p.get("rc") or r["code"] == p.get("rc")) and (not p.get("rn") or r["room_number"] == p.get("rn")):
                         fol = next((f for f in st.folios if f["reservation_id"] == r["code"]), None)
                         if is_folio_select and not fol:
                             continue
@@ -794,8 +794,11 @@ class _FakeFnbSession(b4_mod.StatefulB4Session):
                                 "room_number": r["room_number"],
                                 "guest_name": r["guest_name"],
                                 "guest_id": None,
+                                "check_in_date": r.get("check_in_date"),
+                                "check_out_date": r.get("check_out_date"),
                                 "booking_status": r["booking_status"],
                                 "folio_code": fol["code"] if fol else "",
+                                "folio_balance": fol.get("balance_amount", 0) if fol else 0,
                                 "_has_fol": 1 if fol else 0,
                             }
                         )
@@ -1169,10 +1172,63 @@ def test_fnb_acceptance_scenarios_1_through_13(monkeypatch):
             catchup = await cli.get("/api/v1/fnb/events?since_seq=0", headers=owner_hdrs)
             assert catchup.status_code == 200 and len(catchup.json()["events"]) >= 4
 
+            # --- TEST 11b: Tables & In-House Room Service List ---
+            ih_res = await cli.get("/api/v1/fnb/room-service/in-house", headers=owner_hdrs)
+            assert ih_res.status_code == 200 and len(ih_res.json()) == 1
+
             # --- TEST 13: Tenant Isolation ---
             iso_out = await cli.get("/api/v1/fnb/outlets", headers=other_org_hdrs)
             assert iso_out.status_code in (403, 404)
             iso_ord = await cli.get(f"/api/v1/fnb/orders/{o1['id']}", headers=other_org_hdrs)
             assert iso_ord.status_code == 404
+
+    asyncio.run(_run())
+
+
+def test_fnb_schema_lock_sql_casts_and_cors_errors(monkeypatch):
+    """Verify PostgreSQL SQL safety fixes, schema advisory locking, and CORS headers on 500 errors."""
+    from fastapi import FastAPI
+    from vorvik_shared import phase10_schema, phase28_fnb_schema, vercel_adapter
+
+    engine_src = (ROOT / "services" / "billing-service" / "app" / "fnb_orders_engine.py").read_text(encoding="utf-8")
+    assert "r.guest_id" not in engine_src
+    assert "CAST(:tids AS uuid[])" in engine_src
+    assert "CAST(:mids AS uuid[])" in engine_src
+
+    async def _run() -> None:
+        executed: list[str] = []
+        phase10_called = {"v": False}
+
+        async def _fake_phase10(_session):
+            phase10_called["v"] = True
+
+        monkeypatch.setattr(phase10_schema, "ensure_phase10_schema", _fake_phase10)
+
+        class _SchemaProbeSession:
+            async def execute(self, stmt, params=None):
+                sql = " ".join(str(stmt).split())
+                executed.append(sql)
+                if "to_regclass('fnb.outlets')" in sql:
+                    return _FakeR3Result([{"v": False}])
+                return _FakeR3Result([])
+
+        await phase28_fnb_schema.ensure_phase28_fnb_schema(_SchemaProbeSession())
+        assert phase10_called["v"] is True
+        assert any("pg_advisory_xact_lock(282801)" in s for s in executed)
+
+        # Unhandled errors must still carry CORS headers instead of turning into browser 'Failed to fetch'
+        probe_app = FastAPI()
+
+        @probe_app.get("/boom")
+        async def _boom():
+            raise RuntimeError("db column missing")
+
+        vercel_adapter.attach_production_cors(probe_app)
+        transport = httpx.ASGITransport(app=probe_app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as cli:
+            r = await cli.get("/boom", headers={"Origin": "https://vorwik.com"})
+            assert r.status_code == 500
+            assert r.headers.get("access-control-allow-origin") == "https://vorwik.com"
+            assert "Internal server error" in r.json()["detail"]
 
     asyncio.run(_run())

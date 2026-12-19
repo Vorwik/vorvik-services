@@ -3,18 +3,65 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import sys
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.middleware import Middleware
+
+_logger = logging.getLogger("vorvik.vercel_adapter")
+
+
+class _CorsSafeInner500Middleware:
+    """Catch unhandled route exceptions INSIDE CORSMiddleware so browsers still receive JSON + CORS headers."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        response_started = False
+
+        async def _send_wrapper(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _send_wrapper)
+        except Exception as exc:
+            _logger.exception(
+                "Unhandled exception on %s %s",
+                scope.get("method", "?"),
+                scope.get("path", "?"),
+                exc_info=exc,
+            )
+            if not response_started:
+                resp = JSONResponse(
+                    status_code=500,
+                    content={"detail": f"Internal server error ({type(exc).__name__}). Please retry or contact support."},
+                )
+                await resp(scope, receive, send)
+                return
+            raise
 
 
 def attach_production_cors(app: FastAPI) -> FastAPI:
     if getattr(app.state, "_vorvik_cors_attached", False):
         return app
     app.state._vorvik_cors_attached = True
+
+    if not getattr(app.state, "_vorvik_inner500_attached", False):
+        app.state._vorvik_inner500_attached = True
+        app.user_middleware.append(Middleware(_CorsSafeInner500Middleware))
+        app.middleware_stack = None
     extra_origins = [
         o.strip().rstrip("/")
         for o in os.getenv("VORWIK_CORS_ORIGINS", "").split(",")
