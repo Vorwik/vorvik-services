@@ -438,7 +438,11 @@ async def list_front_desk(
                 LEFT JOIN res.reservations res
                   ON res.organization_id = f.organization_id AND res.code = f.code
                 LEFT JOIN gst.guests g
-                  ON g.organization_id = f.organization_id AND LOWER(g.email) = LOWER(res.email)
+                  ON g.organization_id = f.organization_id
+                 AND (
+                    LOWER(g.email) = LOWER(res.email)
+                    OR (COALESCE(res.guest_id_number, '') <> '' AND LOWER(g.id_number) = LOWER(res.guest_id_number))
+                 )
                 WHERE f.organization_id = :org_id AND f.property_id = :pid
                 ORDER BY f.created_at DESC
                 """
@@ -1515,18 +1519,22 @@ async def check_in(
             ip_address=_client_ip(request),
         )
 
-    # Check Do-Not-Rent (DNR) flag on Guest CRM
-    if row["res_email"]:
+    # Check Do-Not-Rent (DNR) flag on Guest CRM (by email or NIC/Passport number)
+    check_em = (row.get("res_email") or "").strip()
+    check_idn = (getattr(body, "guestIdNumber", "") or "").strip()
+    if check_em or check_idn:
         dnr = (
             await session.execute(
                 text(
                     """
                     SELECT do_not_rent, dnr_reason FROM gst.guests
-                    WHERE organization_id = :org AND LOWER(email) = LOWER(:em)
+                    WHERE organization_id = :org
+                      AND ((:em <> '' AND LOWER(email) = LOWER(:em)) OR (:idn <> '' AND LOWER(id_number) = LOWER(:idn)))
+                    ORDER BY do_not_rent DESC
                     LIMIT 1
                     """
                 ),
-                {"org": ctx.organization_id, "em": row["res_email"]},
+                {"org": ctx.organization_id, "em": check_em, "idn": check_idn},
             )
         ).mappings().first()
         if dnr and dnr["do_not_rent"]:

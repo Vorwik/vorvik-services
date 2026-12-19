@@ -1317,17 +1317,19 @@ async def create_reservation(
             {"pid": prop_id, "c": quote.promo_applied},
         )
 
-    # 5. Check Guest CRM for DNR warning & auto-create Guest profile if new
+    # 5. Check Guest CRM for DNR warning (email or phone) & auto-create Guest profile if new
     guest_row = (
         await session.execute(
             text(
                 """
                 SELECT id, vip_flag, do_not_rent, dnr_reason FROM gst.guests
-                WHERE organization_id = :org AND LOWER(email) = LOWER(:em)
+                WHERE organization_id = :org
+                  AND (LOWER(email) = LOWER(:em) OR (:ph <> '' AND phone = :ph))
+                ORDER BY do_not_rent DESC
                 LIMIT 1
                 """
             ),
-            {"org": ctx.organization_id, "em": body.email.strip()},
+            {"org": ctx.organization_id, "em": body.email.strip(), "ph": body.phone.strip()},
         )
     ).mappings().first()
     dnr_warning = None
