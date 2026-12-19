@@ -527,6 +527,35 @@ async def settle_fnb_order(
                     text("UPDATE fnb.cashier_shifts SET cash_sales = cash_sales + :a, expected_cash = expected_cash + :a WHERE id = :sid"),
                     {"a": amt, "sid": shift_id},
                 )
+                try:
+                    async with session.begin_nested():
+                        reg_row = (
+                            await session.execute(text("SELECT register_id FROM fnb.cashier_shifts WHERE id = :sid"), {"sid": shift_id})
+                        ).first()
+                        if reg_row:
+                            await session.execute(
+                                text(
+                                    "INSERT INTO bil.cash_movements (id, organization_id, property_id, register_id, shift_id, movement_code, direction, movement_type, amount, currency, reference_type, reference_id, description, cashier_email, idempotency_key) "
+                                    "VALUES (:id, :org, :pid, :rid, :sid, :mc, 'IN', 'cash_sale', :amt, :cur, 'fnb_payment', :ref, :desc, :em, :ikey) "
+                                    "ON CONFLICT DO NOTHING"
+                                ),
+                                {
+                                    "id": str(uuid4()),
+                                    "org": org_id,
+                                    "pid": prop_id,
+                                    "rid": str(reg_row[0]),
+                                    "sid": shift_id,
+                                    "mc": f"CMOV-{pid_pay[:6].upper()}",
+                                    "amt": amt,
+                                    "cur": (ord_row.get("currency") or "USD")[:8],
+                                    "ref": ord_row["order_number"],
+                                    "desc": f"F&B Cash Sale {ord_row['order_number']}",
+                                    "em": ctx.email,
+                                    "ikey": f"fnb_cash:{pid_pay}",
+                                },
+                            )
+                except Exception:
+                    pass
             elif p.paymentMethod == "Card":
                 await session.execute(text("UPDATE fnb.cashier_shifts SET card_sales = card_sales + :a WHERE id = :sid"), {"a": amt, "sid": shift_id})
             elif p.paymentMethod == "Bank Transfer":

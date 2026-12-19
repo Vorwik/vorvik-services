@@ -247,6 +247,24 @@ sys.modules["vorvik_billing_fnb_billing"] = _fnb_b_mod
 _fnb_b_spec.loader.exec_module(_fnb_b_mod)
 app.include_router(_fnb_b_mod.router)
 
+_fin_exp_spec = importlib.util.spec_from_file_location(
+    "finance_expenses_budgets", Path(__file__).resolve().parent / "finance_expenses_budgets.py"
+)
+assert _fin_exp_spec is not None and _fin_exp_spec.loader is not None
+_fin_exp_mod = importlib.util.module_from_spec(_fin_exp_spec)
+sys.modules["finance_expenses_budgets"] = _fin_exp_mod
+_fin_exp_spec.loader.exec_module(_fin_exp_mod)
+app.include_router(_fin_exp_mod.router)
+
+_fin_proc_spec = importlib.util.spec_from_file_location(
+    "finance_cash_procurement_reports", Path(__file__).resolve().parent / "finance_cash_procurement_reports.py"
+)
+assert _fin_proc_spec is not None and _fin_proc_spec.loader is not None
+_fin_proc_mod = importlib.util.module_from_spec(_fin_proc_spec)
+sys.modules["finance_cash_procurement_reports"] = _fin_proc_mod
+_fin_proc_spec.loader.exec_module(_fin_proc_mod)
+app.include_router(_fin_proc_mod.router)
+
 _bil_schema_ready = False
 
 

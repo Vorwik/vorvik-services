@@ -187,3 +187,130 @@ async def delete_accommodation_image(storage_backend: str, object_key: str) -> N
                 target.unlink()
         except Exception as exc:
             logger.warning("Failed deleting local object %s: %s", object_key, exc)
+
+
+ALLOWED_RECEIPT_MIME_TYPES: dict[str, str] = {
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "application/pdf": "pdf",
+}
+MAX_RECEIPT_BYTES = 10 * 1024 * 1024  # 10 MB hard limit
+_RECEIPT_DATA_URI_RE = re.compile(
+    r"^data:(image/[a-z0-9.+-]+|application/pdf);base64,([A-Za-z0-9+/=\s]+)$",
+    re.IGNORECASE,
+)
+
+
+def _sniff_receipt_mime(raw: bytes) -> str | None:
+    img = _sniff_mime_from_bytes(raw)
+    if img:
+        return img
+    if raw[:5] == b"%PDF-":
+        return "application/pdf"
+    return None
+
+
+def decode_and_validate_receipt_payload(
+    *,
+    raw_bytes: bytes | None = None,
+    declared_mime: str | None = None,
+    data_uri: str | None = None,
+) -> tuple[bytes, str, str]:
+    """Validate receipt image/PDF signature and size ceiling, returning (raw_bytes, mime_type, ext)."""
+    mime = (declared_mime or "").strip().lower()
+    payload = raw_bytes
+    if payload is None and data_uri:
+        m = _RECEIPT_DATA_URI_RE.match(data_uri.strip())
+        if not m:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Invalid receipt data URI. Expected JPEG, PNG, WebP, or PDF.",
+            )
+        mime = m.group(1).lower()
+        try:
+            payload = base64.b64decode(m.group(2), validate=True)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail="Corrupted base64 receipt payload") from exc
+
+    if not payload:
+        raise HTTPException(status_code=422, detail="Empty receipt attachment uploaded")
+    if len(payload) > MAX_RECEIPT_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Attachment exceeds maximum allowed size of {MAX_RECEIPT_BYTES // (1024 * 1024)} MB",
+        )
+    sniffed = _sniff_receipt_mime(payload)
+    if not sniffed:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Unsupported receipt binary. Allowed formats: JPEG, PNG, WebP, PDF.",
+        )
+    if mime and mime not in ALLOWED_RECEIPT_MIME_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Unsupported receipt MIME type. Allowed: JPEG, PNG, WebP, PDF.",
+        )
+    return payload, sniffed, ALLOWED_RECEIPT_MIME_TYPES[sniffed]
+
+
+def sign_finance_attachment_access(
+    attachment_id: str,
+    org_id: str,
+    prop_id: str,
+    resource: str = "expenses",
+    ttl_seconds: int = 86400 * 7,
+) -> str:
+    """Create HMAC-SHA256 query signature for private authenticated receipt/GRN delivery."""
+    settings = get_settings()
+    exp = int(time.time()) + ttl_seconds
+    msg = f"fin:{resource}:{attachment_id}:{org_id}:{prop_id}:{exp}".encode("utf-8")
+    sig = hmac.new(settings.jwt_secret_key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return f"/api/v1/finance/{resource}/attachments/{attachment_id}/file?exp={exp}&org={org_id}&sig={sig}"
+
+
+def verify_finance_attachment_signature(
+    attachment_id: str,
+    org_id: str,
+    prop_id: str,
+    exp: int,
+    sig: str,
+    resource: str = "expenses",
+) -> bool:
+    if exp < int(time.time()):
+        return False
+    settings = get_settings()
+    msg = f"fin:{resource}:{attachment_id}:{org_id}:{prop_id}:{exp}".encode("utf-8")
+    expected = hmac.new(settings.jwt_secret_key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, sig or "")
+
+
+async def store_finance_attachment(
+    *,
+    attachment_id: str,
+    organization_id: str,
+    property_id: str,
+    folder: str,
+    raw_bytes: bytes,
+    mime_type: str,
+    ext: str,
+) -> tuple[str, str]:
+    """Store private receipt/GRN binary on S3/R2 or tenant-isolated local disk. Returns (backend, object_key)."""
+    safe_folder = re.sub(r"[^a-z0-9_-]", "", folder.lower()) or "receipts"
+    object_key = f"finance/{safe_folder}/{organization_id}/{property_id}/{attachment_id}.{ext}"
+
+    if _is_s3_configured():
+        try:
+            await asyncio.to_thread(upload_bytes, object_key, raw_bytes, content_type=mime_type)
+            return ("s3", object_key)
+        except Exception as exc:
+            logger.warning("S3 receipt upload failed, falling back to local storage: %s", exc)
+
+    dest = (_media_root() / object_key).resolve()
+    root_resolved = _media_root().resolve()
+    if not str(dest).startswith(str(root_resolved)):
+        raise HTTPException(status_code=400, detail="Invalid receipt storage path")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(raw_bytes)
+    return ("local", object_key)
