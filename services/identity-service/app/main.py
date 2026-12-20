@@ -33,6 +33,8 @@ from vorvik_shared.entitlements import (
     require_quota,
 )
 from vorvik_shared.observability import setup_observability
+from vorvik_shared.phase32_security_controls_schema import ensure_phase32_security_schema
+from vorvik_shared.security import ADMIN_2FA_ELIGIBLE_ROLES, create_mfa_challenge_token
 from vorvik_shared.phase6_schema import ensure_phase6_schema
 from vorvik_shared.phase13_auth_sales_schema import ensure_phase13_schema
 from vorvik_shared.phase12c_schema import ensure_phase12c_schema
@@ -160,6 +162,8 @@ async def init_iam_schema() -> None:
         ]:
             await session.execute(text(ddl))
 
+        await ensure_phase32_security_schema(session)
+
         existing = await session.execute(text("SELECT COUNT(*) FROM iam.users"))
         if (existing.scalar() or 0) == 0:
             import secrets as _secrets
@@ -261,6 +265,15 @@ _iam_ext_mod = importlib.util.module_from_spec(_iam_ext_spec)
 sys.modules["vorvik_identity_iam_models_ext"] = _iam_ext_mod
 _iam_ext_spec.loader.exec_module(_iam_ext_mod)
 app.include_router(_iam_ext_mod.router)
+
+_sec_ext_spec = importlib.util.spec_from_file_location(
+    "vorvik_identity_security_controls_ext", Path(__file__).resolve().parent / "security_controls_ext.py"
+)
+assert _sec_ext_spec is not None and _sec_ext_spec.loader is not None
+_sec_ext_mod = importlib.util.module_from_spec(_sec_ext_spec)
+sys.modules["vorvik_identity_security_controls_ext"] = _sec_ext_mod
+_sec_ext_spec.loader.exec_module(_sec_ext_mod)
+app.include_router(_sec_ext_mod.router)
 
 _iam_schema_ready = False
 
@@ -473,6 +486,7 @@ async def login(
                 detail="This sign-in link works exclusively for its assigned hotel email address.",
             )
 
+    await ensure_phase32_security_schema(session)
     row = (
         await session.execute(
             text(
@@ -480,7 +494,10 @@ async def login(
                 SELECT id, organization_id, code, full_name, email, password_hash, role, property_ids,
                        is_active, COALESCE(email_verified, TRUE) AS email_verified,
                        COALESCE(is_kiosk, FALSE) AS is_kiosk,
-                       COALESCE(first_login_completed, TRUE) AS first_login_completed
+                       COALESCE(first_login_completed, TRUE) AS first_login_completed,
+                       COALESCE(failed_login_attempts, 0) AS failed_login_attempts,
+                       locked_until,
+                       COALESCE(totp_enabled, FALSE) AS totp_enabled
                 FROM iam.users WHERE LOWER(email) = LOWER(:email)
                 """
             ),
@@ -497,6 +514,26 @@ async def login(
             detail="This is a Staff Kiosk PIN profile. Switch to Staff Kiosk PIN login.",
         )
 
+    now_utc = datetime.now(timezone.utc)
+    if row["locked_until"] and row["locked_until"] > now_utc:
+        mins_left = max(1, int((row["locked_until"] - now_utc).total_seconds() // 60) + 1)
+        await record_audit_log(
+            session,
+            organization_id=row["organization_id"],
+            actor_id=row["id"],
+            actor_email=row["email"],
+            actor_role=row["role"],
+            action="auth.login_blocked_locked",
+            entity_ref=row["email"],
+            reason=f"Account locked ({mins_left}m remaining)",
+            ip_address=_client_ip(request),
+        )
+        await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_423_LOCKED,
+            detail=f"Account is temporarily locked due to repeated failed logins. Try again in {mins_left} minute(s) or contact your administrator.",
+        )
+
     if not bool(row["first_login_completed"]) and not setup_token_hash:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -504,7 +541,43 @@ async def login(
         )
 
     if not verify_password(body.password, row["password_hash"]):
+        sec_pol = await _sec_ext_mod.get_org_security_policy(session, str(row["organization_id"]))
+        new_attempts = int(row["failed_login_attempts"] or 0) + 1
+        max_att = int(sec_pol["maxFailedLoginAttempts"])
+        lock_mins = int(sec_pol["lockoutMinutes"])
+        lock_until = now_utc + timedelta(minutes=lock_mins) if new_attempts >= max_att else None
+        await session.execute(
+            text(
+                "UPDATE iam.users SET failed_login_attempts = :att, locked_until = :lu, last_failed_login_at = NOW() WHERE id = :id"
+            ),
+            {"att": new_attempts, "lu": lock_until, "id": str(row["id"])},
+        )
+        await record_audit_log(
+            session,
+            organization_id=row["organization_id"],
+            actor_id=row["id"],
+            actor_email=row["email"],
+            actor_role=row["role"],
+            action="auth.account_locked" if lock_until else "auth.login_failed",
+            entity_ref=row["email"],
+            old_values={"failedLoginAttempts": int(row["failed_login_attempts"] or 0)},
+            new_values={"failedLoginAttempts": new_attempts, "lockedUntil": lock_until.isoformat() if lock_until else None},
+            reason=f"Invalid password ({new_attempts}/{max_att})",
+            ip_address=_client_ip(request),
+        )
+        await session.commit()
+        if lock_until:
+            raise HTTPException(
+                status_code=status.HTTP_423_LOCKED,
+                detail=f"Account locked for {lock_mins} minutes after {new_attempts} failed login attempts.",
+            )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+
+    if int(row["failed_login_attempts"] or 0) > 0 or row["locked_until"] is not None:
+        await session.execute(
+            text("UPDATE iam.users SET failed_login_attempts = 0, locked_until = NULL WHERE id = :id"),
+            {"id": str(row["id"])},
+        )
 
     if not row["is_active"]:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated")
@@ -537,6 +610,18 @@ async def login(
     extra_perms = list(membership["extra_permissions"] or []) if membership else []
     priv_keys = list(membership["privilege_keys"] or []) if membership else []
     staff_code = str(membership["staff_code"]) if membership else str(row["code"])
+
+    if bool(row["totp_enabled"]):
+        await session.commit()
+        return {
+            "mfaRequired": True,
+            "mfaChallengeToken": create_mfa_challenge_token(user_id=str(row["id"]), email=row["email"]),
+            "email": row["email"],
+            "role": active_role,
+        }
+
+    eff_role_perms = await _sec_ext_mod.resolve_role_permissions_db(session, active_org_id, active_role, extra_perms)
+    sec_pol = await _sec_ext_mod.get_org_security_policy(session, active_org_id)
 
     prop_count = int(
         (
@@ -581,6 +666,16 @@ async def login(
         ),
         {"id": str(row["id"]), "org": active_org_id},
     )
+    await record_audit_log(
+        session,
+        organization_id=active_org_id,
+        actor_id=row["id"],
+        actor_email=row["email"],
+        actor_role=active_role,
+        action="auth.login_succeeded",
+        entity_ref=row["email"],
+        ip_address=_client_ip(request),
+    )
     memberships = await _iam_ext_mod.list_user_memberships(session, str(row["id"]))
     await session.commit()
 
@@ -592,25 +687,31 @@ async def login(
         role=active_role,
         property_ids=prop_ids,
         extra_permissions=extra_perms,
+        role_permissions=eff_role_perms,
     )
     _set_refresh_cookie(response, raw_refresh)
+    user_pl = _user_payload(
+        user_id=str(row["id"]),
+        email=row["email"],
+        full_name=row["full_name"],
+        role=active_role,
+        organization_id=active_org_id,
+        property_ids=prop_ids,
+        extra_permissions=extra_perms,
+        privilege_keys=priv_keys,
+        staff_code=staff_code,
+    )
+    user_pl["permissions"] = eff_role_perms
+    user_pl["totpEnabled"] = bool(row["totp_enabled"])
+    user_pl["idleLogoutMinutes"] = int(sec_pol["idleLogoutMinutes"])
+    user_pl["mfaSetupRecommended"] = bool(sec_pol["requireAdmin2fa"]) and active_role in ADMIN_2FA_ELIGIBLE_ROLES and not bool(row["totp_enabled"])
     return {
         "access_token": access_token,
         "token_type": "bearer",
         "hasProperty": prop_count > 0 or active_role == "Superadmin",
         "needsHotelSetup": prop_count == 0 and active_role != "Superadmin",
         "memberships": memberships,
-        "user": _user_payload(
-            user_id=str(row["id"]),
-            email=row["email"],
-            full_name=row["full_name"],
-            role=active_role,
-            organization_id=active_org_id,
-            property_ids=prop_ids,
-            extra_permissions=extra_perms,
-            privilege_keys=priv_keys,
-            staff_code=staff_code,
-        ),
+        "user": user_pl,
     }
 
 
@@ -657,6 +758,7 @@ async def accept_invite(
                 status_code=422,
                 detail="Please choose a password (at least 8 characters) to activate your account.",
             )
+        await _sec_ext_mod.enforce_org_password_policy(session, str(rec["organization_id"]), body.password)
         pw_hash = hash_password(body.password)
         await session.execute(
             text(
@@ -880,6 +982,8 @@ async def refresh_session(
             "active_org": active_org_id,
         },
     )
+    eff_role_perms = await _sec_ext_mod.resolve_role_permissions_db(session, active_org_id, active_role, extra_perms)
+    sec_pol = await _sec_ext_mod.get_org_security_policy(session, active_org_id)
     memberships = await _iam_ext_mod.list_user_memberships(session, str(rec["user_id"]))
     await session.commit()
 
@@ -891,23 +995,27 @@ async def refresh_session(
         role=active_role,
         property_ids=prop_ids,
         extra_permissions=extra_perms,
+        role_permissions=eff_role_perms,
     )
     _set_refresh_cookie(response, new_raw)
+    u_pl = _user_payload(
+        user_id=str(rec["user_id"]),
+        email=rec["email"],
+        full_name=rec["full_name"],
+        role=active_role,
+        organization_id=active_org_id,
+        property_ids=prop_ids,
+        extra_permissions=extra_perms,
+        privilege_keys=priv_keys,
+        staff_code=staff_code,
+    )
+    u_pl["permissions"] = eff_role_perms
+    u_pl["idleLogoutMinutes"] = int(sec_pol["idleLogoutMinutes"])
     return {
         "access_token": access_token,
         "token_type": "bearer",
         "memberships": memberships,
-        "user": _user_payload(
-            user_id=str(rec["user_id"]),
-            email=rec["email"],
-            full_name=rec["full_name"],
-            role=active_role,
-            organization_id=active_org_id,
-            property_ids=prop_ids,
-            extra_permissions=extra_perms,
-            privilege_keys=priv_keys,
-            staff_code=staff_code,
-        ),
+        "user": u_pl,
     }
 
 
@@ -934,9 +1042,19 @@ async def me(
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase15_schema(session)
+    await ensure_phase32_security_schema(session)
     entitlements = await get_org_entitlements(session, ctx.organization_id)
     memberships = await _iam_ext_mod.list_user_memberships(session, str(ctx.user_id))
     active_mem = next((m for m in memberships if m["organizationId"] == str(ctx.organization_id)), None)
+    eff_perms = await _sec_ext_mod.resolve_role_permissions_db(session, str(ctx.organization_id), ctx.role, ctx.extra_permissions)
+    sec_pol = await _sec_ext_mod.get_org_security_policy(session, str(ctx.organization_id))
+    u_sec = (
+        await session.execute(
+            text("SELECT COALESCE(totp_enabled, FALSE) AS totp_enabled FROM iam.users WHERE id = CAST(:uid AS uuid)"),
+            {"uid": str(ctx.user_id)},
+        )
+    ).mappings().first()
+    totp_on = bool(u_sec["totp_enabled"]) if u_sec else False
     return {
         "user_id": ctx.user_id,
         "email": ctx.email,
@@ -944,9 +1062,12 @@ async def me(
         "organization_id": ctx.organization_id,
         "role": ctx.role,
         "property_ids": ctx.property_ids,
-        "permissions": _iam_ext_mod.permissions_for_membership(ctx.role, ctx.extra_permissions),
+        "permissions": eff_perms,
         "privilegeKeys": active_mem["privilegeKeys"] if active_mem else [],
         "staff_code": active_mem["staffCode"] if active_mem else None,
+        "totpEnabled": totp_on,
+        "idleLogoutMinutes": int(sec_pol["idleLogoutMinutes"]),
+        "mfaSetupRecommended": bool(sec_pol["requireAdmin2fa"]) and ctx.role in ADMIN_2FA_ELIGIBLE_ROLES and not totp_on,
         "memberships": memberships,
         "is_demo_sandbox": str(ctx.organization_id) == DEFAULT_ORG_ID,
         "is_superadmin": ctx.role == "Superadmin",
@@ -960,13 +1081,19 @@ async def list_staff(
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase15_schema(session)
+    await ensure_phase32_security_schema(session)
     rows = (
         await session.execute(
             text(
                 """
                 SELECT m.staff_code, u.full_name, u.email, COALESCE(u.is_kiosk, FALSE) AS is_kiosk,
                        m.role, m.properties_label, m.property_ids, m.auth_mode,
-                       m.privilege_keys, m.last_active, m.status, m.is_active
+                       m.privilege_keys, m.last_active, m.status, m.is_active,
+                       COALESCE(u.failed_login_attempts, 0) AS failed_login_attempts,
+                       u.locked_until,
+                       COALESCE(m.failed_pin_attempts, 0) AS failed_pin_attempts,
+                       m.pin_locked_until,
+                       COALESCE(u.totp_enabled, FALSE) AS totp_enabled
                 FROM iam.org_memberships m
                 JOIN iam.users u ON u.id = m.user_id
                 WHERE m.organization_id = :org_id
@@ -976,6 +1103,7 @@ async def list_staff(
             {"org_id": ctx.organization_id},
         )
     ).mappings().all()
+    now_utc = datetime.now(timezone.utc)
     return [
         {
             "id": r["staff_code"],
@@ -991,6 +1119,12 @@ async def list_staff(
             "lastActive": r["last_active"],
             "status": r["status"],
             "isActive": bool(r["is_active"]),
+            "totpEnabled": bool(r["totp_enabled"]),
+            "isLocked": bool(
+                (r["locked_until"] and r["locked_until"] > now_utc)
+                or (r["pin_locked_until"] and r["pin_locked_until"] > now_utc)
+            ),
+            "failedAttempts": int(r["failed_login_attempts"] or 0) + int(r["failed_pin_attempts"] or 0),
         }
         for r in rows
     ]
@@ -1004,7 +1138,7 @@ async def invite_staff(
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase15_schema(session)
-    if body.role not in ROLE_PERMISSIONS or body.role == "Superadmin":
+    if not await _sec_ext_mod.role_exists_in_org(session, str(ctx.organization_id), body.role) or body.role == "Superadmin":
         raise HTTPException(status_code=422, detail=f"Unsupported role: {body.role}")
     if body.role in {"Owner", "Administrator"} and ctx.role != "Owner":
         raise HTTPException(status_code=403, detail="Only Owners can assign Owner or Administrator roles")
@@ -1353,12 +1487,19 @@ async def update_staff_role(
     session: AsyncSession = Depends(get_db_session),
 ):
     await ensure_phase15_schema(session)
-    if body.role not in ROLE_PERMISSIONS or body.role == "Superadmin":
+    if not await _sec_ext_mod.role_exists_in_org(session, str(ctx.organization_id), body.role) or body.role == "Superadmin":
         raise HTTPException(status_code=422, detail=f"Unsupported role: {body.role}")
     if body.role in {"Owner", "Administrator"} and ctx.role != "Owner":
         raise HTTPException(status_code=403, detail="Only Owners can promote to Owner or Administrator")
     if body.privilegeKeys is not None and ctx.role != "Owner":
         raise HTTPException(status_code=403, detail="Only the hotel Owner can change Executive/Admin privileges")
+
+    prev_mem = (
+        await session.execute(
+            text("SELECT role, properties_label, privilege_keys FROM iam.org_memberships WHERE organization_id = :org_id AND staff_code = :code"),
+            {"org_id": ctx.organization_id, "code": code},
+        )
+    ).mappings().first()
 
     extra_json = None
     priv_json = None
@@ -1417,6 +1558,16 @@ async def update_staff_role(
         actor_role=ctx.role,
         action="staff.role_changed",
         entity_ref=code,
+        old_values={
+            "role": prev_mem["role"] if prev_mem else None,
+            "properties": prev_mem["properties_label"] if prev_mem else None,
+            "privilegeKeys": list(prev_mem["privilege_keys"] or []) if prev_mem else [],
+        },
+        new_values={
+            "role": body.role,
+            "properties": body.properties,
+            "privilegeKeys": list(row["privilege_keys"] or []),
+        },
         metadata={
             "new_role": body.role,
             "properties": body.properties,
@@ -1763,6 +1914,8 @@ async def list_audit_logs(
             "action": r["action"],
             "entityRef": r["entity_ref"],
             "metadata": r["metadata"] or {},
+            "oldValues": (r["metadata"] or {}).get("oldValues") if isinstance(r["metadata"], dict) else None,
+            "newValues": (r["metadata"] or {}).get("newValues") if isinstance(r["metadata"], dict) else None,
             "reason": r["reason"],
             "ipAddress": r["ip_address"],
             "correlationId": r.get("correlation_id") or "",

@@ -560,6 +560,10 @@ async def reset_password_with_pin(
         raise HTTPException(status_code=429, detail="Too many reset attempts. Request a new PIN.")
 
     user_id = await verify_auth_pin(session, email=email, purpose="password_reset", pin_code=body.pin)
+    import sys as _sys
+    _sec_mod = _sys.modules.get("vorvik_identity_security_controls_ext")
+    if _sec_mod:
+        await _sec_mod.enforce_org_password_policy(session, None, body.new_password)
     pw_hash = hash_password(body.new_password)
 
     row = (

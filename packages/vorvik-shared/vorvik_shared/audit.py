@@ -135,6 +135,8 @@ async def record_audit_log(
     action: str,
     entity_ref: str,
     metadata: dict[str, Any] | None = None,
+    old_values: dict[str, Any] | None = None,
+    new_values: dict[str, Any] | None = None,
     reason: str = "",
     ip_address: str = "",
     correlation_id: str = "",
@@ -144,6 +146,11 @@ async def record_audit_log(
     if st is not None:
         st["recorded"] = True
     corr = (correlation_id or (st.get("correlation_id") if st else "") or "")[:64]
+    meta_payload = dict(metadata or {})
+    if old_values is not None:
+        meta_payload["oldValues"] = sanitize_audit_payload(old_values)
+    if new_values is not None:
+        meta_payload["newValues"] = sanitize_audit_payload(new_values)
     await session.execute(
         text(
             """
@@ -165,7 +172,7 @@ async def record_audit_log(
             "prop_id": str(property_id) if property_id else None,
             "action": action,
             "entity_ref": entity_ref,
-            "meta": json.dumps(metadata or {}),
+            "meta": json.dumps(meta_payload, default=str),
             "reason": reason,
             "ip": ip_address,
             "corr": corr,

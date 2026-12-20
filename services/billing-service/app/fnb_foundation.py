@@ -1249,6 +1249,7 @@ async def create_menu_item(
 async def update_menu_item(
     item_id: str,
     body: MenuItemUpdateRequest,
+    request: Request,
     ctx: TenantContext = Depends(require_permission("fnb:menu:manage")),
     session: AsyncSession = Depends(get_db_session),
 ):
@@ -1256,7 +1257,7 @@ async def update_menu_item(
     await set_tenant_rls_context(session, ctx.organization_id)
     row = (
         await session.execute(
-            text("SELECT id, property_id FROM fnb.menu_items WHERE id = :id AND organization_id = :org"),
+            text("SELECT id, property_id, name, selling_price, availability_status, is_active FROM fnb.menu_items WHERE id = :id AND organization_id = :org"),
             {"id": item_id, "org": str(ctx.organization_id)},
         )
     ).mappings().first()
@@ -1337,6 +1338,29 @@ async def update_menu_item(
                 ),
                 {"mid": item_id, "gid": gid, "org": str(ctx.organization_id)},
             )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(row["property_id"]),
+        action="fnb.menu_item_updated",
+        entity_ref=row.get("name") or item_id,
+        old_values={
+            "name": row.get("name"),
+            "sellingPrice": float(row["selling_price"]) if row.get("selling_price") is not None else None,
+            "availabilityStatus": row.get("availability_status"),
+            "isActive": bool(row.get("is_active", True)),
+        },
+        new_values={
+            "name": body.name.strip() if body.name else row.get("name"),
+            "sellingPrice": float(q2(body.sellingPrice)) if body.sellingPrice is not None else (float(row["selling_price"]) if row.get("selling_price") is not None else None),
+            "availabilityStatus": body.availabilityStatus if body.availabilityStatus is not None else row.get("availability_status"),
+            "isActive": body.isActive if body.isActive is not None else bool(row.get("is_active", True)),
+        },
+        ip_address=client_ip(request),
+    )
     await session.commit()
     return {"id": item_id, "status": "updated"}
 

@@ -2806,6 +2806,8 @@ async def cancel_reservation(
         property_id=str(row["property_id"]),
         action="reservation.cancelled",
         entity_ref=code,
+        old_values={"bookingStatus": row.get("booking_status"), "cancellationFee": 0.0, "refundAmount": 0.0},
+        new_values={"bookingStatus": "Cancelled", "cancellationFee": float(penalty_fee), "refundAmount": float(refund_amt)},
         reason=f"{clean_reason} (Fee {curr} {penalty_fee:.2f}, Refund {curr} {refund_amt:.2f})",
         ip_address=_client_ip(request),
     )

@@ -433,6 +433,13 @@ async def save_discount_policies(
     await ensure_billing_4_5_schemas(session)
     prop = await resolve_billing_property(session, ctx, body.propertyId)
     pid = str(prop["id"])
+    old_pol_rows = (
+        await session.execute(
+            text("SELECT role_name, max_pct, max_fixed_amount, allow_self_approval FROM bil.discount_policies WHERE property_id = :pid"),
+            {"pid": pid},
+        )
+    ).mappings().all()
+    old_pol_map = {r["role_name"]: {"maxPct": float(r["max_pct"]), "maxFixed": float(r["max_fixed_amount"]), "allowSelf": bool(r["allow_self_approval"])} for r in old_pol_rows}
     for item in body.policies:
         await session.execute(
             text(
@@ -460,13 +467,14 @@ async def save_discount_policies(
                 "by": ctx.email,
             },
         )
+    new_pol_map = {it.roleName.strip(): {"maxPct": float(it.maxPct), "maxFixed": float(it.maxFixedAmount), "allowSelf": bool(it.allowSelfApproval)} for it in body.policies}
     await audit_billing_action(
         session,
         ctx=ctx,
         property_id=pid,
         action="billing.discount_policies_updated",
         entity_ref=pid,
-        metadata={"count": len(body.policies)},
+        metadata={"count": len(body.policies), "oldValues": old_pol_map, "newValues": new_pol_map},
         ip_address=request.client.host if request.client else "",
     )
     await session.commit()

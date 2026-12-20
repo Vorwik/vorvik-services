@@ -1256,6 +1256,18 @@ async def update_room_type(
         property_id=str(row["property_id"]),
         action="room_type.updated",
         entity_ref=row["code"],
+        old_values={
+            "name": cur_rt.get("name"),
+            "baseRate": float(cur_rt["base_rate"]) if cur_rt.get("base_rate") is not None else None,
+            "minRateFloor": float(cur_rt["min_rate_floor"]) if cur_rt.get("min_rate_floor") is not None else None,
+            "maxRateCeiling": float(cur_rt["max_rate_ceiling"]) if cur_rt.get("max_rate_ceiling") is not None else None,
+        },
+        new_values={
+            "name": row["name"],
+            "baseRate": float(row["base_rate"]),
+            "minRateFloor": float(row["min_rate_floor"]) if row.get("min_rate_floor") is not None else None,
+            "maxRateCeiling": float(row["max_rate_ceiling"]) if row.get("max_rate_ceiling") is not None else None,
+        },
         metadata={"name": row["name"], "baseRate": float(row["base_rate"])},
         ip_address=_client_ip(request),
     )

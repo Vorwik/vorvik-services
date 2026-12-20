@@ -19,6 +19,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vorvik_shared.audit import record_audit_log
 from vorvik_shared.billing_engine import (
     calculate_tax_breakdown,
     compute_split_allocations,
@@ -1538,6 +1539,19 @@ async def verified_payment_gateway_webhook(
             )
         f_row = (await session.execute(text("SELECT reservation_id FROM bil.folios WHERE id = :fid"), {"fid": fid})).mappings().first()
         await recompute_master_folio_and_bills(session, org_id=org_id, prop_id=pid, folio_id=fid, reservation_id=f_row["reservation_id"] if f_row else "")
+        await record_audit_log(
+            session,
+            organization_id=org_id,
+            actor_id=None,
+            actor_email="payment-gateway",
+            actor_role="System",
+            property_id=pid,
+            action="billing.payment_verified",
+            entity_ref=pay_id,
+            old_values={"status": pay.get("status"), "amount": float(amt)},
+            new_values={"status": "Captured", "amount": float(amt), "eventId": event_id},
+            reason="Verified via signed payment gateway webhook",
+        )
     else:
         await session.execute(
             text("UPDATE bil.payments SET status = :st, webhook_event_id = :eid, provider_payload = CAST(:pp AS jsonb) WHERE id = :id"),
@@ -1545,3 +1559,86 @@ async def verified_payment_gateway_webhook(
         )
     await session.commit()
     return {"received": True, "verified": True, "paymentId": pay_id, "status": target_status}
+
+
+class VerifyPaymentRequest(BaseModel):
+    decision: str = Field(pattern="^(approve|reject)$")
+    referenceNo: str = Field(default="", max_length=120)
+    reason: str = Field(min_length=3, max_length=300)
+
+
+@router.post("/api/v1/billing/folios/{code}/payments/{payment_id}/verify")
+async def verify_manual_payment_slip(
+    code: str,
+    payment_id: str,
+    body: VerifyPaymentRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("billing:refund")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Verify or reject a pending bank transfer / payment slip with mandatory reason & old/new audit diff."""
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await ensure_billing_4_5_schemas(session)
+    pay = (
+        await session.execute(
+            text(
+                """
+                SELECT p.*, f.code AS folio_code, f.reservation_id
+                FROM bil.payments p
+                JOIN bil.folios f ON f.id = p.folio_id
+                WHERE p.organization_id = :org AND (CAST(p.id AS text) = :pid OR p.payment_code = :pid)
+                  AND (f.code = :code OR CAST(f.id AS text) = :code)
+                FOR UPDATE
+                """
+            ),
+            {"org": ctx.organization_id, "pid": payment_id, "code": code},
+        )
+    ).mappings().first()
+    if not pay:
+        raise HTTPException(status_code=404, detail="Payment record not found")
+    old_status = str(pay["status"] or "Pending")
+    if old_status not in ("Pending", "Awaiting Confirmation", "Submitted", "Under Review", "PENDING"):
+        raise HTTPException(status_code=409, detail=f"Payment is already '{old_status}' and cannot be re-verified.")
+
+    new_status = "Captured" if body.decision == "approve" else "Failed"
+    amt = d_money(pay["amount"])
+    await session.execute(
+        text(
+            "UPDATE bil.payments SET status = :st, reference_no = COALESCE(NULLIF(:ref, ''), reference_no), "
+            "unallocated_amount = CASE WHEN :st = 'Captured' THEN :amt ELSE 0 END WHERE id = :id"
+        ),
+        {"st": new_status, "ref": body.referenceNo.strip(), "amt": amt, "id": str(pay["id"])},
+    )
+    if new_status == "Captured" and not pay.get("is_advance"):
+        fid = str(pay["folio_id"])
+        pid = str(pay["property_id"])
+        bills = await ensure_default_bills_for_folio(session, org_id=ctx.organization_id, prop_id=pid, folio_id=fid, guest_name=pay.get("payer_name") or "Guest")
+        await _allocate_payment_internal(
+            session,
+            org_id=ctx.organization_id,
+            prop_id=pid,
+            payment_id=str(pay["id"]),
+            folio_id=fid,
+            allocations=[{"billId": str(bills[0]["id"]), "amount": amt}],
+            allocation_type="payment",
+            actor_email=ctx.email,
+            idempotency_prefix=f"verify:{pay['id']}",
+        )
+        await recompute_master_folio_and_bills(session, org_id=ctx.organization_id, prop_id=pid, folio_id=fid, reservation_id=pay["reservation_id"] or "")
+
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(pay["property_id"]),
+        action="billing.payment_verified" if new_status == "Captured" else "billing.payment_rejected",
+        entity_ref=str(pay.get("payment_code") or pay["id"]),
+        old_values={"status": old_status, "referenceNo": pay.get("reference_no") or "", "amount": float(amt)},
+        new_values={"status": new_status, "referenceNo": body.referenceNo.strip() or (pay.get("reference_no") or ""), "amount": float(amt)},
+        reason=body.reason.strip(),
+        ip_address=request.client.host if request.client else "",
+    )
+    await session.commit()
+    return {"paymentId": str(pay["id"]), "oldStatus": old_status, "status": new_status, "reason": body.reason.strip()}

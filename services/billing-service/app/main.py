@@ -731,6 +731,7 @@ async def void_folio_charge(
     if not item:
         raise HTTPException(status_code=404, detail="Active charge item not found")
 
+    prev_balance = float(folio["balance_amount"]) if "balance_amount" in folio else None
     totals = await _recalculate_folio_totals(session, ctx.organization_id, str(folio["id"]), folio["reservation_id"])
     await record_audit_log(
         session,
@@ -741,6 +742,8 @@ async def void_folio_charge(
         property_id=str(folio["property_id"]),
         action="folio.charge_voided",
         entity_ref=code,
+        old_values={"itemStatus": "active", "itemAmount": float(item["amount"]), "folioBalance": prev_balance},
+        new_values={"itemStatus": "voided", "itemAmount": 0.0, "folioBalance": float(totals.get("balanceAmount", 0))},
         metadata={"itemId": item_id, "label": item["label"], "amount": float(item["amount"])},
         reason=body.reason.strip(),
         ip_address=_client_ip(request),
@@ -998,6 +1001,8 @@ async def record_payment(
         property_id=str(folio["property_id"]),
         action="payment.recorded",
         entity_ref=code,
+        old_values={"folioBalance": float(folio["balance_amount"]) if "balance_amount" in folio else None},
+        new_values={"folioBalance": float(resp.get("balanceAmount", 0)), "paymentAmount": float(paid_amt), "method": body.method},
         metadata={"amount": float(paid_amt), "method": body.method, "referenceNo": body.referenceNo.strip(), "windowNo": body.windowNo},
         ip_address=_client_ip(request),
     )
@@ -1699,17 +1704,51 @@ async def mark_expense_paid(
 @app.delete("/api/v1/expenses/{expense_id}")
 async def delete_expense(
     expense_id: str,
+    request: Request,
+    reason: str = Query(default="", max_length=300),
     ctx: TenantContext = Depends(require_permission("billing:refund")),
     session: AsyncSession = Depends(get_db_session),
 ):
+    """Financial records are never hard-deleted; cancels unpaid expenses with reason & full audit diff."""
     await ensure_phase7_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
+    row = (
+        await session.execute(
+            text("SELECT id, property_id, code, amount, status, vendor FROM bil.expenses WHERE id = :id AND organization_id = :org"),
+            {"id": expense_id, "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Expense not found")
+    if str(row["status"] or "").lower() == "paid":
+        raise HTTPException(status_code=409, detail="Paid financial expenses cannot be deleted or cancelled. Record a reversal entry instead.")
+    clean_reason = reason.strip()
+    if len(clean_reason) < 3:
+        raise HTTPException(status_code=422, detail="A cancellation reason (minimum 3 characters) is required; financial records cannot be hard-deleted.")
+
     await session.execute(
-        text("DELETE FROM bil.expenses WHERE id = :id AND organization_id = :org"),
-        {"id": expense_id, "org": ctx.organization_id},
+        text(
+            "UPDATE bil.expenses SET status = 'Cancelled', approval_status = 'CANCELLED', "
+            "cancellation_reason = :rsn, rejection_reason = :rsn WHERE id = :id AND organization_id = :org"
+        ),
+        {"id": expense_id, "org": ctx.organization_id, "rsn": clean_reason},
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(row["property_id"]),
+        action="expense.cancelled",
+        entity_ref=str(row["code"]),
+        old_values={"status": row["status"], "amount": float(row["amount"]), "vendor": row["vendor"]},
+        new_values={"status": "Cancelled", "amount": float(row["amount"]), "cancellationReason": clean_reason},
+        reason=clean_reason,
+        ip_address=_client_ip(request),
     )
     await session.commit()
-    return {"deleted": True, "id": expense_id}
+    return {"deleted": False, "cancelled": True, "id": expense_id, "status": "Cancelled", "reason": clean_reason}
 
 
 @app.get("/api/v1/payroll/profiles")
@@ -2152,17 +2191,48 @@ async def mark_payroll_paid(
 @app.delete("/api/v1/payroll/runs/{run_id}")
 async def delete_payroll_run(
     run_id: str,
+    request: Request,
+    reason: str = Query(default="", max_length=300),
     ctx: TenantContext = Depends(require_permission("billing:refund")),
     session: AsyncSession = Depends(get_db_session),
 ):
+    """Payroll runs are never hard-deleted; cancels unpaid runs with reason & full audit diff."""
     await ensure_phase7_schema(session)
     await set_tenant_rls_context(session, ctx.organization_id)
+    row = (
+        await session.execute(
+            text("SELECT id, property_id, code, employee_name, net_pay, status FROM bil.payroll_runs WHERE id = :id AND organization_id = :org"),
+            {"id": run_id, "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Payroll run not found")
+    if str(row["status"] or "").lower() == "paid":
+        raise HTTPException(status_code=409, detail="Paid payroll runs cannot be deleted or cancelled. Issue an adjustment instead.")
+    clean_reason = reason.strip()
+    if len(clean_reason) < 3:
+        raise HTTPException(status_code=422, detail="A cancellation reason (minimum 3 characters) is required; payroll records cannot be hard-deleted.")
+
     await session.execute(
-        text("DELETE FROM bil.payroll_runs WHERE id = :id AND organization_id = :org"),
-        {"id": run_id, "org": ctx.organization_id},
+        text("UPDATE bil.payroll_runs SET status = 'Cancelled', cancellation_reason = :rsn WHERE id = :id AND organization_id = :org"),
+        {"id": run_id, "org": ctx.organization_id, "rsn": clean_reason},
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=str(row["property_id"]),
+        action="payroll.cancelled",
+        entity_ref=str(row["code"]),
+        old_values={"status": row["status"], "employeeName": row["employee_name"], "netPay": float(row["net_pay"])},
+        new_values={"status": "Cancelled", "netPay": float(row["net_pay"]), "cancellationReason": clean_reason},
+        reason=clean_reason,
+        ip_address=_client_ip(request),
     )
     await session.commit()
-    return {"deleted": True, "id": run_id}
+    return {"deleted": False, "cancelled": True, "id": run_id, "status": "Cancelled", "reason": clean_reason}
 
 
 @app.get("/api/v1/finance/pnl")

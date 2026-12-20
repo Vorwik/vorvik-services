@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
+import re
 import secrets
+import struct
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -457,6 +462,171 @@ def resolve_privilege_permissions(privilege_keys: list[str] | tuple[str, ...] | 
     return sorted(perms)
 
 
+ADMIN_2FA_ELIGIBLE_ROLES = {
+    "Superadmin",
+    "Owner",
+    "Administrator",
+    "General Manager",
+    "Manager",
+    "Finance Manager",
+}
+
+PERMISSION_CATALOG: list[dict[str, str]] = [
+    {"key": "reservations:read", "group": "Reservations", "label": "View bookings & tape chart"},
+    {"key": "reservations:write", "group": "Reservations", "label": "Create, modify & cancel bookings"},
+    {"key": "guests:read", "group": "Guests", "label": "View guest profiles & stay history"},
+    {"key": "guests:write", "group": "Guests", "label": "Create/edit guests & blacklist flags"},
+    {"key": "rooms:read", "group": "Rooms & Rates", "label": "View rooms, dormitories & villas"},
+    {"key": "rooms:manage", "group": "Rooms & Rates", "label": "Manage rooms, rate plans & prices"},
+    {"key": "operations:front_desk", "group": "Operations", "label": "Check-in, checkout & front desk"},
+    {"key": "operations:housekeeping", "group": "Operations", "label": "Housekeeping & room readiness"},
+    {"key": "operations:manage", "group": "Operations", "label": "Supervisor overrides & night audit"},
+    {"key": "frontdesk:override_dirty", "group": "Operations", "label": "Check-in to dirty room override"},
+    {"key": "billing:read", "group": "Billing & Folios", "label": "View guest folios & invoices"},
+    {"key": "billing:write", "group": "Billing & Folios", "label": "Post charges & collect payments"},
+    {"key": "billing:refund", "group": "Billing & Folios", "label": "Void charges, issue refunds & verify"},
+    {"key": "billing:discount:approve", "group": "Billing & Folios", "label": "Approve restricted discounts"},
+    {"key": "billing:refund:approve", "group": "Billing & Folios", "label": "Approve refund requests"},
+    {"key": "billing:credit_note:issue", "group": "Billing & Folios", "label": "Issue credit notes"},
+    {"key": "billing:tax:manage", "group": "Billing & Folios", "label": "Configure taxes & service charges"},
+    {"key": "billing:night_audit:close", "group": "Billing & Folios", "label": "Run & close business day"},
+    {"key": "billing:corporate:manage", "group": "Billing & Folios", "label": "Manage corporate AR invoices"},
+    {"key": "fnb:read", "group": "F&B & Kitchen/Bar", "label": "Access F&B dashboard & menus"},
+    {"key": "fnb:orders:write", "group": "F&B & Kitchen/Bar", "label": "Take POS / room-service orders"},
+    {"key": "fnb:kot:manage", "group": "F&B & Kitchen/Bar", "label": "Operate Kitchen KOT display"},
+    {"key": "fnb:bot:manage", "group": "F&B & Kitchen/Bar", "label": "Operate Bar BOT display"},
+    {"key": "fnb:tables:manage", "group": "F&B & Kitchen/Bar", "label": "Manage floor plan & tables"},
+    {"key": "fnb:billing:settle", "group": "F&B & Kitchen/Bar", "label": "Settle F&B checks & folio transfer"},
+    {"key": "fnb:discounts:approve", "group": "F&B & Kitchen/Bar", "label": "Approve F&B voids & discounts"},
+    {"key": "fnb:cash_shifts:manage", "group": "F&B & Kitchen/Bar", "label": "Open & close cashier shifts"},
+    {"key": "fnb:menu:manage", "group": "F&B & Kitchen/Bar", "label": "Edit outlets, menus & prices"},
+    {"key": "fnb:inventory:manage", "group": "F&B & Kitchen/Bar", "label": "Manage ingredients & recipes"},
+    {"key": "fnb:reports:read", "group": "F&B & Kitchen/Bar", "label": "View F&B analytics"},
+    {"key": "finance:read", "group": "Finance & Expenses", "label": "View finance overview"},
+    {"key": "finance:expenses:submit", "group": "Finance & Expenses", "label": "Submit operational expenses"},
+    {"key": "finance:expenses:approve", "group": "Finance & Expenses", "label": "Approve/reject expenses"},
+    {"key": "finance:expenses:pay", "group": "Finance & Expenses", "label": "Pay approved expenses"},
+    {"key": "finance:budgets:manage", "group": "Finance & Expenses", "label": "Manage monthly category budgets"},
+    {"key": "finance:cash:manage", "group": "Finance & Expenses", "label": "Record cash register movements"},
+    {"key": "finance:cash:reconcile", "group": "Finance & Expenses", "label": "Reconcile cashier shifts"},
+    {"key": "finance:procurement:manage", "group": "Finance & Expenses", "label": "Manage suppliers & purchase orders"},
+    {"key": "finance:procurement:receive", "group": "Finance & Expenses", "label": "Record Goods Received Notes"},
+    {"key": "finance:reports:read", "group": "Finance & Expenses", "label": "View financial reports"},
+    {"key": "finance:exports:run", "group": "Finance & Expenses", "label": "Run finance exports"},
+    {"key": "reports:read", "group": "Reports & BI", "label": "View Owner Dashboard & sources"},
+    {"key": "reports:occupancy:read", "group": "Reports & BI", "label": "View occupancy, ADR & RevPAR"},
+    {"key": "reports:sales:read", "group": "Reports & BI", "label": "View department & item sales"},
+    {"key": "reports:finance:read", "group": "Reports & BI", "label": "View expense & receivables reports"},
+    {"key": "reports:staff:read", "group": "Reports & BI", "label": "View staff attribution & voids audit"},
+    {"key": "reports:export", "group": "Reports & BI", "label": "Export PDF & Excel BI reports"},
+    {"key": "reports:schedule:manage", "group": "Reports & BI", "label": "Manage scheduled daily summaries"},
+    {"key": "analytics:read", "group": "Reports & BI", "label": "Access legacy analytics & CSVs"},
+    {"key": "audit:read", "group": "Users, Roles & Audit", "label": "View immutable audit logs"},
+    {"key": "staff:read", "group": "Users, Roles & Audit", "label": "View staff directory"},
+    {"key": "staff:manage", "group": "Users, Roles & Audit", "label": "Invite staff, edit roles & unlock PINs"},
+    {"key": "property:manage", "group": "Settings", "label": "Edit property & security policies"},
+]
+
+_COMMON_WEAK_PASSWORDS = {
+    "password", "password1", "password123", "12345678", "123456789", "qwerty123", "admin123", "welcome1", "vorvik123",
+}
+
+
+def validate_password_strength(
+    password: str,
+    *,
+    min_length: int = 8,
+    require_uppercase: bool = True,
+    require_lowercase: bool = True,
+    require_digit: bool = True,
+    require_symbol: bool = True,
+) -> tuple[bool, list[str]]:
+    """Enforce strong password complexity rules per organization policy."""
+    errors: list[str] = []
+    pw = password or ""
+    if len(pw) < min_length:
+        errors.append(f"at least {min_length} characters")
+    if require_uppercase and not re.search(r"[A-Z]", pw):
+        errors.append("an uppercase letter (A-Z)")
+    if require_lowercase and not re.search(r"[a-z]", pw):
+        errors.append("a lowercase letter (a-z)")
+    if require_digit and not re.search(r"\d", pw):
+        errors.append("a numeric digit (0-9)")
+    if require_symbol and not re.search(r"[^A-Za-z0-9\s]", pw):
+        errors.append("a special symbol (!@#$...)")
+    if pw.strip().lower() in _COMMON_WEAK_PASSWORDS:
+        errors.append("not a commonly guessed password")
+    return len(errors) == 0, errors
+
+
+def generate_totp_secret() -> str:
+    """Generate a 160-bit Base32 secret compatible with Google Authenticator / Authy."""
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def _totp_hotp(secret: str, counter: int, digits: int = 6) -> str:
+    padded = secret.strip().upper().replace(" ", "")
+    padded += "=" * ((8 - len(padded) % 8) % 8)
+    key = base64.b32decode(padded, casefold=True)
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
+    return str(code_int % (10**digits)).zfill(digits)
+
+
+def build_totp_uri(*, secret: str, email: str, issuer: str = "VORWIK PMS") -> str:
+    from urllib.parse import quote
+
+    label = quote(f"{issuer}:{email}")
+    return f"otpauth://totp/{label}?secret={secret}&issuer={quote(issuer)}&digits=6&period=30"
+
+
+def verify_totp_code(secret: str, code: str, *, window: int = 1, now_ts: int | None = None) -> bool:
+    """Verify 6-digit RFC 6238 TOTP token with +/- window steps tolerance."""
+    clean = re.sub(r"\s+", "", code or "")
+    if not re.fullmatch(r"\d{6}", clean) or not secret:
+        return False
+    step = int((now_ts if now_ts is not None else time.time()) // 30)
+    for delta in range(-window, window + 1):
+        if hmac.compare_digest(_totp_hotp(secret, step + delta), clean):
+            return True
+    return False
+
+
+def generate_backup_codes(count: int = 6) -> list[str]:
+    return [f"{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}" for _ in range(count)]
+
+
+def hash_backup_code(code: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9]", "", (code or "").upper())
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest()
+
+
+def create_mfa_challenge_token(*, user_id: str, email: str, ttl_minutes: int = 5) -> str:
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": user_id,
+        "email": email,
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=ttl_minutes)).timestamp()),
+        "type": "mfa_challenge",
+    }
+    return jwt.encode(payload, _jwt_secret(settings), algorithm=settings.jwt_algorithm)
+
+
+def decode_mfa_challenge_token(token: str) -> dict[str, str]:
+    settings = get_settings()
+    try:
+        data = jwt.decode(token, _jwt_secret(settings), algorithms=[settings.jwt_algorithm])
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="2FA challenge expired or invalid") from exc
+    if data.get("type") != "mfa_challenge":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid 2FA challenge token")
+    return {"user_id": str(data["sub"]), "email": str(data["email"])}
+
+
 def hash_password(plain_password: str) -> str:
     """Hash password with Argon2id (SEC-02)."""
     return _password_hasher.hash(plain_password)
@@ -500,6 +670,7 @@ def create_access_token(
     role: str,
     property_ids: list[str],
     extra_permissions: list[str] | tuple[str, ...] | None = None,
+    role_permissions: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     settings = get_settings()
     now = datetime.now(timezone.utc)
@@ -511,6 +682,7 @@ def create_access_token(
         "role": role,
         "property_ids": property_ids,
         "extra_permissions": sorted({str(p) for p in (extra_permissions or ()) if p}),
+        "role_permissions": sorted({str(p) for p in role_permissions if p}) if role_permissions is not None else None,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=settings.access_token_expire_minutes)).timestamp()),
         "type": "access",
@@ -528,11 +700,12 @@ class TenantContext:
     property_ids: list[str]
     active_property_id: str | None = None
     extra_permissions: tuple[str, ...] = ()
+    role_permissions: tuple[str, ...] | None = None
 
     def has_permission(self, permission: str) -> bool:
-        perms = ROLE_PERMISSIONS.get(self.role, set())
         if permission == "platform:superadmin":
             return self.role == "Superadmin"
+        perms = set(self.role_permissions) if self.role_permissions is not None else ROLE_PERMISSIONS.get(self.role, set())
         return "*" in perms or permission in perms or permission in self.extra_permissions
 
     def assert_tenant_scope(self, target_org_id: str, target_property_id: str | None = None) -> None:
@@ -571,6 +744,7 @@ def decode_access_token(token: str) -> TenantContext:
             detail="Invalid token type",
         )
 
+    raw_rp = data.get("role_permissions")
     return TenantContext(
         user_id=str(data["sub"]),
         email=str(data["email"]),
@@ -579,6 +753,7 @@ def decode_access_token(token: str) -> TenantContext:
         role=str(data["role"]),
         property_ids=list(data.get("property_ids", [])),
         extra_permissions=tuple(str(p) for p in (data.get("extra_permissions") or ())),
+        role_permissions=tuple(str(p) for p in raw_rp) if isinstance(raw_rp, (list, tuple)) else None,
     )
 
 
@@ -614,6 +789,7 @@ async def require_auth(
         property_ids=ctx.property_ids,
         active_property_id=x_property_id,
         extra_permissions=ctx.extra_permissions,
+        role_permissions=ctx.role_permissions,
     )
 
 

@@ -21,6 +21,7 @@ from vorvik_shared.config import get_settings
 from vorvik_shared.database import get_db_session
 from vorvik_shared.entitlements import get_org_entitlements
 from vorvik_shared.phase15_iam_models import ensure_org_staff_policy, ensure_phase15_schema
+from vorvik_shared.phase32_security_controls_schema import ensure_phase32_security_schema
 from vorvik_shared.security import (
     EXECUTIVE_PRIVILEGE_MAP,
     ROLE_PERMISSIONS,
@@ -413,13 +414,58 @@ async def kiosk_login(
         )
     ).mappings().first()
 
-    if not mem or mem["auth_mode"] != "kiosk_pin" or not mem["kiosk_pin_hash"] or not verify_password(pin, mem["kiosk_pin_hash"]):
+    if not mem or mem["auth_mode"] != "kiosk_pin" or not mem["kiosk_pin_hash"]:
         raise HTTPException(status_code=401, detail="Invalid Staff ID or Kiosk PIN")
+
+    await ensure_phase32_security_schema(session)
+    now_utc = datetime.now(timezone.utc)
+    if mem.get("pin_locked_until") and mem["pin_locked_until"] > now_utc:
+        raise HTTPException(
+            status_code=status.HTTP_423_LOCKED,
+            detail="Staff Kiosk PIN is temporarily locked due to repeated failed attempts. Ask a manager to unlock it.",
+        )
+
+    import sys as _sys
+    _sec_mod = _sys.modules.get("vorvik_identity_security_controls_ext")
+    if not verify_password(pin, mem["kiosk_pin_hash"]):
+        max_att = 5
+        lock_mins = 15
+        if _sec_mod:
+            sp = await _sec_mod.get_org_security_policy(session, org_id)
+            max_att = int(sp["maxFailedLoginAttempts"])
+            lock_mins = int(sp["lockoutMinutes"])
+        cur_att = int(mem.get("failed_pin_attempts") or 0) + 1
+        lock_until = now_utc + timedelta(minutes=lock_mins) if cur_att >= max_att else None
+        await session.execute(
+            text("UPDATE iam.org_memberships SET failed_pin_attempts = :att, pin_locked_until = :lu WHERE id = :mid"),
+            {"att": cur_att, "lu": lock_until, "mid": str(mem["id"])},
+        )
+        await record_audit_log(
+            session,
+            organization_id=org_id,
+            actor_id=mem["user_id"],
+            actor_email=mem["email"],
+            actor_role=mem["role"],
+            action="auth.kiosk_pin_locked" if lock_until else "auth.kiosk_login_failed",
+            entity_ref=mem["staff_code"],
+            old_values={"failedPinAttempts": int(mem.get("failed_pin_attempts") or 0)},
+            new_values={"failedPinAttempts": cur_att, "pinLockedUntil": lock_until.isoformat() if lock_until else None},
+            reason=f"Invalid Kiosk PIN ({cur_att}/{max_att})",
+            ip_address=_client_ip(request),
+        )
+        await session.commit()
+        if lock_until:
+            raise HTTPException(
+                status_code=status.HTTP_423_LOCKED,
+                detail=f"Staff PIN locked for {lock_mins} minutes after {cur_att} failed attempts.",
+            )
+        raise HTTPException(status_code=401, detail="Invalid Staff ID or Kiosk PIN")
+
     if not bool(mem["is_active"]) or mem["status"] == "Deactivated":
         raise HTTPException(status_code=403, detail="Staff account is deactivated")
 
     await session.execute(
-        text("UPDATE iam.org_memberships SET last_active = 'Just now' WHERE id = :mid"),
+        text("UPDATE iam.org_memberships SET last_active = 'Just now', failed_pin_attempts = 0, pin_locked_until = NULL WHERE id = :mid"),
         {"mid": str(mem["id"])},
     )
 
@@ -439,10 +485,27 @@ async def kiosk_login(
             "exp": datetime.now(timezone.utc) + timedelta(days=settings.refresh_token_expire_days),
         },
     )
-    await session.commit()
+    await record_audit_log(
+        session,
+        organization_id=org_id,
+        actor_id=user_id,
+        actor_email=mem["email"],
+        actor_role=mem["role"],
+        action="auth.kiosk_login_succeeded",
+        entity_ref=mem["staff_code"],
+        ip_address=_client_ip(request),
+    )
 
     prop_ids = list(mem["property_ids"] or ["*"])
     extra_perms = list(mem["extra_permissions"] or [])
+    eff_perms = (
+        await _sec_mod.resolve_role_permissions_db(session, org_id, mem["role"], extra_perms)
+        if _sec_mod
+        else permissions_for_membership(mem["role"], extra_perms)
+    )
+    idle_mins = int((await _sec_mod.get_org_security_policy(session, org_id))["idleLogoutMinutes"]) if _sec_mod else 30
+    await session.commit()
+
     access_token = create_access_token(
         user_id=user_id,
         email=mem["email"],
@@ -451,6 +514,7 @@ async def kiosk_login(
         role=mem["role"],
         property_ids=prop_ids,
         extra_permissions=extra_perms,
+        role_permissions=eff_perms,
     )
     response.set_cookie(
         key=REFRESH_COOKIE_NAME,
@@ -478,7 +542,8 @@ async def kiosk_login(
             "role": mem["role"],
             "organization_id": org_id,
             "property_ids": prop_ids,
-            "permissions": permissions_for_membership(mem["role"], extra_perms),
+            "permissions": eff_perms,
+            "idleLogoutMinutes": idle_mins,
             "is_demo_sandbox": org_id == DEFAULT_ORG_ID,
             "is_kiosk": True,
             "staff_code": mem["staff_code"],
