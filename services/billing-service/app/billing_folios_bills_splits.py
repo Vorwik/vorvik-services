@@ -1036,32 +1036,41 @@ async def restore_open_split_group(
 
     fid = str(sg["folio_id"])
     pid = str(sg["property_id"])
-    child_ids = [str(cid) for cid in (sg["child_item_ids"] or [])]
+    raw_cids = sg["child_item_ids"]
+    if isinstance(raw_cids, str):
+        try:
+            raw_cids = json.loads(raw_cids)
+        except Exception:
+            raw_cids = []
+    child_ids = [str(cid) for cid in (raw_cids or [])]
     if child_ids:
+        cids_json = json.dumps(child_ids)
         closed_chk = (
             await session.execute(
                 text(
                     """
                     SELECT 1 FROM bil.folio_items fi
                     JOIN bil.bills b ON b.id = fi.bill_id
-                    WHERE fi.id = ANY(CAST(:cids AS uuid[])) AND b.status = 'CLOSED'
+                    WHERE CAST(fi.id AS text) IN (SELECT jsonb_array_elements_text(CAST(:cids_json AS jsonb)))
+                      AND (UPPER(COALESCE(b.status, '')) IN ('FINALIZED', 'SETTLED', 'CLOSED') OR b.finalized_at IS NOT NULL)
                     LIMIT 1
                     """
                 ),
-                {"cids": child_ids},
+                {"cids_json": cids_json},
             )
         ).first()
         if closed_chk:
-            raise HTTPException(status_code=409, detail="Cannot restore split after a target bill has been finalized/closed.")
+            raise HTTPException(status_code=409, detail="Cannot restore split after a target bill has been finalized, settled, or closed.")
         await session.execute(
             text(
                 """
                 UPDATE bil.folio_items
                 SET is_voided = TRUE, void_reason = 'Restored split to original charge', charge_status = 'REVERSED'
-                WHERE id = ANY(CAST(:cids AS uuid[])) AND organization_id = :org
+                WHERE CAST(id AS text) IN (SELECT jsonb_array_elements_text(CAST(:cids_json AS jsonb)))
+                  AND organization_id = :org
                 """
             ),
-            {"cids": child_ids, "org": ctx.organization_id},
+            {"cids_json": cids_json, "org": ctx.organization_id},
         )
 
     await session.execute(

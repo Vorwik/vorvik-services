@@ -377,11 +377,14 @@ class _FakeBilling45Session(_FakeFnbSession):
         if "SELECT 1 FROM bil.folio_items WHERE folio_id = :fid" in sql and "window_no = 2" in sql:
             return _FakeR3Result([x for x in st.folio_items if x["folio_id"] == str(p["fid"]) and x.get("window_no") == 2][:1])
         if "SELECT 1 FROM bil.folio_items fi JOIN bil.bills b" in sql:
-            cids = set(p.get("cids") or [])
+            raw_cids = p.get("cids")
+            if raw_cids is None and p.get("cids_json"):
+                raw_cids = json.loads(p["cids_json"])
+            cids = set(raw_cids or [])
             for it in st.folio_items:
                 if it["id"] in cids and it.get("bill_id"):
                     b = next((bb for bb in b45["bills"] if bb["id"] == it["bill_id"]), None)
-                    if b and b["status"] == "CLOSED":
+                    if b and (str(b.get("status") or "").upper() in ("FINALIZED", "SETTLED", "CLOSED") or b.get("finalized_at") is not None):
                         return _FakeR3Result([{"one": 1}])
             return _FakeR3Result([])
         if "FROM bil.folio_items WHERE" in sql:
@@ -417,7 +420,10 @@ class _FakeBilling45Session(_FakeFnbSession):
                     return _FakeR3Result([{"label": x["label"], "bill_id": p["bid"]}], rowcount=1)
             return _FakeR3Result([])
         if sql.startswith("UPDATE bil.folio_items SET is_voided = TRUE"):
-            cids = set(p.get("cids") or [p.get("iid")])
+            raw_cids = p.get("cids")
+            if raw_cids is None and p.get("cids_json"):
+                raw_cids = json.loads(p["cids_json"])
+            cids = set(raw_cids if raw_cids is not None else [p.get("iid")])
             for x in st.folio_items:
                 if x["id"] in cids:
                     x["is_voided"] = True
