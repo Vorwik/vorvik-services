@@ -236,12 +236,15 @@ async def configure_folio_corporate_routing(
     if body.corporateAccountId:
         corp = (
             await session.execute(
-                text("SELECT * FROM prop.corporate_accounts WHERE id = :cid AND organization_id = :org AND is_active = TRUE"),
-                {"cid": body.corporateAccountId, "org": ctx.organization_id},
+                text(
+                    "SELECT * FROM prop.corporate_accounts "
+                    "WHERE CAST(id AS text) = :cid AND organization_id = :org AND COALESCE(is_active, TRUE) = TRUE"
+                ),
+                {"cid": str(body.corporateAccountId).strip(), "org": ctx.organization_id},
             )
         ).mappings().first()
         if not corp:
-            raise HTTPException(status_code=404, detail="Active corporate account not found")
+            raise HTTPException(status_code=404, detail="Active corporate account not found. Please create or activate a corporate account under Corporate AR & Aging first.")
 
         # Enforce credit limit check
         cl = d_money(corp.get("credit_limit") or 0)
