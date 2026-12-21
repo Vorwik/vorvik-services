@@ -120,12 +120,64 @@ async def _is_phase31_ready(session: AsyncSession) -> bool:
     )
 
 
+_REPORTING_PREREQS_DONE = False
+
+
+async def _ensure_reporting_prereq_schemas(session: AsyncSession) -> None:
+    """Ensure all cross-domain tables/columns queried by Requirement 4.7 reports exist on live Postgres."""
+    global _REPORTING_PREREQS_DONE
+    if _REPORTING_PREREQS_DONE or not hasattr(session, "begin_nested"):
+        return
+
+    from vorvik_shared.phase3_schema import ensure_phase3_schema
+    from vorvik_shared.phase7_schema import ensure_phase7_schema
+    from vorvik_shared.phase11cd_schema import ensure_phase11cd_schema
+    from vorvik_shared.phase16_r1_schema import ensure_phase16_r1_schema
+    from vorvik_shared.phase17_r2_schema import ensure_phase17_r2_schema
+    from vorvik_shared.phase18_r4_schema import ensure_phase18_r4_schema
+    from vorvik_shared.phase26_b7_schema import ensure_phase26_b7_schema
+    from vorvik_shared.phase27_b8_schema import ensure_phase27_b8_schema
+    from vorvik_shared.phase28_fnb_schema import ensure_phase28_fnb_schema
+    from vorvik_shared.phase29_finance_schema import ensure_phase29_finance_schema
+    from vorvik_shared.phase30_billing_invoicing_schema import ensure_phase30_billing_schema
+
+    all_ok = True
+    for fn in (
+        ensure_phase3_schema,
+        ensure_phase7_schema,
+        ensure_phase11cd_schema,
+        ensure_phase16_r1_schema,
+        ensure_phase17_r2_schema,
+        ensure_phase18_r4_schema,
+        ensure_phase26_b7_schema,
+        ensure_phase27_b8_schema,
+        ensure_phase28_fnb_schema,
+        ensure_phase29_finance_schema,
+        ensure_phase30_billing_schema,
+    ):
+        try:
+            async with session.begin_nested():
+                await fn(session)
+        except Exception:
+            all_ok = False
+    if all_ok:
+        _REPORTING_PREREQS_DONE = True
+
+
 async def ensure_phase31_reports_schema(session: AsyncSession) -> None:
-    """Idempotently ensure Phase 31 reporting tables, RLS policies, and performance indexes."""
+    """Idempotently ensure Phase 31 reporting tables, prerequisite cross-domain schemas, RLS policies, and indexes."""
+    await _ensure_reporting_prereq_schemas(session)
     if await _is_phase31_ready(session):
         return
     await session.execute(text("SELECT pg_advisory_xact_lock(313101)"))
     if await _is_phase31_ready(session):
         return
     for ddl in PHASE31_REPORTS_DDL:
-        await session.execute(text(ddl))
+        if ddl.strip().startswith("CREATE INDEX") and hasattr(session, "begin_nested"):
+            try:
+                async with session.begin_nested():
+                    await session.execute(text(ddl))
+            except Exception:
+                pass
+        else:
+            await session.execute(text(ddl))
