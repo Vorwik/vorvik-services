@@ -391,7 +391,7 @@ def test_identity_security_controls_roles_policy_2fa_unlock(monkeypatch):
     id_mod = _load_service_module("sec48_identity_main", "services/identity-service/app/main.py")
     from vorvik_shared.database import get_db_session
 
-    org_id = "11111111-1111-1111-1111-111111111111"
+    org_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
     admin_id = str(uuid4())
     state = {
         "org_id": org_id,

@@ -24,5 +24,4 @@ services:
         value: "lax"
       - key: ENABLE_KAFKA_CONSUMERS
         value: "false"
-      - key: VORVIK_DEMO_PASSWORD
-        value: "Vorvik2026!"
+      # Never hardcode demo passwords in deployment blueprints; provision isolated demo tenants via /signup or Superadmin.

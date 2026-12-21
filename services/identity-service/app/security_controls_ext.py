@@ -889,6 +889,11 @@ async def verify_2fa_login(
     ).mappings().first()
     active_org_id = str(mem["organization_id"]) if mem else str(row["organization_id"])
     active_role = str(mem["role"]) if mem else str(row["role"])
+    if active_org_id == DEFAULT_ORG_ID and active_role != "Superadmin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public sandbox demo access has been disabled. Request a controlled demo or create a trial account.",
+        )
     prop_ids = list((mem["property_ids"] if mem else row["property_ids"]) or ["*"])
     extra_perms = list(mem["extra_permissions"] or []) if mem else []
     priv_keys = list(mem["privilege_keys"] or []) if mem else []

@@ -72,7 +72,7 @@ docker compose up -d
 docker compose exec -w /app reservation-service alembic upgrade head
 ```
 - **API Gateway:** `http://localhost:8080/api/v1`
-- **Demo Credentials:** `elena.r@alderhouse.ch` / `Vorvik2026!` (Manager) · `sofia.l@alderhouse.ch` / `Vorvik2026!` (Receptionist)
+- **Local Dev Seeding:** For local-only development, set a strong password in your untracked `.env` (`VORVIK_DEMO_PASSWORD`) or create a fresh tenant via `POST /api/v1/auth/signup-hotel`. Static demo accounts are disabled in production.
 
 ## Run Tests & Load Benchmark
 ```bash

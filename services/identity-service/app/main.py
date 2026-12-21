@@ -208,6 +208,38 @@ async def init_iam_schema() -> None:
                     )
         await ensure_phase6_schema(session)
         await ensure_phase13_schema(session)
+        # Rotate & lock out legacy sandbox demo accounts in production so previously documented
+        # demo passwords can never be reused.
+        if get_settings().is_production:
+            import secrets as _rot_secrets
+
+            rot_hash = hash_password(_rot_secrets.token_urlsafe(32))
+            await session.execute(
+                text(
+                    """
+                    UPDATE iam.users
+                    SET password_hash = :pw, is_active = FALSE, status = 'Disabled'
+                    WHERE organization_id = CAST(:org AS uuid)
+                      AND role <> 'Superadmin'
+                      AND is_active = TRUE
+                    """
+                ),
+                {"pw": rot_hash, "org": DEFAULT_ORG_ID},
+            )
+            await session.execute(
+                text(
+                    """
+                    UPDATE iam.refresh_sessions
+                    SET revoked_at = NOW()
+                    WHERE revoked_at IS NULL
+                      AND user_id IN (
+                          SELECT id FROM iam.users
+                          WHERE organization_id = CAST(:org AS uuid) AND role <> 'Superadmin'
+                      )
+                    """
+                ),
+                {"org": DEFAULT_ORG_ID},
+            )
         # Bootstrap VORWIK Platform Superadmin only if no Superadmin exists yet & env password is set
         sa_email = os.getenv("SUPERADMIN_EMAIL", "superadmin@vorwik.com").strip().lower()
         sa_raw_pw = os.getenv("SUPERADMIN_PASSWORD", "").strip()
