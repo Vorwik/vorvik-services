@@ -714,6 +714,51 @@ async def post_idempotent_folio_charge(
     }
 
 
+async def _bill_has_tax_invoice(session: AsyncSession, org_id: str, fid: str, bill_id: str | None) -> dict[str, Any] | None:
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT id, doc_number, doc_type, status
+                FROM bil.fiscal_documents
+                WHERE organization_id = :org AND folio_id = :fid
+                  AND doc_type IN ('invoice', 'corporate_invoice')
+                  AND UPPER(COALESCE(status, '')) NOT IN ('DRAFT', 'VOID', 'CANCELLED')
+                  AND (bill_id IS NULL OR CAST(bill_id AS text) = :bid)
+                ORDER BY created_at DESC
+                LIMIT 1
+                """
+            ),
+            {"org": org_id, "fid": fid, "bid": str(bill_id or "")},
+        )
+    ).mappings().first()
+    return dict(row) if row else None
+
+
+async def _assert_bill_open_for_ordinary_edit(
+    session: AsyncSession,
+    org_id: str,
+    fid: str,
+    bill_row: dict[str, Any] | None,
+    role_label: str = "Bill",
+) -> None:
+    if not bill_row:
+        return
+    st = str(bill_row.get("status") or "OPEN").upper()
+    if st != "OPEN" or bill_row.get("finalized_at") is not None:
+        effective = "FINALIZED" if (st == "OPEN" and bill_row.get("finalized_at") is not None) else st
+        raise HTTPException(
+            status_code=409,
+            detail=f"{role_label} '{bill_row.get('label', '')}' is {effective}. Ordinary move/split edits are blocked; use Request Billing Correction.",
+        )
+    inv = await _bill_has_tax_invoice(session, org_id, fid, str(bill_row["id"]))
+    if inv:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Tax invoice {inv['doc_number']} has already been issued for {role_label} '{bill_row.get('label', '')}'. Ordinary move/split edits are blocked; use Request Billing Correction.",
+        )
+
+
 @router.post("/api/v1/billing/folios/{code}/charges/{item_id}/move-bill")
 async def move_charge_to_bill(
     code: str,
@@ -727,26 +772,28 @@ async def move_charge_to_bill(
     await ensure_billing_4_5_schemas(session)
     folio = await _load_folio_for_workspace(session, ctx.organization_id, code)
     fid = str(folio["id"])
-    has_inv = (
-        await session.execute(
-            text(
-                """
-                SELECT 1 FROM bil.fiscal_documents
-                WHERE organization_id = :org AND folio_id = :fid
-                  AND doc_type IN ('invoice', 'corporate_invoice')
-                  AND UPPER(COALESCE(status, '')) NOT IN ('DRAFT', 'VOID', 'CANCELLED')
-                LIMIT 1
-                """
-            ),
-            {"org": ctx.organization_id, "fid": fid},
-        )
-    ).first()
-    if has_inv or str(folio.get("status") or "").strip().lower() == "closed":
-        raise HTTPException(
-            status_code=409,
-            detail="Tax invoice issued or folio closed. Ordinary charge transfers are restricted; use the audited Credit Note or Reopen Folio workflow.",
-        )
     pid = str(folio["property_id"])
+    if str(folio.get("status") or "").strip().lower() == "closed":
+        raise HTTPException(status_code=409, detail="Folio is CLOSED. Use Request Billing Correction instead of ordinary moves.")
+
+    item = (
+        await session.execute(
+            text("SELECT * FROM bil.folio_items WHERE id = :iid AND folio_id = :fid AND organization_id = :org AND is_voided = FALSE"),
+            {"iid": item_id, "fid": fid, "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Active charge item not found")
+
+    if item.get("bill_id"):
+        src_bill = (
+            await session.execute(
+                text("SELECT * FROM bil.bills WHERE id = :bid AND folio_id = :fid AND organization_id = :org"),
+                {"bid": str(item["bill_id"]), "fid": fid, "org": ctx.organization_id},
+            )
+        ).mappings().first()
+        await _assert_bill_open_for_ordinary_edit(session, ctx.organization_id, fid, dict(src_bill) if src_bill else None, "Source bill")
+
     target = (
         await session.execute(
             text("SELECT * FROM bil.bills WHERE id = :bid AND folio_id = :fid AND organization_id = :org"),
@@ -755,8 +802,7 @@ async def move_charge_to_bill(
     ).mappings().first()
     if not target:
         raise HTTPException(status_code=404, detail="Target bill not found under this folio")
-    if str(target["status"]).upper() in ("FINALIZED", "CLOSED"):
-        raise HTTPException(status_code=409, detail="Target bill is finalized/closed and cannot accept moved charges.")
+    await _assert_bill_open_for_ordinary_edit(session, ctx.organization_id, fid, dict(target), "Target bill")
 
     win_no = 2 if int(target["bill_number"]) == 2 else 1
     updated = (
@@ -801,23 +847,21 @@ async def _prepare_split_plan(session: AsyncSession, org_id: str, fid: str, item
     if item["is_credit"] or Decimal(str(item["amount"])) <= Decimal("0.00"):
         raise HTTPException(status_code=422, detail="Only positive charge items can be split")
 
-    if item.get("bill_id"):
-        src_bill = (await session.execute(text("SELECT status FROM bil.bills WHERE id = :bid"), {"bid": str(item["bill_id"])})).mappings().first()
-        if src_bill and str(src_bill["status"]).upper() in ("FINALIZED", "CLOSED"):
-            raise HTTPException(status_code=409, detail="Cannot split a charge belonging to a finalized/closed bill.")
-
     bills = (
         await session.execute(text("SELECT * FROM bil.bills WHERE organization_id = :org AND folio_id = :fid"), {"org": org_id, "fid": fid})
     ).mappings().all()
     bill_map = {str(b["id"]): dict(b) for b in bills}
+
+    if item.get("bill_id"):
+        src_bill = bill_map.get(str(item["bill_id"]))
+        await _assert_bill_open_for_ordinary_edit(session, org_id, fid, src_bill, "Source bill")
 
     shares_in: list[dict[str, Any]] = []
     for sh in body.shares:
         b = bill_map.get(str(sh.billId))
         if not b:
             raise HTTPException(status_code=404, detail=f"Target bill {sh.billId} not found under folio")
-        if str(b["status"]).upper() in ("FINALIZED", "CLOSED"):
-            raise HTTPException(status_code=409, detail=f"Target bill '{b['label']}' is finalized/closed.")
+        await _assert_bill_open_for_ordinary_edit(session, org_id, fid, b, "Target bill")
         shares_in.append({"billId": str(b["id"]), "windowNo": int(b["bill_number"]), "percentage": sh.percentage, "amount": sh.amount})
 
     try:
@@ -1661,3 +1705,251 @@ async def verify_manual_payment_slip(
     )
     await session.commit()
     return {"paymentId": str(pay["id"]), "oldStatus": old_status, "status": new_status, "reason": body.reason.strip()}
+
+
+class BillingCorrectionReallocateRequest(BaseModel):
+    itemId: str = Field(min_length=1)
+    targetBillId: str = Field(min_length=1)
+    reason: str = Field(min_length=5, max_length=300)
+    issueCreditNoteIfInvoiced: bool = True
+
+
+@router.post("/api/v1/billing/folios/{code}/corrections/reallocate")
+async def reallocate_charge_correction(
+    code: str,
+    body: BillingCorrectionReallocateRequest,
+    request: Request,
+    ctx: TenantContext = Depends(require_permission("billing:refund")),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """
+    Audited Billing Correction workflow for FINALIZED / SETTLED / CLOSED / Tax-Invoiced bills.
+    Never mutates the original posted charge in place:
+      1. Posts an immutable negative reversal entry on the source bill.
+      2. Posts the corrected charge entry on the target bill.
+      3. If a Tax Invoice was already issued for the source bill (and issueCreditNoteIfInvoiced=True),
+         issues a linked sequential Credit Note (CN-...) referencing that original tax invoice.
+      4. Recalculates master folio & all sub-bill totals and records an old->new audit diff.
+    """
+    await set_tenant_rls_context(session, ctx.organization_id)
+    await ensure_billing_4_5_schemas(session)
+    folio = await _load_folio_for_workspace(session, ctx.organization_id, code)
+    fid = str(folio["id"])
+    pid = str(folio["property_id"])
+    curr = folio.get("currency") or "USD"
+    biz_date = await resolve_effective_business_date(session, ctx.organization_id, pid)
+
+    orig = (
+        await session.execute(
+            text("SELECT * FROM bil.folio_items WHERE id = :iid AND folio_id = :fid AND organization_id = :org AND is_voided = FALSE"),
+            {"iid": body.itemId, "fid": fid, "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not orig:
+        raise HTTPException(status_code=404, detail="Active charge item not found")
+    orig_amt = d_money(orig["amount"])
+    if orig["is_credit"] or orig_amt <= Decimal("0.00"):
+        raise HTTPException(status_code=422, detail="Only positive charge items can be reallocated via billing correction")
+    if str(orig.get("bill_id") or "") == str(body.targetBillId):
+        raise HTTPException(status_code=422, detail="Target bill must differ from the charge's current bill")
+
+    target_bill = (
+        await session.execute(
+            text("SELECT * FROM bil.bills WHERE id = :bid AND folio_id = :fid AND organization_id = :org"),
+            {"bid": body.targetBillId, "fid": fid, "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not target_bill:
+        raise HTTPException(status_code=404, detail="Target bill not found under this folio")
+
+    src_bill = None
+    if orig.get("bill_id"):
+        src_bill = (
+            await session.execute(
+                text("SELECT * FROM bil.bills WHERE id = :bid AND folio_id = :fid AND organization_id = :org"),
+                {"bid": str(orig["bill_id"]), "fid": fid, "org": ctx.organization_id},
+            )
+        ).mappings().first()
+
+    src_invoice = await _bill_has_tax_invoice(session, ctx.organization_id, fid, str(orig.get("bill_id") or ""))
+    clean_reason = body.reason.strip()
+    orig_tax = d_money(orig.get("tax_amount") or 0)
+    tax_snap = orig.get("tax_snapshot")
+    tax_snap_json = json.dumps(tax_snap if isinstance(tax_snap, dict) else {})
+    src_win = int(orig.get("window_no") or (int(src_bill["bill_number"]) if src_bill else 1))
+    tgt_win = 2 if int(target_bill["bill_number"]) == 2 else 1
+
+    rev_id = str(uuid4())
+    corr_id = str(uuid4())
+    # 1. Immutable reversal on source bill
+    await session.execute(
+        text(
+            """
+            INSERT INTO bil.folio_items (
+                id, organization_id, folio_id, bill_id, label, amount, currency,
+                is_credit, window_no, category, charge_date, service_date, business_date,
+                tax_amount, tax_snapshot, source_module, source_ref, parent_item_id, posted_by
+            )
+            VALUES (
+                :id, :org, :fid, :bid, :lbl, :amt, :cur,
+                TRUE, :win, 'correction_reversal', :bd, :sd, :bd,
+                :tax, CAST(:ts AS jsonb), 'billing_correction', :sr, :pid_item, :by
+            )
+            """
+        ),
+        {
+            "id": rev_id,
+            "org": ctx.organization_id,
+            "fid": fid,
+            "bid": str(orig["bill_id"]) if orig.get("bill_id") else None,
+            "lbl": f"Correction Reversal: {orig['label']} ({clean_reason[:80]})",
+            "amt": -orig_amt,
+            "cur": curr,
+            "win": src_win,
+            "bd": biz_date,
+            "sd": orig.get("service_date") or biz_date,
+            "tax": -orig_tax,
+            "ts": tax_snap_json,
+            "sr": f"corr-rev:{orig['id']}:{rev_id[:8]}",
+            "pid_item": str(orig["id"]),
+            "by": ctx.email,
+        },
+    )
+
+    # 2. Corrected charge on target bill
+    await session.execute(
+        text(
+            """
+            INSERT INTO bil.folio_items (
+                id, organization_id, folio_id, bill_id, label, amount, currency,
+                is_credit, window_no, category, charge_date, service_date, business_date,
+                tax_amount, tax_snapshot, source_module, source_ref, parent_item_id, posted_by
+            )
+            VALUES (
+                :id, :org, :fid, :bid, :lbl, :amt, :cur,
+                FALSE, :win, :cat, :bd, :sd, :bd,
+                :tax, CAST(:ts AS jsonb), 'billing_correction', :sr, :pid_item, :by
+            )
+            """
+        ),
+        {
+            "id": corr_id,
+            "org": ctx.organization_id,
+            "fid": fid,
+            "bid": str(target_bill["id"]),
+            "lbl": f"Reallocated: {orig['label']}",
+            "amt": orig_amt,
+            "cur": curr,
+            "win": tgt_win,
+            "cat": orig.get("category") or "room",
+            "bd": biz_date,
+            "sd": orig.get("service_date") or biz_date,
+            "tax": orig_tax,
+            "ts": tax_snap_json,
+            "sr": f"corr-add:{orig['id']}:{corr_id[:8]}",
+            "pid_item": str(orig["id"]),
+            "by": ctx.email,
+        },
+    )
+
+    # 3. Auto-issue linked Credit Note if a Tax Invoice was already issued on source bill
+    cn_number: str | None = None
+    cn_id: str | None = None
+    if src_invoice and body.issueCreditNoteIfInvoiced:
+        cn_id = str(uuid4())
+        cn_number = f"CN-{biz_date.strftime('%Y%m%d')}-{cn_id[:6].upper()}"
+        cn_snapshot = {
+            "originalDocumentId": str(src_invoice["id"]),
+            "originalDocumentNumber": src_invoice["doc_number"],
+            "reason": clean_reason,
+            "reversedItemId": str(orig["id"]),
+            "reversalItemId": rev_id,
+            "reallocatedToBillId": str(target_bill["id"]),
+            "amount": float(orig_amt),
+            "taxAmount": float(orig_tax),
+            "currency": curr,
+        }
+        await session.execute(
+            text(
+                """
+                INSERT INTO bil.fiscal_documents (
+                    id, organization_id, property_id, folio_id, bill_id,
+                    doc_type, doc_number, status, issue_date, business_date,
+                    payer_name, currency, subtotal_amount, tax_amount, total_amount,
+                    paid_amount, balance_amount, reference_document_id, reason,
+                    snapshot_json, issued_by
+                )
+                VALUES (
+                    :id, :org, :pid, :fid, :bid,
+                    'credit_note', :num, 'ISSUED', :bd, :bd,
+                    :payer, :cur, :sub, :tax, :tot,
+                    0.00, 0.00, :ref_doc, :rsn,
+                    CAST(:snap AS jsonb), :by
+                )
+                """
+            ),
+            {
+                "id": cn_id,
+                "org": ctx.organization_id,
+                "pid": pid,
+                "fid": fid,
+                "bid": str(orig["bill_id"]) if orig.get("bill_id") else None,
+                "num": cn_number,
+                "bd": biz_date,
+                "payer": (src_bill["payer_name"] if src_bill else None) or folio.get("guest_name") or "Guest",
+                "cur": curr,
+                "sub": -d_money(orig_amt - orig_tax),
+                "tax": -orig_tax,
+                "tot": -orig_amt,
+                "ref_doc": str(src_invoice["id"]),
+                "rsn": clean_reason,
+                "snap": json.dumps(cn_snapshot),
+                "by": ctx.email,
+            },
+        )
+
+    totals = await recompute_master_folio_and_bills(
+        session,
+        org_id=ctx.organization_id,
+        prop_id=pid,
+        folio_id=fid,
+        reservation_id=folio["reservation_id"],
+    )
+    await record_audit_log(
+        session,
+        organization_id=ctx.organization_id,
+        actor_id=ctx.user_id,
+        actor_email=ctx.email,
+        actor_role=ctx.role,
+        property_id=pid,
+        action="billing.charge_correction_reallocated",
+        entity_ref=folio["code"],
+        old_values={
+            "sourceBillId": str(orig.get("bill_id") or ""),
+            "sourceBillNumber": int(src_bill["bill_number"]) if src_bill else src_win,
+            "sourceBillStatus": src_bill["status"] if src_bill else folio.get("status"),
+            "sourceInvoiceNumber": src_invoice["doc_number"] if src_invoice else None,
+            "amount": float(orig_amt),
+        },
+        new_values={
+            "targetBillId": str(target_bill["id"]),
+            "targetBillNumber": int(target_bill["bill_number"]),
+            "reversalItemId": rev_id,
+            "correctedItemId": corr_id,
+            "creditNoteNumber": cn_number,
+        },
+        reason=clean_reason,
+        ip_address=request.client.host if request.client else "",
+    )
+    await session.commit()
+    return {
+        "corrected": True,
+        "originalItemId": str(orig["id"]),
+        "reversalItemId": rev_id,
+        "correctedItemId": corr_id,
+        "targetBillId": str(target_bill["id"]),
+        "creditNoteId": cn_id,
+        "creditNoteNumber": cn_number,
+        "sourceInvoiceNumber": src_invoice["doc_number"] if src_invoice else None,
+        **totals,
+    }
