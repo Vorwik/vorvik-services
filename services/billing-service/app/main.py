@@ -468,6 +468,70 @@ class VoidChargeRequest(BaseModel):
 
 class TransferChargeRequest(BaseModel):
     windowNo: int = Field(ge=1, le=2)
+    reason: str = Field(default="", max_length=300)
+    confirmed: bool = False
+
+
+_CONTROLLED_TRANSFER_ROLES = {
+    "Owner",
+    "Administrator",
+    "General Manager",
+    "Manager",
+    "Finance Manager",
+    "Accountant",
+    "Superadmin",
+}
+
+
+async def _get_folio_transfer_policy(
+    session: AsyncSession,
+    org_id: str,
+    folio_id: str,
+    folio_status: str,
+) -> tuple[str, bool, bool]:
+    """Return (policy, has_tax_invoice, has_finalized_bill) -> policy in ('allowed', 'controlled', 'restricted')."""
+    has_tax_invoice = False
+    has_finalized_bill = False
+    try:
+        async with session.begin_nested():
+            inv = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT 1 FROM bil.fiscal_documents
+                        WHERE organization_id = :org AND folio_id = :fid
+                          AND doc_type IN ('invoice', 'corporate_invoice')
+                          AND UPPER(COALESCE(status, '')) NOT IN ('DRAFT', 'VOID', 'CANCELLED')
+                        LIMIT 1
+                        """
+                    ),
+                    {"org": org_id, "fid": folio_id},
+                )
+            ).first()
+            has_tax_invoice = inv is not None
+            fb = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT 1 FROM bil.bills
+                        WHERE organization_id = :org AND folio_id = :fid
+                          AND (finalized_at IS NOT NULL OR UPPER(COALESCE(status, '')) IN ('FINALIZED', 'CLOSED'))
+                        LIMIT 1
+                        """
+                    ),
+                    {"org": org_id, "fid": folio_id},
+                )
+            ).first()
+            has_finalized_bill = fb is not None
+    except Exception:
+        pass
+
+    st_low = str(folio_status or "").strip().lower()
+    if has_tax_invoice or has_finalized_bill or st_low == "closed":
+        return "restricted", has_tax_invoice, has_finalized_bill
+    if st_low == "settled":
+        return "controlled", False, False
+    return "allowed", False, False
 
 
 class RecordPaymentRequest(BaseModel):
@@ -570,6 +634,9 @@ async def list_folios(
                 }
             )
 
+        policy, has_tax_inv, has_fin_bill = await _get_folio_transfer_policy(
+            session, ctx.organization_id, str(f["id"]), str(f["status"] or "")
+        )
         result.append(
             {
                 "id": f["code"],
@@ -581,6 +648,9 @@ async def list_folios(
                 "total": float(f["total_amount"]),
                 "balance": float(f["balance_amount"]),
                 "status": f["status"],
+                "windowTransferPolicy": policy,
+                "hasTaxInvoice": has_tax_inv,
+                "isFinalized": has_fin_bill or has_tax_inv,
                 "window1Total": float(to_money(w1_ch)),
                 "window1Balance": float(to_money(max(Decimal("0.00"), w1_ch - w1_cr))),
                 "window2Total": float(to_money(w2_ch)),
@@ -776,11 +846,28 @@ async def transfer_charge_window(
     ).mappings().first()
     if not folio:
         raise HTTPException(status_code=404, detail="Folio not found")
-    if str(folio.get("status") or "").strip().lower() in ("settled", "closed"):
+
+    policy, has_tax_inv, has_fin_bill = await _get_folio_transfer_policy(
+        session, ctx.organization_id, str(folio["id"]), str(folio.get("status") or "")
+    )
+    if policy == "restricted":
         raise HTTPException(
             status_code=409,
-            detail="Folio is settled/closed. Charges cannot be moved between Window 1 and Window 2 unless a Manager reopens the folio with an audit reason.",
+            detail="Folio is finalized or has a tax invoice issued. Ordinary W1/W2 transfers are restricted; use the audited Credit Note or Reopen Folio correction workflow.",
         )
+
+    clean_reason = body.reason.strip()
+    if policy == "controlled":
+        if not (ctx.has_permission("billing:refund") or ctx.role in _CONTROLLED_TRANSFER_ROLES):
+            raise HTTPException(
+                status_code=403,
+                detail="Settled folio transfers require an authorized Manager, Accountant, or Owner role.",
+            )
+        if not body.confirmed or len(clean_reason) < 3:
+            raise HTTPException(
+                status_code=422,
+                detail="Moving charges on a settled folio requires explicit confirmation and a reason (minimum 3 characters).",
+            )
 
     existing_item = (
         await session.execute(
@@ -822,7 +909,14 @@ async def transfer_charge_window(
         entity_ref=code,
         old_values={"windowNo": int(existing_item["window_no"] or 1), "label": updated["label"]},
         new_values={"windowNo": body.windowNo, "label": updated["label"]},
-        metadata={"itemId": item_id, "label": updated["label"], "targetWindow": body.windowNo},
+        reason=clean_reason or ("Controlled settled-folio transfer" if policy == "controlled" else "Split folio window transfer"),
+        metadata={
+            "itemId": item_id,
+            "label": updated["label"],
+            "targetWindow": body.windowNo,
+            "transferPolicy": policy,
+            "controlledSettledTransfer": policy == "controlled",
+        },
         ip_address=_client_ip(request),
     )
     await session.commit()

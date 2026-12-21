@@ -726,12 +726,26 @@ async def move_charge_to_bill(
     await set_tenant_rls_context(session, ctx.organization_id)
     await ensure_billing_4_5_schemas(session)
     folio = await _load_folio_for_workspace(session, ctx.organization_id, code)
-    if str(folio.get("status") or "").strip().lower() in ("settled", "closed"):
+    fid = str(folio["id"])
+    has_inv = (
+        await session.execute(
+            text(
+                """
+                SELECT 1 FROM bil.fiscal_documents
+                WHERE organization_id = :org AND folio_id = :fid
+                  AND doc_type IN ('invoice', 'corporate_invoice')
+                  AND UPPER(COALESCE(status, '')) NOT IN ('DRAFT', 'VOID', 'CANCELLED')
+                LIMIT 1
+                """
+            ),
+            {"org": ctx.organization_id, "fid": fid},
+        )
+    ).first()
+    if has_inv or str(folio.get("status") or "").strip().lower() == "closed":
         raise HTTPException(
             status_code=409,
-            detail="Folio is settled/closed. Reopen the folio with an audit reason before moving charges between bills.",
+            detail="Tax invoice issued or folio closed. Ordinary charge transfers are restricted; use the audited Credit Note or Reopen Folio workflow.",
         )
-    fid = str(folio["id"])
     pid = str(folio["property_id"])
     target = (
         await session.execute(
