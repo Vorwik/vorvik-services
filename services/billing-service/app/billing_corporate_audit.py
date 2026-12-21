@@ -140,7 +140,7 @@ async def list_corporate_accounts_v2(
             "creditLimit": float(r.get("credit_limit") or 0),
             "paymentTermsDays": int(r.get("payment_terms_days") or 30),
             "billingInstructions": r.get("billing_instructions") or "",
-            "isActive": bool(r.get("is_active", True)),
+            "isActive": True if r.get("is_active") is None else bool(r.get("is_active")),
             "outstandingBalance": float(r.get("ar_balance") or 0),
         }
         for r in rows
