@@ -726,6 +726,11 @@ async def move_charge_to_bill(
     await set_tenant_rls_context(session, ctx.organization_id)
     await ensure_billing_4_5_schemas(session)
     folio = await _load_folio_for_workspace(session, ctx.organization_id, code)
+    if str(folio.get("status") or "").strip().lower() in ("settled", "closed"):
+        raise HTTPException(
+            status_code=409,
+            detail="Folio is settled/closed. Reopen the folio with an audit reason before moving charges between bills.",
+        )
     fid = str(folio["id"])
     pid = str(folio["property_id"])
     target = (

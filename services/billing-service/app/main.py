@@ -768,7 +768,7 @@ async def transfer_charge_window(
     folio = (
         await session.execute(
             text(
-                "SELECT id, property_id, reservation_id FROM bil.folios "
+                "SELECT id, property_id, reservation_id, status FROM bil.folios "
                 "WHERE organization_id = :org AND code = :code FOR UPDATE"
             ),
             {"org": ctx.organization_id, "code": code},
@@ -776,6 +776,23 @@ async def transfer_charge_window(
     ).mappings().first()
     if not folio:
         raise HTTPException(status_code=404, detail="Folio not found")
+    if str(folio.get("status") or "").strip().lower() in ("settled", "closed"):
+        raise HTTPException(
+            status_code=409,
+            detail="Folio is settled/closed. Charges cannot be moved between Window 1 and Window 2 unless a Manager reopens the folio with an audit reason.",
+        )
+
+    existing_item = (
+        await session.execute(
+            text(
+                "SELECT window_no, label FROM bil.folio_items "
+                "WHERE id = :iid AND folio_id = :fid AND organization_id = :org AND is_voided = FALSE"
+            ),
+            {"iid": item_id, "fid": str(folio["id"]), "org": ctx.organization_id},
+        )
+    ).mappings().first()
+    if not existing_item:
+        raise HTTPException(status_code=404, detail="Charge item not found")
 
     updated = (
         await session.execute(
@@ -803,6 +820,8 @@ async def transfer_charge_window(
         property_id=str(folio["property_id"]),
         action="folio.charge_split_transferred",
         entity_ref=code,
+        old_values={"windowNo": int(existing_item["window_no"] or 1), "label": updated["label"]},
+        new_values={"windowNo": body.windowNo, "label": updated["label"]},
         metadata={"itemId": item_id, "label": updated["label"], "targetWindow": body.windowNo},
         ip_address=_client_ip(request),
     )
