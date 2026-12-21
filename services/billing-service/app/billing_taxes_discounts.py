@@ -419,6 +419,8 @@ async def list_discount_policies(
                 "allowSelfApproval": bool(defaults["allowSelfApproval"]),
                 "isCustomConfigured": False,
             }
+    if ctx.role != "Superadmin":
+        by_role = {k: v for k, v in by_role.items() if k.strip().lower() != "superadmin"}
     return list(by_role.values())
 
 
@@ -441,6 +443,8 @@ async def save_discount_policies(
     ).mappings().all()
     old_pol_map = {r["role_name"]: {"maxPct": float(r["max_pct"]), "maxFixed": float(r["max_fixed_amount"]), "allowSelf": bool(r["allow_self_approval"])} for r in old_pol_rows}
     for item in body.policies:
+        if ctx.role != "Superadmin" and item.roleName.strip().lower() == "superadmin":
+            continue
         await session.execute(
             text(
                 """
