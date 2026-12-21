@@ -30,6 +30,7 @@ from vorvik_shared.pdf import render_folio_invoice_pdf
 from vorvik_shared.phase3_schema import ensure_phase3_schema
 from vorvik_shared.phase7_schema import ensure_phase7_schema
 from vorvik_shared.phase24_b5_schema import ensure_phase24_b5_schema
+from vorvik_shared.phase26_b7_schema import ensure_phase26_b7_schema
 from vorvik_shared.phase30_billing_invoicing_schema import ensure_phase30_billing_schema
 from vorvik_shared.security import TenantContext, require_auth, require_permission
 from vorvik_shared.storage import download_bytes, generate_presigned_url, upload_bytes
@@ -821,19 +822,23 @@ async def record_payment(
     await set_tenant_rls_context(session, ctx.organization_id)
     endpoint_tag = f"POST:/api/v1/folios/{code}/payments"
     if idempotency_key:
-        cached = (
-            await session.execute(
-                text(
-                    """
-                    SELECT response_body FROM public.idempotency_keys
-                    WHERE organization_id = :org AND endpoint = :ep AND idempotency_key = :ikey
-                    """
-                ),
-                {"org": ctx.organization_id, "ep": endpoint_tag, "ikey": idempotency_key},
-            )
-        ).first()
-        if cached:
-            return cached[0]
+        try:
+            async with session.begin_nested():
+                cached = (
+                    await session.execute(
+                        text(
+                            """
+                            SELECT response_body FROM public.idempotency_keys
+                            WHERE organization_id = :org AND endpoint = :ep AND idempotency_key = :ikey
+                            """
+                        ),
+                        {"org": ctx.organization_id, "ep": endpoint_tag, "ikey": idempotency_key},
+                    )
+                ).first()
+                if cached:
+                    return cached[0]
+        except Exception:
+            pass
 
     folio = (
         await session.execute(
@@ -950,24 +955,48 @@ async def record_payment(
     totals = await _recalculate_folio_totals(session, ctx.organization_id, str(folio["id"]), folio["reservation_id"])
     auto_confirmed = False
     if paid_amt > Decimal("0.00") and folio.get("reservation_id"):
-        promoted = (
-            await session.execute(
-                text(
-                    """
-                    UPDATE res.reservations
-                    SET booking_status = 'Confirmed',
-                        overview_status = 'Confirmed',
-                        status_updated_at = NOW(),
-                        status_updated_by = :by
-                    WHERE organization_id = :org AND code = :rcode
-                      AND booking_status IN ('Awaiting payment', 'Pending')
-                    RETURNING code
-                    """
-                ),
-                {"by": ctx.email, "org": ctx.organization_id, "rcode": folio["reservation_id"]},
-            )
-        ).first()
-        auto_confirmed = promoted is not None
+        try:
+            async with session.begin_nested():
+                await ensure_phase26_b7_schema(session)
+                promoted = (
+                    await session.execute(
+                        text(
+                            """
+                            UPDATE res.reservations
+                            SET booking_status = 'Confirmed',
+                                overview_status = 'Confirmed',
+                                status_updated_at = NOW(),
+                                status_updated_by = :by
+                            WHERE organization_id = :org AND code = :rcode
+                              AND booking_status IN ('Awaiting payment', 'Pending')
+                            RETURNING code
+                            """
+                        ),
+                        {"by": ctx.email, "org": ctx.organization_id, "rcode": folio["reservation_id"]},
+                    )
+                ).first()
+                auto_confirmed = promoted is not None
+        except Exception:
+            try:
+                async with session.begin_nested():
+                    promoted = (
+                        await session.execute(
+                            text(
+                                """
+                                UPDATE res.reservations
+                                SET booking_status = 'Confirmed',
+                                    overview_status = 'Confirmed'
+                                WHERE organization_id = :org AND code = :rcode
+                                  AND booking_status IN ('Awaiting payment', 'Pending')
+                                RETURNING code
+                                """
+                            ),
+                            {"org": ctx.organization_id, "rcode": folio["reservation_id"]},
+                        )
+                    ).first()
+                    auto_confirmed = promoted is not None
+            except Exception:
+                auto_confirmed = False
 
     resp = {
         "paymentId": pay_id,
@@ -981,16 +1010,20 @@ async def record_payment(
     }
 
     if idempotency_key:
-        await session.execute(
-            text(
-                """
-                INSERT INTO public.idempotency_keys (organization_id, endpoint, idempotency_key, response_status, response_body)
-                VALUES (:org, :ep, :ikey, 200, CAST(:body AS jsonb))
-                ON CONFLICT DO NOTHING
-                """
-            ),
-            {"org": ctx.organization_id, "ep": endpoint_tag, "ikey": idempotency_key, "body": json.dumps(resp)},
-        )
+        try:
+            async with session.begin_nested():
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO public.idempotency_keys (organization_id, endpoint, idempotency_key, response_status, response_body)
+                        VALUES (:org, :ep, :ikey, 200, CAST(:body AS jsonb))
+                        ON CONFLICT DO NOTHING
+                        """
+                    ),
+                    {"org": ctx.organization_id, "ep": endpoint_tag, "ikey": idempotency_key, "body": json.dumps(resp)},
+                )
+        except Exception:
+            pass
 
     await record_audit_log(
         session,
@@ -1002,7 +1035,7 @@ async def record_payment(
         action="payment.recorded",
         entity_ref=code,
         old_values={"folioBalance": float(folio["balance_amount"]) if "balance_amount" in folio else None},
-        new_values={"folioBalance": float(resp.get("balanceAmount", 0)), "paymentAmount": float(paid_amt), "method": body.method},
+        new_values={"folioBalance": float(resp.get("balance", resp.get("balanceAmount", 0))), "paymentAmount": float(paid_amt), "method": body.method},
         metadata={"amount": float(paid_amt), "method": body.method, "referenceNo": body.referenceNo.strip(), "windowNo": body.windowNo},
         ip_address=_client_ip(request),
     )
